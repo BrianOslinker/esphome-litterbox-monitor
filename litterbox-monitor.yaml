@@ -12,7 +12,7 @@ substitutions:
   # Timezone of the device, used for daily visits sensors
   # See https://en.wikipedia.org/wiki/List_of_tz_database_time_zones
   # for valid values, e.g. "Europe/Bucharest", "America/New_York", "GMT0"
-  timezone: "GMT0"
+  timezone: "Australia/Melbourne"
 
 
   ## Internal parameters
