@@ -1,0 +1,521 @@
+### header
+# =============================================================================
+# Box 2: battery litterbox scale (Seeed XIAO ESP32-S3, one HX711, MAX17048).
+#
+# GENERATED from litterbox-monitor.yaml by tools/box2/make_litterbox2.py.
+# Edit tools/box2/litterbox-2.blocks.yaml (the box 2 parts) or box 1's file,
+# then regenerate; box 1's visit logic then carries over unchanged.
+#
+# How it runs: deep sleep, waking every Check Interval. box2_power.h reads
+# the scale once at 80 SPS before anything else starts and goes straight back
+# to sleep unless the weight moved by Wake Threshold (confirmed by a second
+# reading). Then this firmware runs exactly as box 1 does (10 SPS, the same
+# state machine, journal and visit record), with Wi-Fi and MQTT instead of
+# the native API, and sleeps again once the event is closed and the scale is
+# back near its tare. See ~/esphome-drafts/BOX2-FIRMWARE.md.
+#
+# Wake modes: a power-on, reset or BOOT-button press stays up for
+# Maintenance Time (web page, calibration, OTA, USB flashing); a heartbeat
+# every Heartbeat Interval reports over MQTT; Warm-up Trace (bench) measures
+# how the scale drifts after power-up.
+# =============================================================================
+
+### substitutions
+  # Root of the MQTT topics this device publishes under. Box 2: its own root
+  # beside box 1's cathealth/litterbox. The visit record (same format as box
+  # 1's), status (online / asleep / offline) and stats (wake figures) go over
+  # MQTT; box 2 has no native API.
+  mqtt_topic: "cathealth/litterbox2"
+
+  ## Box 2 (battery, deep-sleep polling)
+
+  # XIAO ESP32-S3 GPIO numbers, from the wiring schematic. All RTC-capable,
+  # so the later ULP firmware (design C) can use the same wiring. RATE: high
+  # = 80 SPS for the wake check, low = 10 SPS (box 1's rate) while awake;
+  # "-1" if RATE isn't wired (every check then waits ~400 ms at 10 SPS).
+  hx711_dout_pin: "1"   # D0
+  hx711_sck_pin: "2"    # D1, held high through sleep = HX711 and bridge off
+  hx711_rate_pin: "4"   # D3, via 1 kΩ
+  wake_button_pin: "0"  # BOOT button: press while asleep for maintenance
+  i2c_sda_pin: "5"      # D4, MAX17048
+  i2c_scl_pin: "6"      # D5
+
+  # First values of the settings on the web page; they live in flash after.
+  check_interval_s: "5"
+  wake_threshold_g: "100"
+  heartbeat_min: "60"
+  maintenance_min: "10"
+  # Bench: every Nth check stays up 1.5 s and logs the last N checks over USB
+  # (not counted in the figures). 0 for current measurements and in service.
+  bench_log_every: "6"
+
+  # Back to sleep only once the event is closed and the scale reads within
+  # this of its tare for idle_hold_s. Not "still for 10 s": cats lie still.
+  idle_near_tare_g: "50"
+  idle_hold_s: "5"
+  # A wake that woke for a change stays up at most this long (battery guard).
+  max_awake_min: "30"
+  # Visit records or stats still to send: keep Wi-Fi up this long at most.
+  ship_grace_s: "60"
+  # Warm-up Trace: idle checks first (10 min at 5 s), then log this long.
+  warmup_trace_checks: "120"
+  warmup_trace_s: "120"
+
+### globals
+  ## Box 2
+  # The retained cmd/maintenance topic says "on": stay up.
+  - id: maintenance_hold
+    type: bool
+    initial_value: "false"
+  # millis() when maintenance (re)started; Maintenance Time counts from it.
+  - id: maint_start_ms
+    type: uint32_t
+    initial_value: "0"
+  # millis() since the scale has been idle; 0 = not idle.
+  - id: idle_since_ms
+    type: uint32_t
+    initial_value: "0"
+  # The stats for this wake reached the broker.
+  - id: stats_sent
+    type: bool
+    initial_value: "false"
+
+### on_boot
+    version: "esp32s3.hx711.battery"
+  on_boot:
+    # Box 2: before anything else is set up. An idle check goes straight back
+    # to sleep from in here; otherwise this boot carries on in the mode it
+    # picked (visit, heartbeat, maintenance, warm-up trace).
+    - priority: 1000
+      then:
+        - lambda: !lambda |-
+            box2::Pins pins{${hx711_dout_pin}, ${hx711_sck_pin}, ${hx711_rate_pin}, ${wake_button_pin}};
+            box2::Mode m = box2::early_check(pins);
+            // Awake: the visit logic reads at box 1's 10 SPS.
+            if (box2::boot().rate != GPIO_NUM_NC) gpio_set_level(box2::boot().rate, 0);
+            ESP_LOGI("box2", "Awake for %s (wake cause %d, %.1f ms from timer to app)", box2::mode_str(m),
+                     (int) box2::boot().cause, box2::boot().wake_us / 1000.0f);
+    - priority: -100
+      then:
+
+### hardware
+      # Box 2: what this wake is for.
+      - script.execute: box2_after_boot
+
+# Seeed XIAO ESP32-S3: 8 MB flash. PSRAM is left off: its start-up test would
+# run on every wake, and the visit fits in RAM as on box 1.
+esp32:
+  board: seeed_xiao_esp32s3
+  variant: ESP32S3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    sdkconfig_options:
+      # Every check is a full boot: keep it short. The app image is still
+      # verified on power-on and after an update, not on each deep-sleep wake.
+      CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP: y
+      # No ROM / bootloader banner per wake (a few hundred bytes of serial).
+      CONFIG_BOOT_ROM_LOG_ALWAYS_OFF: y
+      CONFIG_BOOTLOADER_LOG_LEVEL_NONE: y
+  # Visit journal 1 MB (all visit_store.h indexes); see partitions-box2.csv.
+  partitions: partitions-box2.csv
+
+logger:
+  level: DEBUG
+  # The XIAO's USB-C port. It drops off the computer at every deep sleep:
+  # read it with tools/box2/serial_log.py, which reconnects.
+  hardware_uart: USB_SERIAL_JTAG
+
+# Box 2 reboots every few seconds by design, which the boot-loop counter
+# would take for a crash loop within a minute. Recovery: the BOOT button
+# (maintenance mode), or hold BOOT while plugging in USB (download mode).
+safe_mode:
+  disabled: true
+
+# MAX17048 fuel gauge. Unpowered until the battery is connected: it then only
+# logs a warning.
+i2c:
+  sda: GPIO${i2c_sda_pin}
+  scl: GPIO${i2c_scl_pin}
+  scan: false
+
+### mqtt_connect
+  on_connect:
+    - lambda: 'get_visit_store().kick();'
+    # Box 2: what the checks have been doing, and why it is awake.
+    - script.execute: box2_publish_stats
+  on_message:
+    # Retained "on": every wake that reaches the broker stays up for
+    # maintenance (OTA, the web page) until it is set back to "off".
+    - topic: ${mqtt_topic}/cmd/maintenance
+      then:
+        - lambda: |-
+            id(maintenance_hold) = x == "on" || x == "ON" || x == "1";
+            if (id(maintenance_hold)) id(box2_enter_maintenance).execute();
+
+### wifi
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Box 2: off until the boot knows it needs it (an idle check never does).
+  enable_on_boot: false
+  # Straight to the configured network, no scan first.
+  fast_connect: true
+  ap:
+    ssid: "Litterbox 2 Fallback Hotspot"
+    password: !secret litterbox_ap_password
+    # Away from home Wi-Fi (the bench): the hotspot comes up this soon.
+    ap_timeout: 20s
+
+### time
+  # Box 2: no Home Assistant API. SNTP sets the clock whenever Wi-Fi is up,
+  # and ESP-IDF keeps it running through deep sleep, so a visit is dated even
+  # on a wake that never reaches Wi-Fi.
+  - platform: sntp
+    timezone: ${timezone}
+    id: sntp_time
+
+### sensor
+# Box 2
+  - platform: max17043
+    id: fuel_gauge
+    # Read once per full wake (box2_after_boot), not on a timer.
+    update_interval: never
+    battery_voltage:
+      id: battery_voltage
+      name: "Battery Voltage"
+    battery_level:
+      id: battery_level
+      name: "Battery Level"
+
+### text_sensor
+  # Box 2: why it is awake, and the wake-check figures (bench).
+  - platform: template
+    id: wake_mode
+    name: "Wake Mode"
+    icon: "mdi:sleep-off"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: check_report
+    name: "Check Report"
+    icon: "mdi:timer-outline"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: warmup_report
+    name: "Warm-up Report"
+    icon: "mdi:thermometer-lines"
+    entity_category: diagnostic
+    update_interval: never
+
+### number
+  # Box 2 settings. They take effect the next time it goes to sleep.
+  - platform: template
+    name: "Check Interval"
+    id: check_interval
+    icon: mdi:timer-sync
+    unit_of_measurement: s
+    entity_category: config
+    optimistic: true
+    min_value: 2
+    max_value: 30
+    step: 1
+    mode: box
+    initial_value: "${check_interval_s}"
+    restore_value: True
+  - platform: template
+    name: "Wake Threshold"
+    id: wake_threshold
+    icon: mdi:scale
+    unit_of_measurement: g
+    entity_category: config
+    optimistic: true
+    min_value: 30
+    max_value: 1000
+    step: 5
+    mode: box
+    initial_value: "${wake_threshold_g}"
+    restore_value: True
+  - platform: template
+    name: "Heartbeat Interval"
+    id: heartbeat_interval
+    icon: mdi:heart-pulse
+    unit_of_measurement: min
+    entity_category: config
+    optimistic: true
+    min_value: 5
+    max_value: 720
+    step: 5
+    mode: box
+    initial_value: "${heartbeat_min}"
+    restore_value: True
+  - platform: template
+    name: "Maintenance Time"
+    id: maintenance_minutes
+    icon: mdi:wrench-clock
+    unit_of_measurement: min
+    entity_category: config
+    optimistic: true
+    min_value: 1
+    max_value: 120
+    step: 1
+    mode: box
+    initial_value: "${maintenance_min}"
+    restore_value: True
+  - platform: template
+    name: "Bench Log Every"
+    id: bench_log_every_n
+    icon: mdi:console
+    unit_of_measurement: checks
+    entity_category: config
+    optimistic: true
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: box
+    initial_value: "${bench_log_every}"
+    restore_value: True
+  # Box 1 sets these through its API action set_cat_weight; box 2 has no API.
+  # Visits refine them afterwards, as on box 1. 0 clears a cat.
+  - platform: template
+    name: "${cats[0]} Known Weight"
+    icon: "mdi:scale-bathroom"
+    unit_of_measurement: kg
+    entity_category: config
+    min_value: 0
+    max_value: 20
+    step: 0.01
+    mode: box
+    update_interval: 5s
+    lambda: 'return id(cat_weights)[0];'
+    set_action:
+      - lambda: 'id(cat_weights)[0] = x;'
+  - platform: template
+    name: "${cats[1]} Known Weight"
+    icon: "mdi:scale-bathroom"
+    unit_of_measurement: kg
+    entity_category: config
+    min_value: 0
+    max_value: 20
+    step: 0.01
+    mode: box
+    update_interval: 5s
+    lambda: 'return id(cat_weights)[1];'
+    set_action:
+      - lambda: 'id(cat_weights)[1] = x;'
+
+### button
+  # Box 2
+  - platform: template
+    name: "Sleep Now"
+    icon: mdi:sleep
+    entity_category: config
+    on_press:
+      - script.execute:
+          id: box2_sleep
+          reason: "Sleep Now"
+  - platform: template
+    name: "Stay Awake"
+    icon: mdi:sleep-off
+    entity_category: config
+    on_press:
+      - script.execute: box2_enter_maintenance
+  # Bench: warm_up_trace_checks idle checks, then a wake that logs how the
+  # reading settles after power-up. Leave the box untouched throughout.
+  - platform: template
+    name: "Warm-up Trace"
+    icon: mdi:thermometer-lines
+    entity_category: config
+    on_press:
+      - lambda: |-
+          box2::state().trace_after_checks = ${warmup_trace_checks};
+          ESP_LOGI("box2", "Warm-up trace after %d checks", ${warmup_trace_checks});
+      - script.execute:
+          id: box2_sleep
+          reason: "warm-up trace"
+  - platform: template
+    name: "Clear Check Stats"
+    icon: mdi:delete-sweep
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          box2::clear_stats();
+          id(check_report).publish_state("cleared");
+
+### interval
+  # Box 2: back to sleep once there is nothing left to stay awake for.
+  - interval: 1s
+    then:
+      - lambda: !lambda |-
+          using box2::Mode;
+          Mode mode = box2::boot().mode;
+          uint32_t now = millis();
+          float coef = id(calibration_coefficient);
+          bool calibrated = coef != 1.0f && coef != 0.0f && std::isfinite(coef);
+          float tared = id(weight_value).state;
+          // Idle: no event (or held one), no activity, the box tracker up to
+          // date, and the scale back near its tare. A cat lying still keeps
+          // the event open and the weight up, so it never counts as idle.
+          bool idle = calibrated && !id(event_open) && !id(end_held) && !id(suppress_visit) &&
+                      !id(activity_detected).state && get_box_monitor().ready() &&
+                      !std::isnan(tared) && fabsf(tared) * 1000.0f < ${idle_near_tare_g};
+          if (!idle) id(idle_since_ms) = 0;
+          else if (id(idle_since_ms) == 0) id(idle_since_ms) = now | 1;
+          bool idle_long = idle && now - id(idle_since_ms) >= ${idle_hold_s} * 1000UL;
+          // Visits and stats sent, or given up on (no Wi-Fi at the bench).
+          bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);
+          bool network_done = sent || now > ${ship_grace_s} * 1000UL;
+          const char *why = nullptr;
+          switch (mode) {
+            case Mode::VISIT:
+            case Mode::HEARTBEAT:
+              if (!id(maintenance_hold) && idle_long && network_done) why = "idle";
+              else if (now > ${max_awake_min} * 60000UL) why = "awake too long";
+              break;
+            case Mode::MAINTENANCE:
+              if (!id(maintenance_hold) && calibrated && idle_long &&
+                  now - id(maint_start_ms) > id(maintenance_minutes).state * 60000.0f)
+                why = "maintenance time over";
+              break;
+            default:
+              break;
+          }
+          if (why != nullptr) id(box2_sleep).execute(why);
+
+### script
+  # Box 2: the start of a wake that stays up (after on_boot's own steps).
+  - id: box2_after_boot
+    then:
+      - lambda: !lambda |-
+          using box2::Mode;
+          box2::Boot &b = box2::boot();
+          id(wake_mode).publish_state(box2::mode_str(b.mode));
+          char buf[256];
+          box2::summary(buf, sizeof(buf));
+          id(check_report).publish_state(buf);
+          ESP_LOGI("box2", "%s", buf);
+          box2::log_ring(8);
+          if (b.mode == Mode::VISIT || b.mode == Mode::HEARTBEAT) {
+            // The tare is where the box stood (warm) when it last went to
+            // sleep, moved by any slow drift the idle checks saw since.
+            float cur_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
+            if (!std::isnan(b.est_warm_g) && fabsf(b.est_warm_g - cur_g) < 50.0f) {
+              id(auto_tare_value) += (b.est_warm_g - cur_g) / 1000.0f;
+              ESP_LOGI("box2", "Tare moved %+.1f g by drift seen while asleep", b.est_warm_g - cur_g);
+            }
+          }
+          if (b.mode == Mode::VISIT) {
+            ESP_LOGI("box2", "Woke on %.0f g (baseline %.0f g)", b.wake_reading_g, box2::state().base_g);
+            // The box tracker learns levels from what it sees, and it slept
+            // through the change. Show it a few seconds of the level the box
+            // stood at, so the step (a cat, the lid, a scoop) looks to it as
+            // it would on box 1.
+            float level_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
+            BoxMonitor &bm = get_box_monitor();
+            for (int i = 0; i < 30; i++) bm.process(level_g, level_g);
+          }
+      - if:
+          condition:
+            lambda: 'return box2::boot().mode == box2::Mode::VISIT;'
+          then:
+            # Whatever woke it is an event, even if nothing moves again (a
+            # lid set aside): the inactivity timeout then closes and judges it.
+            - script.execute: begin_event
+      - if:
+          condition:
+            lambda: 'return box2::boot().mode == box2::Mode::MAINTENANCE;'
+          then:
+            - script.execute: box2_enter_maintenance
+      # The warm-up trace keeps the radio off: it is measuring the scale.
+      - if:
+          condition:
+            lambda: 'return box2::boot().mode != box2::Mode::WARMUP_TRACE;'
+          then:
+            - wifi.enable:
+      - delay: 1s
+      - component.update: fuel_gauge
+
+  - id: box2_publish_stats
+    then:
+      - lambda: !lambda |-
+          char json[768];
+          box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
+                           id(wifi_signal_db).state);
+          id(stats_sent) = id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 1, true);
+          id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
+
+  - id: box2_enter_maintenance
+    then:
+      - lambda: !lambda |-
+          if (box2::boot().mode != box2::Mode::MAINTENANCE) ESP_LOGI("box2", "Maintenance: staying awake");
+          box2::boot().mode = box2::Mode::MAINTENANCE;
+          id(maint_start_ms) = millis();
+          id(wake_mode).publish_state("maintenance");
+      - wifi.enable:
+
+  - id: box2_sleep
+    mode: single
+    parameters:
+      reason: string
+    then:
+      - lambda: !lambda |-
+          ESP_LOGI("box2", "Going to sleep (%s) after %.1f s awake", reason.c_str(), millis() / 1000.0f);
+          if (id(mqtt_client).is_connected()) {
+            // Again, now that the battery has been read.
+            id(box2_publish_stats).execute();
+            id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
+          }
+      - delay: 300ms
+      - lambda: !lambda |-
+          box2::Settings set{};
+          set.cal_tare = id(calibration_tare);
+          set.cal_coef = id(calibration_coefficient);
+          set.interval_ms = static_cast<uint32_t>(id(check_interval).state * 1000.0f);
+          if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
+          set.wake_g = id(wake_threshold).state;
+          if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
+          set.heartbeat_s = static_cast<uint32_t>(id(heartbeat_interval).state * 60.0f);
+          if (!(set.heartbeat_s >= 300)) set.heartbeat_s = ${heartbeat_min} * 60;
+          float every = id(bench_log_every_n).state;
+          set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
+          set.sps80 = id(check_80sps).state;
+          set.warmup_correction = id(warmup_correction).state;
+          // Where the box stands now (warm-up corrected): what the next
+          // checks learn the cold offset against.
+          float warm_g = (id(tare_value) + id(auto_tare_value) + id(weight_value).state) * 1000.0f;
+          box2::before_sleep(set, warm_g);
+          App.run_safe_shutdown_hooks();
+          box2::enter_sleep(set.interval_ms);
+
+  # Bench: one reading of the warm-up trace (kg, absolute, uncorrected).
+  - id: warmup_trace_sample
+    parameters:
+      kg: float
+    then:
+      - lambda: !lambda |-
+          if (box2::trace_sample(kg * 1000.0f, ${warmup_trace_s})) {
+            id(warmup_report).publish_state(box2::trace().report);
+            id(box2_enter_maintenance).execute();
+          }
+
+### tail
+switch:
+  # Box 2: drive RATE high for the wake check (80 SPS, 50 ms settle). Off =
+  # check at 10 SPS (~400 ms), e.g. to compare.
+  - platform: template
+    name: "Check at 80 SPS"
+    id: check_80sps
+    icon: "mdi:speedometer"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  # Box 2: take the learned cold offset off readings in the first minute
+  # after power-up (box 1's decay curve until box 2's own is measured).
+  - platform: template
+    name: "Warm-up Correction"
+    id: warmup_correction
+    icon: "mdi:thermometer-chevron-down"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON

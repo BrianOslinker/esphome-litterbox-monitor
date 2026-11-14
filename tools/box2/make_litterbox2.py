@@ -1,0 +1,177 @@
+"""Derive litterbox-2.yaml from box 1's litterbox-monitor.yaml.
+
+Every replacement must match exactly once, so a change upstream in box 1's
+file fails loudly here instead of producing a half-converted config.
+"""
+import re
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+src = (root / "litterbox-monitor.yaml").read_text()
+add = Path(sys.argv[2]).read_text()  # the box 2 blocks, split by "### <anchor>" lines
+s = src
+
+
+def once(old, new, count=1):
+    global s
+    n = s.count(old)
+    if n != count:
+        sys.exit(f"expected {count} match(es), found {n}: {old[:80]!r}")
+    s = s.replace(old, new)
+
+
+def between(start, end, new):
+    """Replace from `start` (inclusive) up to `end` (exclusive)."""
+    global s
+    a = s.index(start)
+    b = s.index(end, a)
+    assert s.count(start) == 1
+    s = s[:a] + new + s[b:]
+
+
+blocks = {}
+for part in re.split(r"^### ", add, flags=re.M)[1:]:
+    name, _, body = part.partition("\n")
+    blocks[name.strip()] = body
+
+# --- header comment
+s = blocks["header"] + s
+
+# --- substitutions
+once('''  # Root of the MQTT topics this device publishes under. Only the visit
+  # record goes over MQTT; everything else stays on the native API.
+  mqtt_topic: "cathealth/litterbox"
+''', blocks["substitutions"])
+
+# --- globals that must survive deep sleep (the low hold spans sleeps)
+once('''  - id: low_hold_ms
+    type: uint32_t
+    initial_value: "0"
+''', '''  - id: low_hold_ms
+    type: uint32_t
+    initial_value: "0"
+    # Box 2: box2::now_ms(), which keeps counting through deep sleep.
+    restore_value: True
+''')
+once('''  - id: low_ref_kg
+    type: float
+    initial_value: "0.0"
+''', '''  - id: low_ref_kg
+    type: float
+    initial_value: "0.0"
+    restore_value: True
+''')
+
+# --- esphome: block
+once('''  name: litterbox
+  friendly_name: Litterbox
+  comment: Smart Litterbox
+  includes:
+    - state_analyzer.h
+    - visit_blob.h
+    - visit_store.h
+''', '''  name: litterbox-2
+  friendly_name: Litterbox 2
+  comment: Battery litterbox (box 2), deep-sleep polling
+  includes:
+    - state_analyzer.h
+    - visit_blob.h
+    - visit_store.h
+    - box2_power.h
+''')
+once('''    version: "esp32.hx711"
+  on_boot:
+    priority: -100
+    then:
+''', blocks["on_boot"])
+
+# --- esp32 / logger / debug / api -> box 2 hardware
+between("# Classic ESP32 with 4 MB flash.", "# Carries only the visit record", blocks["hardware"])
+
+# --- mqtt
+once('''  username: !secret mqtt_username
+  password: !secret mqtt_password
+''', '''  username: !secret litterbox2_mqtt_username
+  password: !secret litterbox2_mqtt_password
+''')
+once('''  on_connect:
+    - lambda: 'get_visit_store().kick();'
+''', blocks["mqtt_connect"])
+
+# --- ota / wifi / time
+# Box 1's OTA inherits the API's key; box 2 has no API, so it gets its own.
+once("""ota:
+  - platform: esphome
+    encryption:
+""", """ota:
+  - platform: esphome
+    encryption:
+      key: !secret litterbox2_ota_key
+""")
+between("wifi:\n  ssid: !secret wifi_ssid", "captive_portal:", blocks["wifi"])
+once("  - platform: homeassistant\n    timezone: ${timezone}\n    id: homeassistant_time\n", blocks["time"])
+once("id(homeassistant_time)", "id(sntp_time)", count=s.count("id(homeassistant_time)"))
+
+# --- HX711
+once('''    dout_pin: GPIO32
+    clk_pin: GPIO33
+''', '''    dout_pin: GPIO${hx711_dout_pin}
+    clk_pin: GPIO${hx711_sck_pin}
+''')
+once('''          return (x - id(calibration_tare)) / id(calibration_coefficient);
+''', '''          return (x - id(calibration_tare)) / id(calibration_coefficient);
+      # Box 2: the HX711 was powered up moments ago and reads heavy for a
+      # minute (cold offset, learned while asleep). Off on the warm-up trace.
+      - lambda: return x - box2::warmup_correction_g() / 1000.0f;
+''')
+once('''      - lambda: !lambda |-
+          // The box tracker runs on the absolute reading at all times, so it
+''', '''      - lambda: !lambda |-
+          // Box 2 bench: the warm-up trace logs this reading and nothing else runs.
+          if (box2::boot().mode == box2::Mode::WARMUP_TRACE) {
+            id(warmup_trace_sample).execute(x);
+            return;
+          }
+          // The box tracker runs on the absolute reading at all times, so it
+''')
+once('''      - lambda: !lambda |- # Reading Stability
+          static float prev_value = 0.0;
+''', '''      - lambda: !lambda |- # Reading Stability
+          // Box 2: start from the first reading, not 0, or every wake would
+          // open an event (box 1 does this once per boot).
+          static float prev_value = NAN;
+          if (std::isnan(prev_value)) prev_value = x;
+''')
+
+# --- reset reason (debug component) -> gone
+once('''  # Why the monitor last booted: power on, brownout, software, watchdog,
+  # panic. A crash's backtrace also shows in the log on the first connect.
+  - platform: debug
+    reset_reason:
+      name: "Reset Reason"
+''', "")
+
+# --- low hold across sleeps
+once("millis() - id(low_hold_ms) <", "box2::now_ms() - id(low_hold_ms) <")
+once("id(low_hold_ms) = millis() | 1;", "id(low_hold_ms) = box2::now_ms() | 1;")
+
+# --- a wake from deep sleep is not a power cut
+once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
+''', '''                // Box 2: a wake from deep sleep is the normal cycle, and
+                // the check saw nothing it didn't wake for.
+                case ESP_RST_DEEPSLEEP:
+                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
+''')
+
+# --- box 2 entities, appended to the existing lists
+for section in ("globals", "sensor", "text_sensor", "number", "button", "script"):
+    once(f"\n{section}:\n", f"\n{section}:\n" + blocks[section])
+once('''interval:
+  - interval: 20ms
+''', "interval:\n" + blocks["interval"] + "  - interval: 20ms\n")
+s = s.rstrip("\n") + "\n\n" + blocks["tail"]
+
+
+(root / "litterbox-2.yaml").write_text(s)
+print("wrote", root / "litterbox-2.yaml", len(s.splitlines()), "lines")
