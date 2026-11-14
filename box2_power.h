@@ -1,0 +1,598 @@
+#pragma once
+// Box 2 (battery): deep-sleep polling around the unchanged visit logic.
+//
+// Every few seconds the chip wakes from deep sleep, powers the HX711 up, takes
+// one reading at 80 SPS and compares it with the idle baseline. Nothing there:
+// straight back to sleep, before ESPHome has set up anything else. Something
+// there (confirmed by a second reading): the boot carries on into the full
+// firmware, which runs the same visit logic as box 1 and goes back to sleep
+// once the box is idle again (see litterbox-2.yaml, sleep_check).
+//
+// Everything that must survive deep sleep lives in RTC memory (state()), which
+// a power-on or reset clears; settings are copied in from the NVS-backed
+// globals each time the firmware goes to sleep.
+//
+// Kept compatible with the planned ESP-IDF + ULP firmware (design C): same
+// pins (all RTC-capable), same check (80 SPS, discard the first conversion,
+// confirm before waking), same wake threshold and cold-offset handling.
+
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+
+#include "driver/gpio.h"
+#include "driver/rtc_io.h"
+#include "esp_attr.h"
+#include "esp_private/esp_clk.h"
+#include "esp_rom_sys.h"
+#include "esp_sleep.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "soc/rtc.h"
+
+namespace box2 {
+
+static const char *const TAG = "box2";
+
+enum class Mode : uint8_t {
+  CHECK = 0,        // idle check; never returned to the YAML (it sleeps instead)
+  MAINTENANCE = 1,  // power-on, reset, BOOT button, uncalibrated: stay awake for setup
+  VISIT = 2,        // the check saw a change: run the visit logic
+  HEARTBEAT = 3,    // periodic: Wi-Fi up to report, then sleep
+  WARMUP_TRACE = 4  // bench: log the cold-to-warm drift after a stretch of checks
+};
+
+inline const char *mode_str(Mode m) {
+  switch (m) {
+    case Mode::CHECK: return "check";
+    case Mode::MAINTENANCE: return "maintenance";
+    case Mode::VISIT: return "visit";
+    case Mode::HEARTBEAT: return "heartbeat";
+    case Mode::WARMUP_TRACE: return "warmup_trace";
+  }
+  return "?";
+}
+
+enum Outcome : uint8_t { OUT_IDLE = 0, OUT_WAKE = 1, OUT_FALSE = 2, OUT_TIMEOUT = 3, OUT_HEARTBEAT = 4, OUT_TRACE = 5 };
+
+// One per check, for the bench numbers.
+struct Timing {
+  uint32_t wake_us;   // RTC timer expiry -> this code running (ROM + bootloader + app init)
+  uint32_t entry_us;  // esp_timer when this code started (its own clock; compare with wake_us)
+  uint32_t ready_us;  // HX711 power-up -> first conversion ready (settle)
+  uint32_t check_us;  // this code start -> decision (both conversions, maybe a confirm)
+  float delta_g;      // reading minus the baseline
+  uint8_t outcome;
+};
+
+struct Stats {
+  uint32_t checks;
+  uint32_t timeouts;   // HX711 never became ready
+  uint32_t false_wakes;  // first reading over the threshold, confirm not
+  uint32_t visit_wakes;
+  uint32_t heartbeats;
+  uint32_t slept;      // checks that went straight back to sleep (idle or false wake)
+  uint64_t sum_awake_us;  // wake_us + time in this code, over `slept`
+  uint32_t max_awake_us;
+  uint32_t min_awake_us;
+  uint64_t sum_wake_us;
+  uint64_t sum_ready_us;
+  uint64_t full_awake_ms;  // VISIT/HEARTBEAT/MAINTENANCE time awake
+  uint32_t full_wakes;
+};
+
+static const int RING = 32;
+static const uint32_t MAGIC = 0xB0C52003;  // bump when State changes
+
+struct Settings {
+  float cal_tare;        // counts at 0 kg (calibration_tare)
+  float cal_coef;        // counts per kg (calibration_coefficient)
+  uint32_t interval_ms;  // between checks
+  float wake_g;          // wake threshold
+  uint32_t heartbeat_s;
+  uint16_t bench_log_every;  // 0 = off; else linger + log every Nth check
+  bool sps80;            // drive RATE high for the check
+  bool warmup_correction;
+};
+
+struct State {
+  uint32_t magic;
+  Settings set;
+  // Idle tracking, absolute grams (calibrated, un-tared), all from cold checks.
+  float base_g;        // baseline of idle checks; NAN = none yet
+  float warm_g;        // warm reading when the firmware last went to sleep
+  float cold_off_g;    // learned: idle check minus warm level; NAN = not yet
+  float learn_sum;
+  uint16_t learn_n;
+  uint32_t since_warm_ms;  // asleep (summed check intervals) since the last warm level
+  uint32_t since_hb_ms;
+  uint32_t trace_after_checks;  // > 0: count down, then wake into WARMUP_TRACE
+  // Wake timing
+  uint64_t sleep_target_tick;  // RTC slow-clock tick the timer fires at
+  uint64_t slept_at_tick;
+  // Reports
+  Stats st;
+  Timing ring[RING];
+  uint8_t ring_head;
+  uint8_t ring_count;
+  uint8_t last_mode;
+  float last_check_g;
+  float last_confirm_g;
+};
+
+inline State &state() {
+  RTC_DATA_ATTR static State s;
+  return s;
+}
+
+// Per boot (plain RAM).
+struct Boot {
+  Mode mode = Mode::MAINTENANCE;
+  esp_sleep_wakeup_cause_t cause = ESP_SLEEP_WAKEUP_UNDEFINED;
+  int64_t entry_us = 0;
+  int64_t powerup_us = -1;  // esp_timer when the HX711 was powered up this boot
+  uint32_t wake_us = 0;
+  gpio_num_t dout = GPIO_NUM_NC, sck = GPIO_NUM_NC, rate = GPIO_NUM_NC, button = GPIO_NUM_NC;
+  float wake_reading_g = NAN;
+  float est_warm_g = NAN;  // drift-corrected warm level at wake, NAN if unknown
+};
+
+inline Boot &boot() {
+  static Boot b;
+  return b;
+}
+
+inline bool calibrated(const Settings &s) { return s.cal_coef != 0.0f && std::isfinite(s.cal_coef) && s.cal_coef != 1.0f; }
+
+inline float counts_to_g(const Settings &s, int32_t c) { return (static_cast<float>(c) - s.cal_tare) / s.cal_coef * 1000.0f; }
+
+inline uint32_t ticks_to_us(uint64_t ticks) {
+  return static_cast<uint32_t>(rtc_time_slowclk_to_us(ticks, esp_clk_slowclk_cal_get()));
+}
+
+// ---------------------------------------------------------------- HX711
+
+/** Wait for a conversion and clock it out (gain 128, channel A). false on timeout. */
+inline bool hx_read(int32_t *out, uint32_t timeout_us) {
+  Boot &b = boot();
+  int64_t t0 = esp_timer_get_time();
+  while (gpio_get_level(b.dout)) {
+    if (esp_timer_get_time() - t0 > timeout_us) return false;
+    // A tick at most: at 80 SPS a conversion is 12.5 ms, and the idle task
+    // halts the CPU meanwhile instead of spinning.
+    vTaskDelay(1);
+  }
+  uint32_t data = 0;
+  // PD_SCK high for over 60 us powers the HX711 down: nothing may interrupt this.
+  static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
+  portENTER_CRITICAL(&mux);
+  for (int i = 0; i < 24; i++) {
+    gpio_set_level(b.sck, 1);
+    esp_rom_delay_us(1);
+    data = (data << 1) | (gpio_get_level(b.dout) ? 1u : 0u);
+    gpio_set_level(b.sck, 0);
+    esp_rom_delay_us(1);
+  }
+  gpio_set_level(b.sck, 1);  // 25th pulse: gain 128 next time
+  esp_rom_delay_us(1);
+  gpio_set_level(b.sck, 0);
+  esp_rom_delay_us(1);
+  portEXIT_CRITICAL(&mux);
+  if (data & 0x800000u) data |= 0xFF000000u;
+  *out = static_cast<int32_t>(data);
+  return true;
+}
+
+inline void hx_power_down() {
+  Boot &b = boot();
+  gpio_set_level(b.sck, 1);
+}
+
+// ---------------------------------------------------------------- sleep
+
+inline void push_timing(const Timing &t) {
+  State &s = state();
+  s.ring[s.ring_head] = t;
+  s.ring_head = (s.ring_head + 1) % RING;
+  if (s.ring_count < RING) s.ring_count++;
+}
+
+/**
+ * Hold the HX711 off and sleep for `ms`. BOOT button (active low) wakes too.
+ * Never returns.
+ */
+[[noreturn]] inline void enter_sleep(uint32_t ms) {
+  Boot &b = boot();
+  State &s = state();
+  // PD_SCK high and held: the HX711 and the bridge excitation stay off while
+  // the pins float. RTC pads keep their hold in deep sleep. RATE held at its
+  // level too (a floating input on a powered chip draws current).
+  gpio_set_level(b.sck, 1);
+  gpio_hold_en(b.sck);
+  if (b.rate != GPIO_NUM_NC) gpio_hold_en(b.rate);
+  // RTC peripherals on: keeps the pad holds and the button's pull-up certain
+  // (a few uA).
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);
+  if (b.button != GPIO_NUM_NC) {
+    rtc_gpio_pullup_en(b.button);
+    rtc_gpio_pulldown_dis(b.button);
+    esp_sleep_enable_ext1_wakeup_io(1ULL << b.button, ESP_EXT1_WAKEUP_ANY_LOW);
+  }
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(ms) * 1000ULL);
+  uint64_t now = rtc_time_get();
+  s.slept_at_tick = now;
+  s.sleep_target_tick = now + rtc_time_us_to_slowclk(static_cast<uint64_t>(ms) * 1000ULL, esp_clk_slowclk_cal_get());
+  s.since_warm_ms += ms;
+  s.since_hb_ms += ms;
+  esp_deep_sleep_start();
+}
+
+// ---------------------------------------------------------------- reports
+
+inline void log_ring(int n) {
+  State &s = state();
+  if (n > s.ring_count) n = s.ring_count;
+  static const char *const out_str[] = {"idle", "WAKE", "false", "timeout", "hb", "trace"};
+  for (int i = n; i >= 1; i--) {
+    const Timing &t = s.ring[(s.ring_head + RING - i) % RING];
+    ESP_LOGI(TAG, "check -%02d: wake %5.1f ms, app start %5.1f ms, settle %5.1f ms, in app %5.1f ms, delta %+7.1f g, %s",
+             i, t.wake_us / 1000.0f, t.entry_us / 1000.0f, t.ready_us / 1000.0f, t.check_us / 1000.0f, t.delta_g,
+             t.outcome < 6 ? out_str[t.outcome] : "?");
+  }
+}
+
+/** One-line summary since the counters were last cleared (≤ 255 chars for a text sensor). */
+inline void summary(char *buf, size_t len) {
+  State &s = state();
+  const Stats &st = s.st;
+  uint32_t idle = st.slept;
+  float avg_awake = idle ? st.sum_awake_us / 1000.0f / idle : NAN;
+  float avg_wake = st.checks ? st.sum_wake_us / 1000.0f / st.checks : NAN;
+  float avg_ready = st.checks ? st.sum_ready_us / 1000.0f / st.checks : NAN;
+  snprintf(buf, len,
+           "%u checks: awake %.1f ms avg (%.1f-%.1f), boot %.1f, settle %.1f; %u wakes, %u false, %u timeouts, "
+           "%u hb; full wakes %u, %.0f s; base %.1f g, cold off %.1f g",
+           (unsigned) st.checks, avg_awake, st.min_awake_us / 1000.0f, st.max_awake_us / 1000.0f, avg_wake, avg_ready,
+           (unsigned) st.visit_wakes, (unsigned) st.false_wakes, (unsigned) st.timeouts, (unsigned) st.heartbeats,
+           (unsigned) st.full_wakes, st.full_awake_ms / 1000.0f, s.base_g, s.cold_off_g);
+}
+
+inline void clear_stats() {
+  State &s = state();
+  memset(&s.st, 0, sizeof(s.st));
+  s.st.min_awake_us = UINT32_MAX;
+  s.ring_count = 0;
+  s.ring_head = 0;
+}
+
+// ---------------------------------------------------------------- warm-up
+
+/**
+ * How much heavier the scale reads `t_s` after the HX711 powered up, as a share
+ * of the full cold offset. Box 1, drift test 29 Oct: +14 -> +6 (5 s) -> +3
+ * (20 s) -> +0.7 (45 s) -> 0 (60 s). Box 2's own curve: WARMUP_TRACE.
+ */
+inline float warmup_share(float t_s) {
+  static const float T[] = {0.0f, 5.0f, 20.0f, 45.0f, 60.0f};
+  static const float F[] = {1.0f, 0.43f, 0.21f, 0.05f, 0.0f};
+  if (t_s <= 0.0f) return 1.0f;
+  for (int i = 1; i < 5; i++)
+    if (t_s < T[i]) return F[i - 1] + (F[i] - F[i - 1]) * (t_s - T[i - 1]) / (T[i] - T[i - 1]);
+  return 0.0f;
+}
+
+/** Grams to subtract from a reading taken now (0 when off, unknown or warm). */
+inline float warmup_correction_g() {
+  State &s = state();
+  Boot &b = boot();
+  if (!s.set.warmup_correction || std::isnan(s.cold_off_g) || b.powerup_us < 0) return 0.0f;
+  if (b.mode == Mode::WARMUP_TRACE) return 0.0f;
+  return s.cold_off_g * warmup_share((esp_timer_get_time() - b.powerup_us) / 1e6f);
+}
+
+// ---------------------------------------------------------------- the check
+
+struct Pins {
+  int dout, sck, rate, button;
+};
+
+/** Settle + one conversion's slack: 50 ms at 80 SPS, 400 ms at 10 SPS (no RATE mod). */
+static const uint32_t READY_TIMEOUT_US = 600000;
+// Learn the cold offset this long after the warm level was taken: box 1's
+// offset grew for about a minute after power-down (+7 g at 5 s, +13 g at 1 min).
+static const uint32_t LEARN_AFTER_MS = 90000;
+static const uint16_t LEARN_N = 8;
+// Idle checks within this of the baseline move it (slow temperature drift).
+static const float TRACK_G = 30.0f;
+static const float TRACK_ALPHA = 0.2f;
+// The drift-corrected warm level is trusted this far from the last warm one.
+static const float DRIFT_MAX_G = 50.0f;
+
+/**
+ * Called first thing at boot. Decides the mode; on an idle check it goes
+ * straight back to sleep and never returns.
+ */
+inline Mode early_check(const Pins &p) {
+  Boot &b = boot();
+  State &s = state();
+  b.entry_us = esp_timer_get_time();
+  uint64_t tick_now = rtc_time_get();
+  b.dout = static_cast<gpio_num_t>(p.dout);
+  b.sck = static_cast<gpio_num_t>(p.sck);
+  b.rate = p.rate >= 0 ? static_cast<gpio_num_t>(p.rate) : GPIO_NUM_NC;
+  b.button = p.button >= 0 ? static_cast<gpio_num_t>(p.button) : GPIO_NUM_NC;
+  b.cause = esp_sleep_get_wakeup_cause();
+  bool valid = s.magic == MAGIC;
+  bool timer_wake = b.cause == ESP_SLEEP_WAKEUP_TIMER;
+
+  // Let go of the pins held through sleep, at the levels they had.
+  gpio_config_t out = {};
+  out.pin_bit_mask = (1ULL << b.sck) | (b.rate != GPIO_NUM_NC ? 1ULL << b.rate : 0);
+  out.mode = GPIO_MODE_OUTPUT;
+  gpio_set_level(b.sck, 1);
+  gpio_config(&out);
+  gpio_hold_dis(b.sck);
+  if (b.rate != GPIO_NUM_NC) gpio_hold_dis(b.rate);
+  gpio_config_t in = {};
+  in.pin_bit_mask = 1ULL << b.dout;
+  in.mode = GPIO_MODE_INPUT;
+  gpio_config(&in);
+  if (b.button != GPIO_NUM_NC) rtc_gpio_deinit(b.button);
+
+  if (!valid) {
+    memset(&s, 0, sizeof(s));
+    s.magic = MAGIC;
+    s.base_g = s.warm_g = s.cold_off_g = s.last_check_g = s.last_confirm_g = NAN;
+    clear_stats();
+  }
+  if (timer_wake && valid && s.sleep_target_tick && tick_now >= s.sleep_target_tick)
+    b.wake_us = ticks_to_us(tick_now - s.sleep_target_tick);
+
+  if (!timer_wake || !valid || !calibrated(s.set)) {
+    // Power-on, reset, BOOT button, first boot: stay up for setup. The HX711
+    // comes up with the rest of the firmware.
+    b.mode = Mode::MAINTENANCE;
+    gpio_set_level(b.sck, 0);
+    b.powerup_us = esp_timer_get_time();
+    s.last_mode = static_cast<uint8_t>(b.mode);
+    return b.mode;
+  }
+
+  Timing t = {};
+  t.wake_us = b.wake_us;
+  t.entry_us = static_cast<uint32_t>(b.entry_us);
+  if (b.rate != GPIO_NUM_NC) gpio_set_level(b.rate, s.set.sps80 ? 1 : 0);
+  gpio_set_level(b.sck, 0);  // power up
+  b.powerup_us = esp_timer_get_time();
+  int32_t c1 = 0, c2 = 0, c3 = 0;
+  bool ok = hx_read(&c1, READY_TIMEOUT_US);
+  t.ready_us = static_cast<uint32_t>(esp_timer_get_time() - b.powerup_us);
+  ok = ok && hx_read(&c2, READY_TIMEOUT_US);  // the first conversion is discarded
+  float g = ok ? counts_to_g(s.set, c2) : NAN;
+  s.last_check_g = g;
+  s.st.checks++;
+  s.st.sum_wake_us += t.wake_us;
+  s.st.sum_ready_us += t.ready_us;
+
+  // What an idle box should read now.
+  float ref = s.base_g;
+  if (std::isnan(ref) && !std::isnan(s.warm_g)) ref = s.warm_g + (std::isnan(s.cold_off_g) ? 0.0f : s.cold_off_g);
+  float delta = std::isnan(ref) ? 0.0f : g - ref;
+  t.delta_g = delta;
+
+  Mode next = Mode::CHECK;
+  if (!ok) {
+    // No HX711 (wiring?): report it over Wi-Fi, then sleep on. Staying up
+    // would empty the battery in a day.
+    t.outcome = OUT_TIMEOUT;
+    s.st.timeouts++;
+    next = Mode::HEARTBEAT;
+  } else if (std::isnan(ref)) {
+    // Nothing to compare with yet: this reading is the baseline.
+    s.base_g = g;
+  } else if (fabsf(delta) >= s.set.wake_g) {
+    // One glitched sample read -3046 g on box 1: confirm before waking.
+    float g3 = hx_read(&c3, READY_TIMEOUT_US) ? counts_to_g(s.set, c3) : NAN;
+    s.last_confirm_g = g3;
+    float d3 = g3 - ref;
+    if (!std::isnan(g3) && fabsf(d3) >= s.set.wake_g && (d3 > 0) == (delta > 0)) {
+      next = Mode::VISIT;
+      t.outcome = OUT_WAKE;
+      s.st.visit_wakes++;
+      b.wake_reading_g = g3;
+    } else {
+      t.outcome = OUT_FALSE;
+      s.st.false_wakes++;
+    }
+  } else {
+    // Idle. Follow slow drift, and learn the cold offset once it has built up.
+    if (std::isnan(s.base_g)) s.base_g = g;
+    else if (fabsf(delta) < TRACK_G) s.base_g += TRACK_ALPHA * (g - s.base_g);
+    if (!std::isnan(s.warm_g) && s.since_warm_ms >= LEARN_AFTER_MS && s.learn_n < LEARN_N) {
+      s.learn_sum += g - s.warm_g;
+      if (++s.learn_n == LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
+    }
+  }
+
+  // Drift-corrected warm level, for the visit's tare.
+  if (!std::isnan(s.warm_g)) {
+    b.est_warm_g = s.warm_g;
+    if (s.learn_n >= LEARN_N && !std::isnan(s.cold_off_g) && !std::isnan(s.base_g)) {
+      float est = s.base_g - s.cold_off_g;
+      if (fabsf(est - s.warm_g) < DRIFT_MAX_G) b.est_warm_g = est;
+    }
+  }
+
+  if (next == Mode::CHECK && s.trace_after_checks > 0 && --s.trace_after_checks == 0) {
+    next = Mode::WARMUP_TRACE;
+    t.outcome = OUT_TRACE;
+  }
+  if (next == Mode::CHECK && s.since_hb_ms >= s.set.heartbeat_s * 1000u) {
+    next = Mode::HEARTBEAT;
+    t.outcome = OUT_HEARTBEAT;
+    s.st.heartbeats++;
+  }
+
+  t.check_us = static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
+  if (next == Mode::CHECK) {
+    hx_power_down();
+    uint32_t awake = t.wake_us + static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
+    s.st.slept++;
+    s.st.sum_awake_us += awake;
+    if (awake > s.st.max_awake_us) s.st.max_awake_us = awake;
+    if (awake < s.st.min_awake_us) s.st.min_awake_us = awake;
+  }
+  push_timing(t);
+  s.last_mode = static_cast<uint8_t>(next);
+
+  if (next == Mode::CHECK) {
+    if (s.set.bench_log_every && s.st.checks % s.set.bench_log_every == 0) {
+      // Bench only: give the USB host time to find the port again, then log.
+      // Not counted in the awake figures above.
+      vTaskDelay(pdMS_TO_TICKS(1500));
+      log_ring(s.set.bench_log_every < RING ? s.set.bench_log_every : RING);
+      char buf[256];
+      summary(buf, sizeof(buf));
+      ESP_LOGI(TAG, "%s", buf);
+      vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    enter_sleep(s.set.interval_ms);
+  }
+  b.mode = next;
+  return next;
+}
+
+/**
+ * The firmware is about to sleep after a full wake: store the settings it
+ * holds in NVS and the warm level to learn the cold offset from.
+ */
+inline void before_sleep(const Settings &set, float warm_g) {
+  State &s = state();
+  Boot &b = boot();
+  s.set = set;
+  if (!std::isnan(warm_g)) {
+    // A new warm level (readings awake are warm-up corrected): the cold
+    // offset is learned again from it, and until then a visit's tare is this
+    // level (est_warm_g).
+    s.warm_g = warm_g;
+    s.base_g = NAN;
+    s.since_warm_ms = 0;
+    s.learn_sum = 0.0f;
+    s.learn_n = 0;
+  }
+  if (b.mode == Mode::HEARTBEAT) s.since_hb_ms = 0;
+  s.st.full_wakes++;
+  s.st.full_awake_ms += (esp_timer_get_time() - b.entry_us) / 1000;
+}
+
+/** Milliseconds that keep counting through deep sleep (RTC timer); restart at power-on. */
+inline uint32_t now_ms() {
+  return static_cast<uint32_t>(rtc_time_slowclk_to_us(rtc_time_get(), esp_clk_slowclk_cal_get()) / 1000ULL);
+}
+
+// ---------------------------------------------------------------- MQTT stats
+
+inline void jnum(char *&p, char *end, const char *key, double v, int dec) {
+  if (p >= end) return;
+  int n = std::isfinite(v) ? snprintf(p, end - p, "\"%s\":%.*f,", key, dec, v) : snprintf(p, end - p, "\"%s\":null,", key);
+  p += n > 0 ? n : 0;
+}
+
+/** The wake figures as JSON, for ${mqtt_topic}/stats (retained). */
+inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float rssi) {
+  State &s = state();
+  Boot &b = boot();
+  const Stats &st = s.st;
+  uint32_t idle = st.slept;
+  char *p = buf, *end = buf + len - 2;
+  p += snprintf(p, end - p, "{\"mode\":\"%s\",", mode_str(b.mode));
+  jnum(p, end, "wake_cause", b.cause, 0);
+  jnum(p, end, "boot_ms", b.wake_us / 1000.0, 1);
+  jnum(p, end, "wake_reading_g", b.wake_reading_g, 1);
+  jnum(p, end, "base_g", s.base_g, 1);
+  jnum(p, end, "warm_g", s.warm_g, 1);
+  jnum(p, end, "cold_offset_g", s.cold_off_g, 1);
+  jnum(p, end, "checks", st.checks, 0);
+  jnum(p, end, "visit_wakes", st.visit_wakes, 0);
+  jnum(p, end, "false_wakes", st.false_wakes, 0);
+  jnum(p, end, "timeouts", st.timeouts, 0);
+  jnum(p, end, "heartbeats", st.heartbeats, 0);
+  jnum(p, end, "check_awake_avg_ms", idle ? st.sum_awake_us / 1000.0 / idle : NAN, 2);
+  jnum(p, end, "check_awake_max_ms", idle ? st.max_awake_us / 1000.0 : NAN, 2);
+  jnum(p, end, "check_awake_min_ms", idle ? st.min_awake_us / 1000.0 : NAN, 2);
+  jnum(p, end, "boot_avg_ms", st.checks ? st.sum_wake_us / 1000.0 / st.checks : NAN, 2);
+  jnum(p, end, "settle_avg_ms", st.checks ? st.sum_ready_us / 1000.0 / st.checks : NAN, 2);
+  jnum(p, end, "full_wakes", st.full_wakes, 0);
+  jnum(p, end, "full_awake_s", st.full_awake_ms / 1000.0, 0);
+  jnum(p, end, "interval_s", s.set.interval_ms / 1000.0, 1);
+  jnum(p, end, "wake_threshold_g", s.set.wake_g, 0);
+  jnum(p, end, "battery_v", batt_v, 3);
+  jnum(p, end, "battery_pct", batt_pct, 1);
+  jnum(p, end, "rssi", rssi, 0);
+  if (p > buf && p[-1] == ',') p--;
+  *p++ = '}';
+  *p = '\0';
+}
+
+// ---------------------------------------------------------------- warm-up trace (bench)
+
+static const int TRACE_MAX_S = 300;
+
+struct Trace {
+  float sum[TRACE_MAX_S];
+  uint16_t n[TRACE_MAX_S];
+  int last = -1;
+  bool done = false;
+  char report[256];
+};
+
+inline Trace &trace() {
+  static Trace t;
+  return t;
+}
+
+/**
+ * One 10 SPS reading (absolute g, uncorrected) after a stretch of idle checks.
+ * Logs a 1 s mean per second since the HX711 powered up; after `dur_s`,
+ * reports each point against the mean of the last 30 s. true once, when done.
+ */
+inline bool trace_sample(float g, int dur_s) {
+  Trace &t = trace();
+  Boot &b = boot();
+  if (t.done || std::isnan(g)) return false;
+  if (dur_s > TRACE_MAX_S) dur_s = TRACE_MAX_S;
+  if (dur_s < 40) dur_s = 40;
+  float ts = (esp_timer_get_time() - b.powerup_us) / 1e6f;
+  int i = static_cast<int>(ts);
+  if (i >= TRACE_MAX_S) i = TRACE_MAX_S - 1;
+  if (i != t.last) {
+    if (t.last >= 0 && t.n[t.last]) ESP_LOGI(TAG, "warmup %3d s: %8.1f g", t.last, t.sum[t.last] / t.n[t.last]);
+    t.last = i;
+  }
+  t.sum[i] += g;
+  t.n[i]++;
+  if (ts < dur_s) return false;
+  float ref = 0.0f;
+  int rn = 0;
+  for (int k = dur_s - 30; k < dur_s; k++)
+    if (t.n[k]) {
+      ref += t.sum[k] / t.n[k];
+      rn++;
+    }
+  if (rn == 0) return false;
+  ref /= rn;
+  auto at = [&](int k) { return t.n[k] ? t.sum[k] / t.n[k] - ref : NAN; };
+  State &s = state();
+  snprintf(t.report, sizeof(t.report),
+           "vs last 30 s (%.1f g): check %+.1f, 0 s %+.1f, 1 s %+.1f, 5 s %+.1f, 10 s %+.1f, 20 s %+.1f, 45 s %+.1f, "
+           "60 s %+.1f, 90 s %+.1f g; learned cold offset %.1f g",
+           ref, s.last_check_g - ref, at(0), at(1), at(5), at(10), at(20), at(45), at(60), at(90), s.cold_off_g);
+  ESP_LOGI(TAG, "Warm-up trace: %s", t.report);
+  t.done = true;
+  return true;
+}
+
+}  // namespace box2
