@@ -1455,9 +1455,12 @@ class BoxMonitor {
   static constexpr int LID_HOLD = HZ;
   /**
    * Seating a lid presses 1.9-8.3 kg above the level it leaves (17 of 17
-   * recorded); a cat landing overshoots its own weight by 1.3 kg at most (54).
+   * recorded), but a gentle seating on 23 Nov pressed only 1.2 kg and the
+   * lid was missed. A cat landing overshoots its own weight by up to 1.3 kg
+   * (54 recorded), but that never gets here: a cat is caught before the lid
+   * is judged, and a step that isn't lid-sized still needs the box dead still.
    */
-  static constexpr float LID_PRESS_G = 1500.0f;
+  static constexpr float LID_PRESS_G = 1000.0f;
   /** A lid going on that also had a scoop come out still adds at least this. */
   static constexpr float LID_ON_MIN_G = 200.0f;
   /** ...and the box goes dead still within this many samples of the new level. */
