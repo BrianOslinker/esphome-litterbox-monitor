@@ -714,7 +714,7 @@ class StateAnalyzer {
     }
 
     // Downgrade short ELIMINATING periods. 8 s matches cat-health's
-    // StateAnalyzer (re-tuned 2026-08-19 on 1818 visits); at 5 s a cat
+    // StateAnalyzer (re-tuned on 1818 visits); at 5 s a cat
     // holding still for a few seconds while exploring read as an elimination.
     const int min_elim = 8 * HZ;
     for (int i = 0; i < n; i++) {
@@ -752,11 +752,16 @@ class StateAnalyzer {
       return elim[0].std_dev < threshold
                  ? EliminationType::URINATION
                  : EliminationType::DEFECATION;
-    if (ec == 2) {
-      bool a_uri = elim[0].std_dev < threshold;
-      bool b_uri = elim[1].std_dev < threshold;
-      if (a_uri != b_uri) return EliminationType::BOTH;
-    }
+    // Several periods that all read the same way are one elimination split
+    // by a shift of position (a cat repositioning mid-poop), not a mystery.
+    const bool first_uri = elim[0].std_dev < threshold;
+    bool mixed = false;
+    for (int i = 1; i < ec; i++)
+      if ((elim[i].std_dev < threshold) != first_uri) mixed = true;
+    if (!mixed)
+      return first_uri ? EliminationType::URINATION
+                       : EliminationType::DEFECATION;
+    if (ec == 2) return EliminationType::BOTH;
     return EliminationType::UNKNOWN;
   }
 
