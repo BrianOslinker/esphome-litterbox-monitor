@@ -33,6 +33,9 @@
 #include "freertos/task.h"
 #include "soc/rtc.h"
 
+// Four HX711s, one per corner cell, on one PD_SCK (shared with the sensor).
+#include "esphome/components/quad_hx711/quad_hx711_core.h"
+
 namespace box2 {
 
 static const char *const TAG = "box2";
@@ -70,7 +73,8 @@ struct Timing {
 
 struct Stats {
   uint32_t checks;
-  uint32_t timeouts;   // HX711 never became ready
+  uint32_t timeouts;   // an HX711 never became ready
+  uint32_t late_reads;  // a sample discarded: a cell's DOUT low after the read
   uint32_t false_wakes;  // first reading over the threshold, confirm not
   uint32_t visit_wakes;
   uint32_t heartbeats;
@@ -85,7 +89,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52003;  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52004;  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -96,6 +100,7 @@ struct Settings {
   uint16_t bench_log_every;  // 0 = off; else linger + log every Nth check
   bool sps80;            // drive RATE high for the check
   bool warmup_correction;
+  float trim[quadhx::CH];  // per-cell multipliers (the sensor's trims)
 };
 
 struct State {
@@ -121,6 +126,7 @@ struct State {
   uint8_t last_mode;
   float last_check_g;
   float last_confirm_g;
+  uint8_t missing_mask;  // cells that didn't answer on the last timeout (bit 0 = cell 1)
 };
 
 inline State &state() {
@@ -135,7 +141,8 @@ struct Boot {
   int64_t entry_us = 0;
   int64_t powerup_us = -1;  // esp_timer when the HX711 was powered up this boot
   uint32_t wake_us = 0;
-  gpio_num_t dout = GPIO_NUM_NC, sck = GPIO_NUM_NC, rate = GPIO_NUM_NC, button = GPIO_NUM_NC;
+  quadhx::Pins hx{GPIO_NUM_NC, {GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC, GPIO_NUM_NC}};
+  gpio_num_t sck = GPIO_NUM_NC, rate = GPIO_NUM_NC, button = GPIO_NUM_NC;
   float wake_reading_g = NAN;
   float est_warm_g = NAN;  // drift-corrected warm level at wake, NAN if unknown
 };
@@ -147,7 +154,7 @@ inline Boot &boot() {
 
 inline bool calibrated(const Settings &s) { return s.cal_coef != 0.0f && std::isfinite(s.cal_coef) && s.cal_coef != 1.0f; }
 
-inline float counts_to_g(const Settings &s, int32_t c) { return (static_cast<float>(c) - s.cal_tare) / s.cal_coef * 1000.0f; }
+inline float counts_to_g(const Settings &s, float c) { return (c - s.cal_tare) / s.cal_coef * 1000.0f; }
 
 inline uint32_t ticks_to_us(uint64_t ticks) {
   return static_cast<uint32_t>(rtc_time_slowclk_to_us(ticks, esp_clk_slowclk_cal_get()));
@@ -155,35 +162,43 @@ inline uint32_t ticks_to_us(uint64_t ticks) {
 
 // ---------------------------------------------------------------- HX711
 
-/** Wait for a conversion and clock it out (gain 128, channel A). false on timeout. */
-inline bool hx_read(int32_t *out, uint32_t timeout_us) {
+/**
+ * Wait until all four cells have a conversion, clock them out together and
+ * return the trimmed sum in counts. A sample a cell finished converting during
+ * (DOUT low after the read) is dropped and the next one taken. false on timeout,
+ * with the cells that never answered in state().missing_mask.
+ */
+inline bool hx_read(float *out, uint32_t timeout_us) {
   Boot &b = boot();
+  State &s = state();
   int64_t t0 = esp_timer_get_time();
-  while (gpio_get_level(b.dout)) {
-    if (esp_timer_get_time() - t0 > timeout_us) return false;
-    // A tick at most: at 80 SPS a conversion is 12.5 ms, and the idle task
-    // halts the CPU meanwhile instead of spinning.
-    vTaskDelay(1);
+  uint8_t stuck = 0;  // cells whose DOUT was low after the last read
+  for (;;) {
+    uint8_t ready;
+    while ((ready = quadhx::ready_mask(b.hx)) != quadhx::ALL) {
+      if (esp_timer_get_time() - t0 > timeout_us) {
+        s.missing_mask = stuck ? stuck : static_cast<uint8_t>(~ready & quadhx::ALL);
+        return false;
+      }
+      // A tick at most: at 80 SPS a conversion is 12.5 ms, and the idle task
+      // halts the CPU meanwhile instead of spinning.
+      vTaskDelay(1);
+    }
+    int32_t raw[quadhx::CH];
+    uint8_t late = 0;
+    if (quadhx::read(b.hx, raw, &late) == quadhx::Read::OK) {
+      *out = quadhx::weighted(raw, s.set.trim);
+      return true;
+    }
+    s.st.late_reads++;
+    stuck = late;
+    // A DOUT that stays low after every read is a loose or shorted wire, not
+    // timing: give up like a missing chip.
+    if (esp_timer_get_time() - t0 > timeout_us) {
+      s.missing_mask = late;
+      return false;
+    }
   }
-  uint32_t data = 0;
-  // PD_SCK high for over 60 us powers the HX711 down: nothing may interrupt this.
-  static portMUX_TYPE mux = portMUX_INITIALIZER_UNLOCKED;
-  portENTER_CRITICAL(&mux);
-  for (int i = 0; i < 24; i++) {
-    gpio_set_level(b.sck, 1);
-    esp_rom_delay_us(1);
-    data = (data << 1) | (gpio_get_level(b.dout) ? 1u : 0u);
-    gpio_set_level(b.sck, 0);
-    esp_rom_delay_us(1);
-  }
-  gpio_set_level(b.sck, 1);  // 25th pulse: gain 128 next time
-  esp_rom_delay_us(1);
-  gpio_set_level(b.sck, 0);
-  esp_rom_delay_us(1);
-  portEXIT_CRITICAL(&mux);
-  if (data & 0x800000u) data |= 0xFF000000u;
-  *out = static_cast<int32_t>(data);
-  return true;
 }
 
 inline void hx_power_down() {
@@ -253,10 +268,11 @@ inline void summary(char *buf, size_t len) {
   float avg_wake = st.checks ? st.sum_wake_us / 1000.0f / st.checks : NAN;
   float avg_ready = st.checks ? st.sum_ready_us / 1000.0f / st.checks : NAN;
   snprintf(buf, len,
-           "%u checks: awake %.1f ms avg (%.1f-%.1f), boot %.1f, settle %.1f; %u wakes, %u false, %u timeouts, "
-           "%u hb; full wakes %u, %.0f s; base %.1f g, cold off %.1f g",
+           "%u checks: awake %.1f ms avg (%.1f-%.1f), boot %.1f, settle %.1f; %u wakes, %u false, %u timeouts "
+           "(cells 0x%X), %u late; %u hb; full wakes %u, %.0f s; base %.1f g, cold off %.1f g",
            (unsigned) st.checks, avg_awake, st.min_awake_us / 1000.0f, st.max_awake_us / 1000.0f, avg_wake, avg_ready,
-           (unsigned) st.visit_wakes, (unsigned) st.false_wakes, (unsigned) st.timeouts, (unsigned) st.heartbeats,
+           (unsigned) st.visit_wakes, (unsigned) st.false_wakes, (unsigned) st.timeouts, (unsigned) s.missing_mask,
+           (unsigned) st.late_reads, (unsigned) st.heartbeats,
            (unsigned) st.full_wakes, st.full_awake_ms / 1000.0f, s.base_g, s.cold_off_g);
 }
 
@@ -296,7 +312,8 @@ inline float warmup_correction_g() {
 // ---------------------------------------------------------------- the check
 
 struct Pins {
-  int dout, sck, rate, button;
+  int dout[quadhx::CH];  // cell 1..4
+  int sck, rate, button;     // one PD_SCK and one RATE line for all four chips
 };
 
 /** Settle + one conversion's slack: 50 ms at 80 SPS, 400 ms at 10 SPS (no RATE mod). */
@@ -320,8 +337,9 @@ inline Mode early_check(const Pins &p) {
   State &s = state();
   b.entry_us = esp_timer_get_time();
   uint64_t tick_now = rtc_time_get();
-  b.dout = static_cast<gpio_num_t>(p.dout);
   b.sck = static_cast<gpio_num_t>(p.sck);
+  b.hx.sck = b.sck;
+  for (int c = 0; c < quadhx::CH; c++) b.hx.dout[c] = static_cast<gpio_num_t>(p.dout[c]);
   b.rate = p.rate >= 0 ? static_cast<gpio_num_t>(p.rate) : GPIO_NUM_NC;
   b.button = p.button >= 0 ? static_cast<gpio_num_t>(p.button) : GPIO_NUM_NC;
   b.cause = esp_sleep_get_wakeup_cause();
@@ -337,7 +355,7 @@ inline Mode early_check(const Pins &p) {
   gpio_hold_dis(b.sck);
   if (b.rate != GPIO_NUM_NC) gpio_hold_dis(b.rate);
   gpio_config_t in = {};
-  in.pin_bit_mask = 1ULL << b.dout;
+  for (int c = 0; c < quadhx::CH; c++) in.pin_bit_mask |= 1ULL << b.hx.dout[c];
   in.mode = GPIO_MODE_INPUT;
   gpio_config(&in);
   if (b.button != GPIO_NUM_NC) rtc_gpio_deinit(b.button);
@@ -367,7 +385,7 @@ inline Mode early_check(const Pins &p) {
   if (b.rate != GPIO_NUM_NC) gpio_set_level(b.rate, s.set.sps80 ? 1 : 0);
   gpio_set_level(b.sck, 0);  // power up
   b.powerup_us = esp_timer_get_time();
-  int32_t c1 = 0, c2 = 0, c3 = 0;
+  float c1 = 0, c2 = 0, c3 = 0;
   bool ok = hx_read(&c1, READY_TIMEOUT_US);
   t.ready_us = static_cast<uint32_t>(esp_timer_get_time() - b.powerup_us);
   ok = ok && hx_read(&c2, READY_TIMEOUT_US);  // the first conversion is discarded
@@ -519,6 +537,8 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "visit_wakes", st.visit_wakes, 0);
   jnum(p, end, "false_wakes", st.false_wakes, 0);
   jnum(p, end, "timeouts", st.timeouts, 0);
+  jnum(p, end, "missing_cells_mask", s.missing_mask, 0);
+  jnum(p, end, "late_reads", st.late_reads, 0);
   jnum(p, end, "heartbeats", st.heartbeats, 0);
   jnum(p, end, "check_awake_avg_ms", idle ? st.sum_awake_us / 1000.0 / idle : NAN, 2);
   jnum(p, end, "check_awake_max_ms", idle ? st.max_awake_us / 1000.0 : NAN, 2);
