@@ -114,10 +114,43 @@ once("  - platform: homeassistant\n    timezone: ${timezone}\n    id: homeassist
 once("id(homeassistant_time)", "id(sntp_time)", count=s.count("id(homeassistant_time)"))
 
 # --- HX711
-once('''    dout_pin: GPIO32
+once('''  - platform: hx711
+    id: hx711_analog_value
+    name: "Analog sensor value"
+    dout_pin: GPIO32
     clk_pin: GPIO33
-''', '''    dout_pin: GPIO${hx711_dout_pin}
+    gain: 128
+    update_interval: 100ms
+''', '''  # Box 2: four HX711s, one per corner cell; the state is their trimmed sum
+  # in counts, so the calibration below works as it does on box 1.
+  - platform: quad_hx711
+    id: hx711_analog_value
+    name: "Analog sensor value"
+    dout_pins:
+      - GPIO${hx711_dout1_pin}
+      - GPIO${hx711_dout2_pin}
+      - GPIO${hx711_dout3_pin}
+      - GPIO${hx711_dout4_pin}
     clk_pin: GPIO${hx711_sck_pin}
+    update_interval: 100ms
+    # Per-cell counts, averaged so MQTT isn't flooded (diagnostic, for the
+    # corner calibration and for spotting a failing cell).
+    cell_1:
+      name: "Cell 1 Counts"
+      filters: [throttle_average: 5s]
+    cell_2:
+      name: "Cell 2 Counts"
+      filters: [throttle_average: 5s]
+    cell_3:
+      name: "Cell 3 Counts"
+      filters: [throttle_average: 5s]
+    cell_4:
+      name: "Cell 4 Counts"
+      filters: [throttle_average: 5s]
+    on_snapshot:
+      - text_sensor.template.publish:
+          id: corner_snapshot
+          state: !lambda return x;
 ''')
 once('''          return (x - id(calibration_tare)) / id(calibration_coefficient);
 ''', '''          return (x - id(calibration_tare)) / id(calibration_coefficient);

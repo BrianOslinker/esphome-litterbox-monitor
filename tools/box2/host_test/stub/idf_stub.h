@@ -1,6 +1,7 @@
 #pragma once
 #include <cstdint>
 #include <csetjmp>
+#include <cmath>
 #include <cstdio>
 typedef int gpio_num_t;
 #define GPIO_NUM_NC (-1)
@@ -29,16 +30,35 @@ inline uint64_t rtc_time_get() { return (uint64_t) (g_now_us / 7); }  // ~150 kH
 inline uint32_t esp_clk_slowclk_cal_get() { return 7; }
 inline uint64_t rtc_time_slowclk_to_us(uint64_t t, uint32_t cal) { return t * cal; }
 inline uint64_t rtc_time_us_to_slowclk(uint64_t us, uint32_t cal) { return us / cal; }
+// Four fake HX711s: DOUT on GPIO 1, 3, 7, 8, shared PD_SCK on GPIO 2. Each
+// holds g_weight_counts / 4 / its trim, so the trimmed sum is g_weight_counts.
+// State: 0 idle (next query starts a sample), 1 shifting, 2 read (DOUT high
+// until the next vTaskDelay). g_late_n: that many reads leave cell 3's DOUT
+// low afterwards (a conversion finished mid-read).
+static const int FAKE_DOUT[4] = {1, 3, 7, 8};
+static const float FAKE_TRIM[4] = {1.1f, 0.9f, 1.0f, 1.0f};
+inline int fake_chip(gpio_num_t p) { for (int c = 0; c < 4; c++) if (FAKE_DOUT[c] == p) return c; return -1; }
+extern int g_state; extern uint32_t g_cdata[4]; extern int g_late_n;
 inline void gpio_set_level(gpio_num_t p, int v) {
-  if (p == 2) { if (v && !g_sck && g_reading) { g_bit++; } g_sck = v; }
+  if (p == 2) { if (v && !g_sck && g_state == 1) g_bit++; g_sck = v; }
 }
 inline int gpio_get_level(gpio_num_t p) {
-  if (p != 1) return 1;
-  if (g_reading && g_bit >= 25) g_reading = 0;
+  int c = fake_chip(p);
+  if (c < 0) return 1;
   if (g_dead) { g_now_us += 1000; return 1; }
-  if (!g_reading) { float w = g_seq_i < g_seq_n ? g_seq[g_seq_i++] : g_weight_counts; g_reading = 1; g_bit = 0; g_data = ((uint32_t)(int32_t) w) & 0xFFFFFF; g_now_us += 12500; return 0; }
+  if (g_state == 1 && g_bit >= 25) {
+    g_state = 2;
+    if (g_late_n > 0) { g_late_n--; g_state = 3; }  // cell 3 low after the read
+  }
+  if (g_state == 3) return c == 2 ? 0 : 1;
+  if (g_state == 2) return 1;
+  if (g_state == 0) {
+    float w = g_seq_i < g_seq_n ? g_seq[g_seq_i++] : g_weight_counts;
+    for (int k = 0; k < 4; k++) g_cdata[k] = ((uint32_t)(int32_t) lroundf(w / 4 / FAKE_TRIM[k])) & 0xFFFFFF;
+    g_state = 1; g_bit = 0; g_now_us += 12500;
+  }
   if (g_bit < 1) return 0;
-  return (g_data >> (24 - g_bit)) & 1;
+  return (g_cdata[c] >> (24 - g_bit)) & 1;
 }
 inline void gpio_config(const gpio_config_t *) {}
 inline void gpio_hold_en(gpio_num_t) {}
@@ -47,7 +67,7 @@ inline void rtc_gpio_deinit(gpio_num_t) {}
 inline void rtc_gpio_pullup_en(gpio_num_t) {}
 inline void rtc_gpio_pulldown_dis(gpio_num_t) {}
 inline void esp_rom_delay_us(int) {}
-inline void vTaskDelay(int t) { g_now_us += t * 1000; }
+inline void vTaskDelay(int t) { g_now_us += t * 1000; if (g_state >= 2) g_state = 0; }
 inline esp_sleep_wakeup_cause_t esp_sleep_get_wakeup_cause() { return g_cause; }
 inline void esp_sleep_pd_config(int, int) {}
 inline void esp_sleep_enable_ext1_wakeup_io(uint64_t, int) {}

@@ -1,7 +1,8 @@
 #include "idf_stub.h"
-int64_t g_now_us; float g_weight_counts; int g_sck, g_bit, g_reading; uint32_t g_data;
+int64_t g_now_us; float g_weight_counts; int g_sck, g_bit;
 float g_seq[8]; int g_seq_n, g_seq_i; bool g_dead;
 int g_cause; jmp_buf g_sleep_jmp; uint64_t g_sleep_us;
+int g_state; uint32_t g_cdata[4]; int g_late_n;
 #include "box2_power.h"
 #include <cassert>
 #include <cmath>
@@ -11,14 +12,14 @@ static float g_to_counts(float g) { return TARE + g / 1000.0f * COEF; }
 // Run one boot; returns mode (CHECK if it slept)
 static box2::Mode run_boot(float weight_g) {
   g_weight_counts = g_to_counts(weight_g);
-  g_reading = 0; g_bit = 0;
+  g_state = 0; g_bit = 0;
   box2::boot() = box2::Boot{};
   if (setjmp(g_sleep_jmp)) { g_now_us += g_sleep_us + 150000; return box2::Mode::CHECK; }
-  box2::Mode m = box2::early_check({1, 2, 4, 0});
+  box2::Mode m = box2::early_check({{1, 3, 7, 8}, 2, 4, 0});
   return m;
 }
 static void sleep_from_firmware(float warm_g) {
-  box2::Settings set{TARE, COEF, 5000, 100, 3600, 0, true, true};
+  box2::Settings set{TARE, COEF, 5000, 100, 3600, 0, true, true, {1.1f, 0.9f, 1.0f, 1.0f}};
   box2::before_sleep(set, warm_g);
   if (setjmp(g_sleep_jmp)) { g_now_us += g_sleep_us + 150000; return; }
   box2::enter_sleep(5000);
@@ -56,6 +57,14 @@ int main() {
     assert(s.st.false_wakes == f0 + 1);
     printf("glitch: false wake counted, slept\n");
   }
+  // a conversion finishing mid-read (cell 3 DOUT low after it): sample dropped, the next one used, no wake
+  {
+    uint32_t l0 = s.st.late_reads;
+    g_late_n = 1;
+    assert(run_boot(5025) == Mode::CHECK);
+    assert(s.st.late_reads == l0 + 1 && g_late_n == 0);
+    printf("late read: dropped and retried, slept\n");
+  }
   // cat steps in: 5.8 kg
   Mode m = run_boot(5025 + 5800);
   printf("cat: mode %s, wake reading %.0f, est_warm %.1f\n", box2::mode_str(m), box2::boot().wake_reading_g, box2::boot().est_warm_g);
@@ -79,6 +88,11 @@ int main() {
   box2::log_ring(3);
   // HX711 missing: heartbeat (report), not maintenance
   g_dead = true; Mode md = run_boot(0); g_dead = false;
+  assert(s.missing_mask == 0x0F);
+  // a cell whose DOUT stays low after every read (shorted wire): times out too, no hang
+  g_late_n = 1000; Mode ms = run_boot(4565); g_late_n = 0;
+  printf("stuck-low cell: %s, missing mask 0x%X\n", box2::mode_str(ms), s.missing_mask);
+  assert(ms == Mode::HEARTBEAT && s.missing_mask == 0x04);
   printf("dead HX711: %s, timeouts %u\n", box2::mode_str(md), s.st.timeouts);
   assert(md == Mode::HEARTBEAT);
   // warm-up correction share
