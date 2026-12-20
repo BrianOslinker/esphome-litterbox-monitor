@@ -854,8 +854,10 @@ class StateAnalyzer {
           tmp[i].state == AnalyzerState::OCCUPIED &&
           tmp[i + 1].state == AnalyzerState::ELIMINATING &&
           (tmp[i].end - tmp[i].start) < (int)STABLE_MERGE_GAP &&
-          (tmp[i - 1].end - tmp[i - 1].start) > HZ &&
-          (tmp[i + 1].end - tmp[i + 1].start) > HZ) {
+          // At least 1 s each side (was "more than 1 s"): a still stretch
+          // held for exactly 1.0 s after a twitch was left unmerged.
+          (tmp[i - 1].end - tmp[i - 1].start) >= HZ &&
+          (tmp[i + 1].end - tmp[i + 1].start) >= HZ) {
         tmp[i - 1].end = tmp[i + 1].end;
         for (int j = i; j < n - 2; j++) tmp[j] = tmp[j + 2];
         n -= 2;
@@ -912,11 +914,16 @@ class StateAnalyzer {
       return elim[0].std_dev < threshold
                  ? EliminationType::URINATION
                  : EliminationType::DEFECATION;
-    if (ec == 2) {
-      bool a_uri = elim[0].std_dev < threshold;
-      bool b_uri = elim[1].std_dev < threshold;
-      if (a_uri != b_uri) return EliminationType::BOTH;
-    }
+    // Several periods that all read the same way are one elimination split
+    // by a shift of position (a cat repositioning mid-poop), not a mystery.
+    const bool first_uri = elim[0].std_dev < threshold;
+    bool mixed = false;
+    for (int i = 1; i < ec; i++)
+      if ((elim[i].std_dev < threshold) != first_uri) mixed = true;
+    if (!mixed)
+      return first_uri ? EliminationType::URINATION
+                       : EliminationType::DEFECATION;
+    if (ec == 2) return EliminationType::BOTH;
     return EliminationType::UNKNOWN;
   }
 
@@ -1453,9 +1460,12 @@ class BoxMonitor {
   static constexpr int LID_HOLD = HZ;
   /**
    * Seating a lid presses 1.9-8.3 kg above the level it leaves (17 of 17
-   * recorded); a cat landing overshoots its own weight by 1.3 kg at most (54).
+   * recorded), but a gentle seating on 23 Nov pressed only 1.2 kg and the
+   * lid was missed. A cat landing overshoots its own weight by up to 1.3 kg
+   * (54 recorded), but that never gets here: a cat is caught before the lid
+   * is judged, and a step that isn't lid-sized still needs the box dead still.
    */
-  static constexpr float LID_PRESS_G = 1500.0f;
+  static constexpr float LID_PRESS_G = 1000.0f;
   /** A lid going on that also had a scoop come out still adds at least this. */
   static constexpr float LID_ON_MIN_G = 200.0f;
   /** ...and the box goes dead still within this many samples of the new level. */
