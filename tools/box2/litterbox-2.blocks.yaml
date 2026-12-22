@@ -653,11 +653,11 @@ wifi:
                 App.run_safe_shutdown_hooks();
                 box2::enter_sleep(set.interval_ms);
           else:
-            - logger.log:
-                tag: box2
-                level: INFO
-                format: "Not going to sleep (%s): new firmware on trial"
-                args: ["reason.c_str()"]
+            # Once per trial: the sleep check asks again every second.
+            - lambda: |-
+                static bool said = false;
+                if (!said) ESP_LOGI("box2", "Not going to sleep (%s): new firmware on trial", reason.c_str());
+                said = true;
 
   # Bench: one reading of the warm-up trace (kg, absolute, uncorrected).
   - id: warmup_trace_sample
