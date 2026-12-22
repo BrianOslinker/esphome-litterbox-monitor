@@ -1,0 +1,278 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Calibrate the scale</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1d2521;--dim:#5d6963;--line:#d5dad6;--go:#176b4d;--goink:#fff;--ok:#1c7a50;--now:#c25a10;--bad:#b3261e;--plate:#e9ece8}
+@media(prefers-color-scheme:dark){:root{--bg:#141816;--card:#1e2421;--ink:#e8ede9;--dim:#9aa8a0;--line:#39423d;--go:#58c496;--goink:#0c1f17;--ok:#58c496;--now:#f29a55;--bad:#ff8a80;--plate:#29312d}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:860px;margin:auto;padding:16px;display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:760px){main{grid-template-columns:minmax(0,1fr) 270px}header,#net{grid-column:1/-1}}
+h1{font-size:22px;margin:0}h2{font-size:23px;line-height:1.2;margin:0 0 6px}p{margin:0 0 12px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px}
+.dim{color:var(--dim);font-size:15px}
+#bar{height:8px;border-radius:4px;background:var(--line);margin-top:10px;overflow:hidden}
+#bar i{display:block;height:100%;width:0;background:var(--ok);transition:width .3s}
+svg{display:block;width:100%;max-width:340px;margin:6px auto 14px}
+button{font:inherit;font-weight:600;min-height:48px;padding:10px 18px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer}
+button.go{background:var(--go);color:var(--goink);border-color:var(--go)}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:3px solid var(--now);outline-offset:2px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+input{font:inherit;font-size:20px;width:130px;padding:9px;border-radius:8px;border:1px solid var(--dim);background:var(--bg);color:var(--ink)}
+.msg{border-left:4px solid var(--now);padding:8px 12px;margin:0 0 14px;background:var(--bg)}
+.msg.bad{border-color:var(--bad)}.msg.ok{border-color:var(--ok)}
+ol{list-style:none;margin:0;padding:0}
+li{display:flex;align-items:center;gap:9px;min-height:34px;color:var(--dim);font-size:15px}
+li b{width:22px;height:22px;flex:none;border-radius:50%;border:2px solid var(--line);font-size:13px;line-height:18px;text-align:center}
+li.done{color:var(--ink)}li.done b{background:var(--ok);border-color:var(--ok);color:var(--card)}
+li.now{color:var(--ink);font-weight:700}li.now b{border-color:var(--now);background:var(--now)}
+li button{margin-left:auto;min-height:30px;padding:2px 10px;font-size:13px;font-weight:500}
+table{border-collapse:collapse;width:100%;margin:0 0 14px;font-variant-numeric:tabular-nums}
+td,th{text-align:left;padding:5px 8px 5px 0;border-bottom:1px solid var(--line);font-size:15px}
+.big{font-size:44px;font-weight:700;font-variant-numeric:tabular-nums;line-height:1.1}
+a{color:var(--go)}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Calibrate the scale</h1><div id="bar"><i></i></div></header>
+<div id="net" class="msg bad" role="alert" hidden></div>
+<section class="card" id="stage" aria-live="polite"></section>
+<nav class="card" aria-label="Steps"><ol id="list"></ol><p class="dim" style="margin:10px 0 0"><button id="over">Start over</button></p></nav>
+</main>
+<script>
+/*MATH*/
+// The same QUADCAL measurements tools/quad_cal_fit.py reads. x, y: place on the
+// plate seen from above, front at the bottom. cell: the one that should carry most.
+const STEPS=[
+ {k:'empty',n:'Empty plate'},
+ {n:'Front left corner',x:0,y:1,cell:0},{n:'Front right corner',x:1,y:1,cell:1},{n:'Back left corner',x:0,y:0,cell:2},
+ {k:'empty',n:'Empty again'},
+ {n:'Back right corner',x:1,y:0,cell:3},{n:'Centre',x:.5,y:.5},{n:'Front middle',x:.5,y:1},
+ {k:'empty',n:'Empty again'},
+ {n:'Back middle',x:.5,y:0},{n:'Left middle',x:0,y:.5},{n:'Right middle',x:1,y:.5},
+ {k:'empty',n:'Empty, last time'}];
+const CELL=['front left','front right','back left','back right'];
+const sumAbs=a=>a.reduce((s,v)=>s+Math.abs(v),0);
+const median=a=>{const b=[...a].sort((p,q)=>p-q),m=b.length>>1;return b.length%2?b[m]:(b[m-1]+b[m])/2};
+
+function parseLine(s){
+  const m=/QUADCAL w=(-?[\d.]+) n=(\d+) c=([-\d.,]+) sd=([-\d.,]+)/.exec(s||'');
+  if(!m)return null;
+  const c=m[3].split(',').map(Number),sd=m[4].split(',').map(Number);
+  return c.length==4&&sd.length==4&&[...c,...sd].every(Number.isFinite)?{w:+m[1],c,sd}:null;
+}
+// Empty counts at time t: between the empty readings before and after it, so slow drift cancels.
+function zeroAt(res,t){
+  const z=Object.values(res).filter(r=>r.w===0).sort((a,b)=>a.t-b.t);
+  if(!z.length)return null;
+  const a=z.filter(r=>r.t<=t).pop(),b=z.find(r=>r.t>t);
+  if(!a||!b)return (a||b).c;
+  const f=(t-a.t)/(b.t-a.t);
+  return a.c.map((v,k)=>v+f*(b.c[k]-v));
+}
+function loads(res){
+  return Object.entries(res).filter(([,r])=>r.w>0).map(([i,r])=>{const z=zeroAt(res,r.t);return z&&{i:+i,w:r.w,d:r.c.map((v,k)=>v-z[k])}}).filter(Boolean);
+}
+const perGram=res=>{const l=loads(res);return l.length?median(l.map(r=>sumAbs(r.d)/r.w)):null};
+
+// Is a new reading believable? null, or what to tell the user. `res` holds the earlier ones.
+function judge(i,r,res,w){
+  const s=STEPS[i],others={...res};delete others[i];
+  const cpg=perGram(others),z=zeroAt(others,r.t),noise=Math.max(...r.sd);
+  if(cpg&&noise/cpg>2)return 'Something moved while measuring. Keep hands off and measure again.';
+  if(s.k){
+    if(cpg&&z&&sumAbs(r.c.map((v,k)=>v-z[k]))/cpg>.2*w)return 'The plate does not look empty. Take everything off and measure again.';
+    return null;
+  }
+  const d=r.c.map((v,k)=>v-z[k]),tot=sumAbs(d);
+  if(cpg?tot/cpg<.5*w:tot<50*Math.max(noise,1))return 'That looks like no weight, or not all of it. Check the weight is on the plate.';
+  if(!cpg&&noise/(tot/w)>2)return 'Something moved while measuring. Keep hands off and measure again.';
+  if(cpg&&tot/cpg>1.7*w)return 'That looks like too much weight. Only the known weight should be on the plate.';
+  if(s.cell!=null){
+    const top=d.map(Math.abs).indexOf(Math.max(...d.map(Math.abs)));
+    if(top!==s.cell)return 'Cell '+(top+1)+' ('+CELL[top]+') carried the most, but cell '+(s.cell+1)+' ('+CELL[s.cell]+') should have. If the weight is in the right place, two cells are wired to each other\u2019s input, or cell '+(s.cell+1)+' is not working.';
+  }
+  return null;
+}
+function solve4(A,b){
+  const a=A.map((r,i)=>[...r,b[i]]);
+  for(let c=0;c<4;c++){
+    let p=c;for(let r=c;r<4;r++)if(Math.abs(a[r][c])>Math.abs(a[p][c]))p=r;
+    if(Math.abs(a[p][c])<1e-12)return null;
+    [a[c],a[p]]=[a[p],a[c]];
+    for(let r=0;r<4;r++)if(r!==c){const f=a[r][c]/a[c][c];for(let k=c;k<5;k++)a[r][k]-=f*a[c][k]}
+  }
+  return a.map((r,i)=>r[4]/r[i]);
+}
+// Grams per count of each cell, by least squares. A stiff plate never twists, and then the
+// readings can't separate the cells fully: a weak pull towards "all cells alike" (10 %, against
+// 1 g of reading error) decides only what the readings leave open.
+function fit(res){
+  const L=loads(res);
+  if(L.length<6)return null;
+  const sign=[0,1,2,3].map(k=>{const top=L.reduce((a,b)=>Math.abs(b.d[k])>Math.abs(a.d[k])?b:a);return top.d[k]<0?-1:1});
+  let g0=median(L.map(r=>r.w/r.d.reduce((s,v,k)=>s+v*sign[k],0))),m,X,N;
+  for(let it=0;it<3;it++){
+    X=L.map(r=>r.d.map((v,k)=>v*sign[k]*g0));
+    N=[0,1,2,3].map(i=>[0,1,2,3].map(j=>X.reduce((s,x)=>s+x[i]*x[j],0)));
+    const rhs=[0,1,2,3].map(i=>X.reduce((s,x,n)=>s+x[i]*L[n].w,0)+100);
+    m=solve4(N.map((r,i)=>r.map((v,j)=>v+(i===j?100:0))),rhs);
+    if(!m||!m.every(Number.isFinite))return null;
+    g0*=(m[0]+m[1]+m[2]+m[3])/4;
+  }
+  X=L.map(r=>r.d.map((v,k)=>v*sign[k]*g0));
+  const g=m.map((v,k)=>v*sign[k]*g0*4/(m[0]+m[1]+m[2]+m[3]));
+  const err=L.map(r=>({i:r.i,w:r.w,g:r.d.reduce((s,v,k)=>s+v*g[k],0)-r.w}));
+  const rms=Math.sqrt(err.reduce((s,e)=>s+e.g*e.g,0)/Math.max(1,L.length-4));
+  const loose=[0,1,2,3].some(k=>{const u=solve4(N,[0,1,2,3].map(i=>+(i===k)));return !u||!(u[k]>0)||Math.max(.5,rms)*Math.sqrt(u[k])>.05});
+  const mean=sumAbs(g)/4,trim=g.map(v=>+(v/mean).toFixed(4));
+  const last=Object.values(res).filter(r=>r.w===0).sort((a,b)=>a.t-b.t).pop();
+  const dead=[0,1,2,3].filter(k=>Math.max(...L.map(r=>Math.abs(r.d[k])/sumAbs(r.d)))<.1);
+  return {trim,coef:1000/mean,tare:last.c.reduce((s,v,k)=>s+v*trim[k],0),err,loose,dead,
+    worst:err.reduce((a,b)=>Math.abs(b.g/b.w)>Math.abs(a.g/a.w)?b:a),odd:[0,1,2,3].filter(k=>Math.abs(Math.abs(trim[k])-1)>.15)};
+}
+/*END MATH*/
+
+const $=s=>document.querySelector(s),KEY='litterbox2-cal-1',WARM=90;
+let S=load(),live=null,lost=0,busy=null,note=null,held=null,sig='';
+function load(){try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&s.res&&Date.now()-s.t<72e5)return s}catch(e){}return {res:{},w:0,stage:'intro',t:Date.now()}}
+function save(){S.t=Date.now();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+const cur=()=>STEPS.findIndex((_,i)=>!S.res[i]);
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function call(path,post){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),6000);
+  try{const r=await fetch(path,{method:post?'POST':'GET',cache:'no-store',signal:c.signal});if(!r.ok)throw Error(r.status);return post?true:await r.json()}
+  finally{clearTimeout(t)}
+}
+async function refresh(){
+  try{live=await call('/calibrate/state');lost=0}catch(e){lost++}
+  const n=$('#net');let m='';
+  if(lost>2)m='Lost contact with the scale. Check it is powered and you are on the same Wi-Fi or its hotspot. Your finished steps are kept.';
+  else if(live&&live.miss)m='No reading from cell '+[0,1,2,3].filter(k=>live.miss>>k&1).map(k=>k+1+' ('+CELL[k]+')').join(', ')+'. Check the wiring of its HX711 board.';
+  if(n.textContent!==m)n.textContent=m;
+  n.hidden=!m;
+  draw();
+}
+async function poll(){for(;;){if(!busy)await refresh();await wait(S.stage==='check'?500:1000)}}
+
+async function measure(){
+  const i=cur(),st=STEPS[i],w=st.k?0:S.w;
+  note=null;held=null;
+  try{
+    for(let s=3;s>0;s--){busy='Hands off\u2026 '+s;draw();await wait(1000)}
+    const a=await call('/calibrate/state');
+    busy='Measuring, keep hands off\u2026';draw();
+    await call('/calibrate/snapshot?w='+w,true);
+    const end=Date.now()+20000;let b;
+    for(;;){
+      await wait(500);
+      try{b=await call('/calibrate/state')}catch(e){b=null}
+      if(b&&b.up<a.up)throw Error('The scale restarted. Measure this step again.');
+      if(b&&b.snaps>a.snaps)break;
+      if(Date.now()>end)throw Error(b&&b.miss?'A cell stopped answering, so nothing was saved. Check the wiring and measure again.':'The scale did not finish measuring. Try again.');
+    }
+    live=b;
+    const r=parseLine(b.line);
+    if(!r||Math.abs(r.w-w)>.06)throw Error('That measurement did not match this step. Measure again.');
+    r.t=Date.now();r.w=w;
+    const bad=judge(i,r,S.res,S.w);
+    if(bad){note=bad;held={i,r}}else keep(i,r);
+  }catch(e){note=/^(The|A|That) /.test(e.message)?e.message:'Could not reach the scale. Try again.'}
+  busy=null;draw();
+}
+function keep(i,r){S.res[i]=r;note=null;held=null;if(cur()<0)S.stage='review';save()}
+async function apply(f){
+  busy='Saving\u2026';note=null;draw();
+  try{
+    const a=await call('/calibrate/state');
+    await call('/calibrate/apply?t1='+f.trim[0]+'&t2='+f.trim[1]+'&t3='+f.trim[2]+'&t4='+f.trim[3]+'&coef='+f.coef.toFixed(3)+'&tare='+f.tare.toFixed(2),true);
+    let ok=false;
+    for(let n=0;n<16&&!ok;n++){await wait(500);try{live=await call('/calibrate/state');ok=live.applied>a.applied}catch(e){}}
+    if(!ok)throw 0;
+    S.stage='check';save();
+  }catch(e){note='The scale did not confirm the save. Try again.'}
+  busy=null;draw();
+}
+function redo(i){if(busy)return;delete S.res[i];S.stage='steps';note=held=null;save();draw()}
+
+function plate(i){
+  const px=v=>58+v*184,py=v=>40+v*144;
+  let s='<svg viewBox="0 0 300 246" role="img" aria-label="Plate from above, front at the bottom: '+(i<0?'all spots measured':STEPS[i].n)+'"><rect x="24" y="8" width="252" height="208" rx="14" fill="var(--plate)" stroke="var(--line)" stroke-width="2"/>';
+  STEPS.forEach((st,k)=>{
+    if(st.k)return;const x=px(st.x),y=py(st.y),done=!!S.res[k];
+    if(k===i)s+='<circle cx="'+x+'" cy="'+y+'" r="25" fill="var(--now)"/><text x="'+x+'" y="'+(y+5)+'" text-anchor="middle" font-size="14" font-weight="700" fill="var(--card)">here</text>';
+    else s+='<circle cx="'+x+'" cy="'+y+'" r="13" fill="'+(done?'var(--ok)':'none')+'" stroke="'+(done?'var(--ok)':'var(--dim)')+'" stroke-width="2" '+(done?'':'stroke-dasharray="4 4"')+'/>'+(done?'<text x="'+x+'" y="'+(y+6)+'" text-anchor="middle" font-size="16" font-weight="700" fill="var(--card)">\u2713</text>':'');
+  });
+  return s+'<text x="150" y="238" text-anchor="middle" font-size="15" font-weight="600" fill="var(--dim)">FRONT (you stand here)</text></svg>';
+}
+const msg=(t,c)=>'<p class="msg '+(c||'')+'">'+t+'</p>';
+function draw(){
+  const i=S.stage==='steps'?cur():-1;
+  let h='';
+  if(S.stage==='intro'){
+    h='<h2>Before you start</h2><p>You need one weight you know exactly, about 2 kg, small enough to sit over one corner. It takes about 5 minutes.</p><p>Put the plate on its feet, right way up, with nothing on it.</p>'+
+      (live&&live.cal.coef!==1?msg('This scale is already calibrated. Nothing changes until you save at the end.'):'')+
+      '<p><label for="w">Your weight, in grams</label></p><div class="row"><input id="w" type="number" inputmode="decimal" min="500" max="15000" step="0.1" value="'+(S.w||'')+'"><button class="go" data-a="start">Start</button></div>'+(note?'<br>'+msg(note,'bad'):'');
+  }else if(S.stage==='steps'){
+    const st=STEPS[i],warm=live?Math.ceil(WARM-live.up/1000):0;
+    h='<h2>'+(st.k?'Take everything off the plate':'Put the weight at the '+st.n.toLowerCase())+'</h2><p>'+(st.k?'Leave it empty and let go.':st.cell!=null?'As close to directly over that corner\u2019s cell as you can, then let go.':'Then let go.')+'</p>'+plate(i);
+    if(note)h+=msg(note,'bad');
+    if(busy)h+='<div class="row"><button class="go" disabled>'+busy+'</button></div>';
+    else if(warm>0)h+=msg('The scale is warming up. Ready in '+warm+' s.');
+    else h+='<div class="row"><button class="go" data-a="measure"'+(live&&!live.miss&&lost<3?'':' disabled')+'>'+(held?'Measure again':'Measure')+'</button>'+(held?'<button data-a="keep">Keep it anyway</button>':'')+'</div>';
+  }else if(S.stage==='review'){
+    const f=fit(S.res);
+    if(!f)h='<h2>These measurements do not work together</h2>'+msg('The scale factors could not be worked out. Start over, and check each cell\u2019s wiring.','bad');
+    else{
+      const wp=Math.abs(f.worst.g/f.worst.w*100),bad=f.odd.length||wp>1;
+      h='<h2>'+(f.dead.length?'A cell is not responding':bad?'Check this before saving':'Looks good. Save it?')+'</h2>';
+      if(f.dead.length)h+=msg('Cell '+f.dead.map(k=>k+1+' ('+CELL[k]+')').join(', ')+' hardly changed at any spot. Check its wiring, then start over.','bad');
+      else{
+        if(wp>1)h+=msg('The '+STEPS[f.worst.i].n.toLowerCase()+' is off by '+Math.abs(f.worst.g).toFixed(0)+' g. Redo that spot from the list of steps.','bad');
+        if(f.odd.length)h+=msg('Cell '+f.odd.map(k=>k+1).join(', ')+' needs an unusually large correction. A cell that touches the frame, a foot off the floor or mixed cell types can cause this.','bad');
+        if(!bad)h+=msg('Every spot reads within '+Math.max(...f.err.map(e=>Math.abs(e.g))).toFixed(1)+' g of your weight.','ok');
+        if(f.loose)h+=msg('Your plate is very stiff, so the cells could not be told apart completely. The rest was filled in by assuming they are alike. This is fine if the check afterwards looks right.');
+        if(f.trim.some(t=>t<0))h+='<p class="dim">A minus sign means that cell\u2019s signal wires are swapped. It is corrected here, so you can leave them.</p>';
+        h+='<table><tr><th>Cell</th><th>Correction</th></tr>'+f.trim.map((t,k)=>'<tr><td>'+(k+1)+', '+CELL[k]+'</td><td>\u00d7 '+t.toFixed(4)+'</td></tr>').join('')+'</table>';
+        if(note)h+=msg(note,'bad');
+        h+='<div class="row"><button class="go" data-a="apply"'+(busy?' disabled':'')+'>'+(busy||(bad?'Save anyway':'Save calibration'))+'</button></div>';
+      }
+    }
+  }else{
+    const g=live&&live.kg!=null?live.kg*1000:null,on=g!=null&&g>S.w/2,e=g==null?0:g-(on?S.w:0),ok=Math.abs(e)<=Math.max(10,S.w*.01);
+    h='<h2>Saved. Now check it</h2><p>Put your '+S.w+' g weight at a few places. It should read about the same everywhere, and about 0 when empty.</p><p class="big">'+(g==null?'\u2013':g.toFixed(0)+' g')+'</p>'+
+      (g==null?'<p class="dim">Waiting for a reading\u2026</p>':msg((on?'Off by ':'Empty, off by ')+Math.abs(e).toFixed(0)+' g. '+(ok?'Good.':on?'Let it settle. If it stays off, redo the calibration.':'Take everything off. If it stays off, redo the calibration.'),ok?'ok':'bad'))+
+      '<p>When you are happy, put the box back and set <strong>Empty Box Weight</strong>, <strong>Lid Weight</strong> and the cats\u2019 weights on the <a href="/">main page</a>.</p>';
+  }
+  const key=h;
+  if(key!==sig&&!(S.stage==='intro'&&document.activeElement&&document.activeElement.id==='w'&&!note)){
+    const a=document.activeElement&&document.activeElement.dataset?document.activeElement.dataset.a:null;
+    $('#stage').innerHTML=h;sig=key;
+    if(a){const b=$('#stage [data-a="'+a+'"]');if(b)b.focus()}
+  }
+  const n=Object.keys(S.res).length,fin=S.stage==='check';
+  $('#bar i').style.width=100*(n+(S.stage!=='intro')+fin)/(STEPS.length+2)+'%';
+  const rows=[['Enter your weight',S.stage!=='intro',S.stage==='intro'],...STEPS.map((s,k)=>[s.n,!!S.res[k],k===i,k]),['Save',fin,S.stage==='review'],['Check',false,fin]];
+  const l=rows.map(([t,d,now,k])=>'<li class="'+(d?'done':now?'now':'')+'"'+(now?' aria-current="step"':'')+'><b aria-hidden="true">'+(d?'\u2713':'')+'</b>'+t+(d&&k!=null?'<button data-r="'+k+'" aria-label="Redo '+t+'"'+(busy?' disabled':'')+'>Redo</button>':'')+'</li>').join('');
+  if($('#list').dataset.h!==l){$('#list').innerHTML=l;$('#list').dataset.h=l}
+}
+document.addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b||b.disabled||busy)return;
+  if(b.dataset.r)return redo(+b.dataset.r);
+  if(b.id==='over'){if(confirm('Clear all measured steps and start over?')){S={res:{},w:S.w,stage:'intro',t:Date.now()};note=held=null;save();b.blur();draw()}return}
+  const a=b.dataset.a;
+  if(a==='start'){const w=parseFloat($('#w').value);if(!(w>=500&&w<=15000)){note='Enter a weight between 500 and 15000 g.';b.focus();draw();return}S.w=Math.round(w*10)/10;S.stage='steps';note=null;save();draw()}
+  if(a==='measure')measure();
+  if(a==='keep'&&held){keep(held.i,held.r);draw()}
+  if(a==='apply')apply(fit(S.res));
+});
+document.addEventListener('input',e=>{if(e.target.id==='w')S.w=parseFloat(e.target.value)||0});
+draw();poll();
+</script>
+</body>
+</html>

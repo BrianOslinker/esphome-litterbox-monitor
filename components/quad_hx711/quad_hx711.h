@@ -31,6 +31,11 @@ class QuadHX711Sensor : public sensor::Sensor, public PollingComponent {
   /** Average the next `samples` good readings per cell, with `weight_g` on the scale, and report them. */
   void start_snapshot(uint16_t samples, float weight_g);
   bool snapshot_running() const { return this->snap_left_ > 0; }
+  /** Snapshots finished since boot, and the last one's QUADCAL line. */
+  uint32_t snapshot_count() const { return this->snap_count_; }
+  const std::string &snapshot_line() const { return this->snap_line_; }
+  /** Bit c set while cell c gives no usable reading (for over a second). */
+  uint8_t missing_mask() const { return this->missing_; }
   Trigger<std::string> *get_snapshot_trigger() { return &this->snapshot_trigger_; }
 
   /** Last good counts per cell. */
@@ -55,6 +60,7 @@ class QuadHX711Sensor : public sensor::Sensor, public PollingComponent {
   bool due_{false};
   uint32_t due_ms_{0};
   uint32_t last_wait_log_ms_{0};
+  uint8_t missing_{0};
 
   // Counters for the bench (also in the log every minute when non-zero).
   uint32_t samples_{0};
@@ -69,6 +75,8 @@ class QuadHX711Sensor : public sensor::Sensor, public PollingComponent {
   float snap_weight_g_{0.0f};
   double snap_sum_[CH]{};
   double snap_sq_[CH]{};
+  uint32_t snap_count_{0};
+  std::string snap_line_;
   Trigger<std::string> snapshot_trigger_;
 };
 

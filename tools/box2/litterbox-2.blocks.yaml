@@ -117,7 +117,7 @@ external_components:
   - source:
       type: local
       path: components
-    components: [quad_hx711]
+    components: [quad_hx711, cal_page]
 
 # Seeed XIAO ESP32-S3: 8 MB flash. PSRAM is left off: its start-up test would
 # run on every wake, and the visit fits in RAM as on box 1.
@@ -609,6 +609,43 @@ wifi:
           }
 
 ### tail
+# Box 2: guided calibration at http://192.168.4.1/calibrate on the hotspot, or
+# /calibrate on its address at home. Same login as the main page. It measures
+# the four cells, works out trims and scale together and stores them here; the
+# Corner Snapshot / Calibrate Scale controls still work without it.
+cal_page:
+  id: calibration_page
+  scale_id: hx711_analog_value
+  weight_id: hx711_value
+  on_active:
+    - script.execute: box2_enter_maintenance
+    - lambda: 'id(calibration_page).set_calibration(id(calibration_coefficient));'
+  on_apply:
+    - script.stop: calibration_tare_expiry
+    - lambda: |-
+        // First calibration: whatever tare was taken in raw counts means nothing.
+        if (id(calibration_coefficient) == 1.0f) {
+          id(tare_value) = 0;
+          id(auto_tare_value) = 0;
+        }
+        auto trim = [](esphome::number::Number *n, float v) { n->make_call().set_value(v).perform(); };
+        trim(id(cell1_trim), x.trim[0]);
+        trim(id(cell2_trim), x.trim[1]);
+        trim(id(cell3_trim), x.trim[2]);
+        trim(id(cell4_trim), x.trim[3]);
+        id(calibration_tare_temp) = 0;
+        id(calibration_tare) = x.tare;
+        id(calibration_coefficient) = x.coef;
+        id(calibration_page).set_calibration(x.coef);
+        auto now = id(sntp_time).now();
+        id(calibration_timestamp) = now.is_valid() ? now.timestamp : 0;
+        id(calibration_last_performed).update();
+        id(calibration_step).publish_state("Calibrated");
+    # Globals reach the preferences within a second; write them to flash now,
+    # so unplugging right after a save doesn't lose it.
+    - delay: 3s
+    - lambda: 'global_preferences->sync();'
+
 switch:
   # Box 2: drive RATE high for the wake check (80 SPS, 50 ms settle). Off =
   # check at 10 SPS (~400 ms), e.g. to compare.

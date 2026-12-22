@@ -52,6 +52,7 @@ void QuadHX711Sensor::loop() {
 
   uint8_t ready = quadhx::ready_mask(this->pins_);
   if (ready != quadhx::ALL) {
+    if (now - this->due_ms_ > MISSING_MS) this->missing_ = quadhx::ALL & ~ready;
     if (now - this->due_ms_ > MISSING_MS && now - this->last_wait_log_ms_ > 10000) {
       this->last_wait_log_ms_ = now;
       char cells[16];
@@ -72,6 +73,7 @@ void QuadHX711Sensor::loop() {
     this->late_samples_++;
     for (int c = 0; c < CH; c++)
       if (late & (1u << c)) this->late_[c]++;
+    if (now - this->due_ms_ > MISSING_MS) this->missing_ = late;
     ESP_LOGV(TAG, "Sample discarded, DOUT low after the read on mask 0x%X", late);
     if (now - this->due_ms_ > MISSING_MS && now - this->last_wait_log_ms_ > 10000) {
       this->last_wait_log_ms_ = now;
@@ -82,6 +84,7 @@ void QuadHX711Sensor::loop() {
   }
   this->due_ = false;
   this->samples_++;
+  this->missing_ = 0;
   this->status_clear_warning();
   for (int c = 0; c < CH; c++) this->last_[c] = raw[c];
 
@@ -119,6 +122,8 @@ void QuadHX711Sensor::finish_snapshot_() {
   snprintf(buf, sizeof(buf), "QUADCAL w=%.1f n=%u c=%.1f,%.1f,%.1f,%.1f sd=%.1f,%.1f,%.1f,%.1f", this->snap_weight_g_,
            this->snap_n_, mean[0], mean[1], mean[2], mean[3], sd[0], sd[1], sd[2], sd[3]);
   ESP_LOGI(TAG, "%s", buf);
+  this->snap_line_ = buf;
+  this->snap_count_++;
   this->snapshot_trigger_.trigger(std::string(buf));
 }
 
