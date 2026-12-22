@@ -590,7 +590,7 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   char *p = buf, *end = buf + len - 1;  // room for the closing brace
   jput(p, end, "{");
   jstr(p, end, "kind", "litterbox");
-  jnum(p, end, "at", c.at ? c.at : NAN, 0);
+  jnum(p, end, "at", c.at ? static_cast<double>(c.at) : NAN, 0);
   jnum(p, end, "heartbeat_s", c.heartbeat_s, 0);
   jnum(p, end, "pending", c.pending, 0);
   jstr(p, end, "project", c.project);
