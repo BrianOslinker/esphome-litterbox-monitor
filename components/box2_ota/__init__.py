@@ -8,12 +8,13 @@ import esphome.config_validation as cv
 from esphome.const import CONF_DISABLED, CONF_ID, CONF_SAFE_MODE, __version__
 import esphome.final_validate as fv
 
-DEPENDENCIES = ["esp32", "mqtt", "wifi"]
+DEPENDENCIES = ["esp32", "mqtt", "ota", "wifi"]
 
 # ESPHome versions whose internals have been checked against this component:
 # - esp32/hal.cpp, arch_init(): USE_OTA_ROLLBACK is all that stops it from
 #   accepting a new image at once, and safe_mode is the only thing that accepts
-#   one later (besides ota_backend_esp_idf.cpp, when an upload starts)
+#   one later (besides ota_backend_esp_idf.cpp, when an upload starts: its
+#   begin() has to try the UpdateLock, which we hold on trial, before that)
 # - esp32/__init__.py: turns undo off without safe mode, but leaves the
 #   sdkconfig option and the define to us; its name in the ESP-IDF it uses
 # - esp32/hal.cpp and __init__.py: the task watchdog watches the main loop and

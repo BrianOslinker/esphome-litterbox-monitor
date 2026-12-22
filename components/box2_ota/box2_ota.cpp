@@ -97,6 +97,10 @@ void Box2Ota::start() {
   this->save(r);
   if (!trial) return;
 
+  // An upload would overwrite the image we may have to go back to, and ESPHome
+  // accepts the running one, tested or not, when it starts. Its uploads all
+  // take this lock first and are refused as "busy" until the trial is over.
+  if (!this->update_lock_.try_acquire()) ESP_LOGE(TAG, "Could not block uploads during the trial");
   ESP_LOGW(TAG, "New firmware %s on trial: Wi-Fi, broker and scale have to work within %" PRIu32 " s",
            box2::running_build(), box2::SELF_TEST_LIMIT_MS / 1000);
   if (state == ESP_OTA_IMG_NEW)
@@ -237,13 +241,6 @@ void Box2Ota::deadline_task(void *self) {
 
 /** Restarts into the previous image. Returns only if this one has to stay. */
 void Box2Ota::go_back_(box2::Reason reason) {
-  if (image_state() == ESP_OTA_IMG_VALID) {
-    // An upload to the box has started meanwhile. ESPHome accepts the running
-    // image then, because the upload overwrites the one we would go back to.
-    ESP_LOGW(TAG, "An upload has accepted this firmware: the trial is over");
-    this->end_trial_(box2::Reason::NONE);
-    return;
-  }
   ESP_LOGE(TAG, "New firmware %s failed (%s): going back", box2::running_build(), box2::reason_str(reason));
   box2::OtaRecord r = this->record_;
   r.reason = reason;
@@ -266,6 +263,7 @@ void Box2Ota::end_trial_(box2::Reason reason) {
   this->save(box2::accepted(this->record_, reason));
   set_rtc_watchdog(0);
   s_rtc_on_trial = false;
+  this->update_lock_.release();
   this->announce_ = true;
   box2::on_trial() = false;
 }
