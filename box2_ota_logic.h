@@ -422,6 +422,8 @@ inline Decision decide(const Notice &n, const BoxState &box, const History &h) {
   }
   // The notice stays on the broker until the app has read how it ended.
   if (strcmp(n.send, r.over_send) == 0) return {Action::IGNORE, r.over_state, r.over_reason};
+  // A try writes its own build into the record, and the crash count goes with it.
+  if (on_probation(r, h.running)) return {Action::NOT_YET, OtaState::NOT_YET, Reason::BUSY};
   if (box.on_trial || box.updating || box.visit_open || box.visits_waiting > 0 || !box.near_empty)
     return {Action::NOT_YET, OtaState::NOT_YET, Reason::BUSY};
   if (!(box.battery_pct > MIN_BATTERY_PCT && box.battery_v > MIN_BATTERY_V))

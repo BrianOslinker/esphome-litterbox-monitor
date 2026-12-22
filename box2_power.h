@@ -357,6 +357,13 @@ static const float DRIFT_MAX_G = 50.0f;
 static const uint8_t FAULTS_SLOW = 3;
 static const uint32_t FAULT_INTERVAL_MS = 60000;
 
+/**
+ * Is this change in counts from `kg` a calibration? Pressing Calibrate Scale
+ * again without the weight on measures only noise; a real cell gives tens of
+ * thousands of counts per kg.
+ */
+inline bool plausible_coef(float coef) { return std::isfinite(coef) && fabsf(coef) > 1000.0f; }
+
 inline bool in_scale_range(float g) { return g >= SCALE_MIN_KG * 1000.0f && g <= SCALE_MAX_KG * 1000.0f; }
 
 /**
@@ -607,13 +614,14 @@ struct Scale {
   float off_g;      // from the tare
   float level_g;    // absolute
   float slept_at_g;  // absolute level when it last went to sleep, drift included; NAN = unknown
+  bool box_absent = false;  // by the box tracker
 };
 
 /**
  * Judging a change ends with a new tare, except while the box is off the scale:
  * then the old one is kept for when it is put back. Further below the tare than
- * this, that may be so; anything else can be judged again without going round in
- * circles.
+ * this, that may be so even if the box tracker sees a box. Anything else can be
+ * judged again without going round in circles.
  */
 static const float BOX_OFF_G = -500.0f;
 
@@ -622,7 +630,7 @@ inline Rest rest_of(const Scale &s, float near_g) {
   if (!s.answers) return Rest::SILENT;  // what the last readings said means nothing now
   if (s.visit_open || s.active || std::isnan(s.off_g)) return Rest::BUSY;
   if (fabsf(s.off_g) < near_g) return Rest::EMPTY;
-  if (s.off_g > BOX_OFF_G) return Rest::MOVED;
+  if (s.off_g > BOX_OFF_G && !s.box_absent) return Rest::MOVED;
   if (fabsf(s.level_g - s.slept_at_g) < near_g) return Rest::KNOWN;  // false for NAN
   return s.judged ? Rest::AWAY : Rest::MOVED;
 }
