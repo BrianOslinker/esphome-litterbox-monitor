@@ -15,7 +15,9 @@
 #include <sdkconfig.h>
 #include <soc/rtc.h>
 
+#include "esphome/components/json/json_util.h"
 #include "esphome/components/wifi/wifi_component.h"
+#include "esphome/core/application.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
@@ -46,6 +48,7 @@ static const uint32_t TEST_EVERY_MS = 50;
 static const uint32_t RETRY_MS = 1000;
 static const uint32_t CALIBRATION_EVERY_MS = 1000;
 static const uint32_t ECHO_TIMEOUT_MS = 15000;
+static const uint32_t NOTICE_WAIT_MS = 2000;
 // How long after the deadline the RTC watchdog resets the chip: going back
 // first checks the other image and writes to flash, a second or two.
 static const uint32_t BACKSTOP_MS = box2::SELF_TEST_LIMIT_MS + 30000;
@@ -55,7 +58,8 @@ static const uint32_t DEADLINE_STACK = 8192;  // it verifies an app image, as th
 // reading the image state from flash.
 RTC_DATA_ATTR static bool s_rtc_on_trial = false;
 
-// Our own waiter: box2::echo() belongs to the visit store's task.
+// Our own waiter: box2::echo() belongs to the visit store's task. Used for the
+// self-test on trial, and for the notice otherwise.
 static box2::Echo s_echo;
 
 /** The RTC watchdog resets the whole chip after `ms`; 0 turns it off. */
@@ -74,6 +78,12 @@ static esp_ota_img_states_t image_state() {
   esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
   esp_ota_get_state_partition(esp_ota_get_running_partition(), &state);
   return state;
+}
+
+/** Has the boot slot been set to the other image since the last download began? (That begins by clearing this.) */
+static bool other_slot_was_set() {
+  esp_ota_img_states_t state;
+  return esp_ota_get_state_partition(esp_ota_get_next_update_partition(nullptr), &state) == ESP_OK;
 }
 
 static uint32_t since_start_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
@@ -98,7 +108,7 @@ void Box2Ota::start() {
 
   this->load_();
   box2::OtaRecord r = this->record_;
-  const box2::Start next = box2::on_start(r, box2::running_build(), image, woke);
+  const box2::Start next = box2::on_start(r, box2::running_build(), image, woke, other_slot_was_set());
   this->store_(r);
   if (!trial) return;
 
@@ -128,14 +138,6 @@ void Box2Ota::load_() {
   nvs_close(nvs);
 }
 
-bool Box2Ota::save(const box2::OtaRecord &record) {
-  if (box2::on_trial()) {
-    ESP_LOGE(TAG, "The update record can't be changed during a trial");
-    return false;
-  }
-  return this->store_(record);
-}
-
 bool Box2Ota::store_(const box2::OtaRecord &record) {
   this->load_();
   this->record_ = record;
@@ -158,6 +160,7 @@ bool Box2Ota::store_(const box2::OtaRecord &record) {
 
 void Box2Ota::setup() {
   this->load_();
+  this->told_ = this->report();
   // Full wakes only: an idle check never gets as far as setup().
   this->set_interval(CALIBRATION_EVERY_MS, [this]() { this->note_calibration_(); });
   if (box2::may_sleep() && !this->announce_) this->disable_loop();
@@ -180,8 +183,18 @@ void Box2Ota::note_calibration_() {
 void Box2Ota::loop() {
   if (this->announce_.exchange(false)) {
     this->update_lock_.release();
+    this->decision_ = this->decide_({});
+    this->told_ = this->report();
     this->accepted_trigger_.trigger();
     this->disable_loop();
+    return;
+  }
+  if (box2::may_sleep()) {  // not on trial
+    if (this->download_.active()) {
+      const box2::Reason failed = this->download_.step();
+      if (failed != box2::Reason::NONE) this->try_failed_(failed);
+    }
+    if (!this->download_.active() && !this->announce_) this->disable_loop();
     return;
   }
   if (!this->decided_) this->block_uploads_();
@@ -274,7 +287,7 @@ void Box2Ota::deadline_task(void *self) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(250));
     // An upload over the hotspot (see block_uploads_()) makes ESPHome accept
-    // this image untested. It keeps the main loop busy until the restart, so
+    // this image untested. It can keep the main loop busy until the restart, so
     // the trial's end is noted here, or the app's send would be forgotten and
     // installed over what was uploaded.
     const bool accepted = image_state() == ESP_OTA_IMG_VALID;
@@ -329,6 +342,143 @@ void Box2Ota::end_trial_(box2::Reason reason) {
   s_rtc_on_trial = false;
   this->announce_ = true;
   box2::on_trial() = false;
+}
+
+// ---------------------------------------------------------------- collecting an update
+
+void Box2Ota::connected() {
+  // A retained notice comes again with every connection; one that doesn't is
+  // gone. A download goes on meanwhile: a lost connection doesn't withdraw it.
+  if (!this->download_.active()) this->notice(nullptr, 0);
+  // On trial nothing sleeps or installs, and the echo is the self-test's.
+  if (box2::on_trial()) return;
+  char token[box2::Echo::TOKEN_LEN + 1];
+  s_echo.begin(box2::mqtt_link().id(), esp_random(), millis(), NOTICE_WAIT_MS, token);
+  this->notice_waiting_ = true;
+  if (box2::echo_sender()) box2::echo_sender()(token);
+}
+
+bool Box2Ota::notice_settled() {
+  if (this->notice_waiting_ && s_echo.poll(box2::mqtt_link().id(), millis()) != box2::Echo::Result::WAITING)
+    this->notice_waiting_ = false;
+  return !this->notice_waiting_;
+}
+
+void Box2Ota::notice(const char *data, size_t len) {
+  box2::Notice n;
+  if (len != 0) {
+    json::parse_json(reinterpret_cast<const uint8_t *>(data), len, [&n](JsonObject root) {
+      // A string field of another type reads as null.
+      n = box2::make_notice(root["send"].as<const char *>(), root["fw"].as<const char *>(),
+                            root["size"].is<uint32_t>() ? root["size"].as<uint32_t>() : 0, root["md5"].as<const char *>(),
+                            root["code"].as<const char *>());
+      return true;
+    });
+    if (!n.valid()) ESP_LOGW(TAG, "Ignoring an update notice that is not as agreed");
+  }
+  // Cancelled, or replaced by another.
+  if (this->download_.active() && strcmp(n.send, this->notice_.send) != 0) {
+    ESP_LOGI(TAG, "The update was withdrawn");
+    this->drop_download_();
+  }
+  this->notice_ = n;
+  this->decision_ = {};
+  if (n.valid()) ESP_LOGI(TAG, "Pet Assistant holds firmware %s for this box (send %s)", n.fw, n.send);
+}
+
+Report Box2Ota::report() const {
+  Report r;
+  if (this->notice_.valid()) {
+    box2::set_id(r.send, this->notice_.send);
+    r.state = this->decision_.result;
+    r.reason = this->decision_.reason;
+  } else {
+    box2::set_id(r.send, this->record_.send);
+    r.state = this->record_.state;
+    r.reason = this->record_.reason;
+  }
+  return r;
+}
+
+box2::Decision Box2Ota::decide_(box2::BoxState box) const {
+  box.on_trial = box2::on_trial();
+  box.updating = ota::UpdateLock::any_held();
+  const bool tried = strcmp(this->tried_send_, this->notice_.send) == 0;
+  return box2::decide(this->notice_, box,
+                      box2::History{this->record_, box2::running_build(), esp_ota_get_running_partition()->size,
+                                    tried ? this->tried_ : box2::Reason::NONE});
+}
+
+bool Box2Ota::collect(const box2::BoxState &box, bool may_start) {
+  if (this->download_.active()) {
+    if (box.visit_open || !box.near_empty) {
+      ESP_LOGI(TAG, "Something is on the scale: leaving the download for the next wake");
+      this->drop_download_();
+    } else if (this->download_.complete()) {
+      this->install_();  // returns only if that failed
+    }
+  } else if (!this->notice_settled()) {
+    return false;
+  }
+  if (!this->download_.active()) {
+    this->decision_ = this->decide_(box);
+    if (this->decision_.action == box2::Action::INSTALL && may_start) this->start_download_();
+  }
+  const Report now = this->report();
+  if (!(now == this->told_)) {
+    this->told_ = now;
+    this->report_trigger_.trigger();
+  }
+  return this->download_.active();
+}
+
+void Box2Ota::start_download_() {
+  box2::set_id(this->tried_send_, this->notice_.send);
+  this->tried_ = box2::Reason::DOWNLOAD;
+  this->before_try_ = this->record_;
+  // Counted before anything can go wrong. A try that can't be counted isn't made.
+  if (!this->store_(box2::try_started(this->record_, this->notice_))) {
+    this->try_failed_(box2::Reason::DOWNLOAD);
+    return;
+  }
+  ESP_LOGI(TAG, "Collecting firmware %s, try %u of %u", this->notice_.fw, this->record_.tries, box2::MAX_TRIES);
+  std::string url = this->app_url_;
+  url += "/api/firmware/";
+  url += this->notice_.code;
+  this->download_.start(this->http_, std::move(url), this->notice_.size);
+  this->enable_loop();
+}
+
+/** Stopped for a reason that isn't the download's fault: the try doesn't count, but there is no other on this wake. */
+void Box2Ota::drop_download_() {
+  this->download_.stop();
+  this->tried_ = box2::Reason::BUSY;
+  box2::OtaRecord r = this->before_try_;
+  r.flags = this->record_.flags;
+  this->store_(r);
+}
+
+void Box2Ota::try_failed_(box2::Reason reason) {
+  ESP_LOGW(TAG, "Update not installed (%s), try %u of %u", box2::reason_str(reason), this->record_.tries,
+           box2::MAX_TRIES);
+  this->tried_ = reason;
+  this->store_(box2::try_failed(this->record_, reason));
+}
+
+void Box2Ota::install_() {
+  // From here the next start finds out from the boot slot how far this got.
+  if (!this->store_(box2::installing(this->record_, this->notice_.send, this->notice_.fw))) {
+    this->download_.stop();
+    this->try_failed_(box2::Reason::DOWNLOAD);
+    return;
+  }
+  const box2::Reason failed = this->download_.finish(this->notice_);
+  if (failed != box2::Reason::NONE) {
+    this->try_failed_(failed);
+    return;
+  }
+  ESP_LOGI(TAG, "Restarting into firmware %s", this->notice_.fw);
+  App.safe_reboot();  // a real reset: a wake from deep sleep would start this image again
 }
 
 void Box2Ota::dump_config() {

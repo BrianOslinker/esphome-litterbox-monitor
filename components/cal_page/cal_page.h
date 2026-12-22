@@ -36,6 +36,8 @@ class CalPage : public Component, public AsyncWebHandler {
   }
   /** The calibration in use, for the page to show (main loop). */
   void set_calibration(float coef) { this->coef_ = coef; }
+  /** Somebody has had the page open within the last minute (main loop). */
+  bool in_use() const;
   Trigger<> *get_active_trigger() { return &this->active_trigger_; }
   Trigger<Calibration> *get_apply_trigger() { return &this->apply_trigger_; }
 

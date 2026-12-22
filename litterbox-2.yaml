@@ -474,6 +474,10 @@ logger:
   # The XIAO's USB-C port. It drops off the computer at every deep sleep:
   # read it with tools/box2/serial_log.py, which reconnects.
   hardware_uart: USB_SERIAL_JTAG
+  logs:
+    # It logs the address of a failed download, which holds a secret code.
+    # box2_ota says what went wrong instead.
+    http_request: NONE
 
 # Box 2 reboots every few seconds by design, which the boot-loop counter
 # would take for a crash loop within a minute. Recovery: the BOOT button
@@ -481,6 +485,16 @@ logger:
 # Undoing a bad update, which ESPHome leaves to safe mode, is box2_ota's job.
 safe_mode:
   disabled: true
+
+# Fetches firmware updates from Pet Assistant, for box2_ota (see the end).
+http_request:
+  # Per wait: the connection, the answer. Looking up a .local name takes up to
+  # 7 s on its own if nobody answers, another name up to 21 s.
+  timeout: 5s
+  watchdog_timeout: 40s
+  # The box downloads from Pet Assistant's address and nowhere else.
+  follow_redirects: false
+  buffer_size_rx: 2048
 
 # MAX17048 fuel gauge. Unpowered until the battery is connected: it then only
 # logs a warning.
@@ -512,6 +526,8 @@ mqtt:
         get_visit_store().kick();
     # Box 2: what the checks have been doing, and why it is awake.
     - script.execute: box2_publish_stats
+    # Is Pet Assistant holding an update?
+    - lambda: 'id(box2_firmware).connected();'
   on_disconnect:
     - lambda: 'box2::mqtt_link().down();'
   on_message:
@@ -530,6 +546,12 @@ mqtt:
         - lambda: |-
             id(maintenance_hold) = x == "on" || x == "ON" || x == "1";
             if (id(maintenance_hold)) id(box2_enter_maintenance).execute();
+    # Retained: the update Pet Assistant is holding for this box. Not logged,
+    # as it holds the download's secret code.
+    - topic: ${mqtt_topic}/cmd/firmware
+      qos: 1
+      then:
+        - lambda: 'id(box2_firmware).notice(x.c_str(), x.size());'
 
   birth_message:
     topic: ${mqtt_topic}/status
@@ -1799,9 +1821,10 @@ interval:
           // Idle: no event (or held one), no activity, the box tracker up to
           // date, and the scale back near its tare. A cat lying still keeps
           // the event open and the weight up, so it never counts as idle.
-          bool idle = calibrated && !id(event_open) && !id(end_held) && !id(suppress_visit) &&
-                      !id(activity_detected).state && get_box_monitor().ready() &&
-                      !std::isnan(tared) && fabsf(tared) * 1000.0f < ${idle_near_tare_g};
+          bool visit_open = id(event_open) || id(end_held) || id(suppress_visit);
+          bool near_empty = calibrated && !id(activity_detected).state && !std::isnan(tared) &&
+                            fabsf(tared) * 1000.0f < ${idle_near_tare_g};
+          bool idle = !visit_open && near_empty && get_box_monitor().ready();
           if (!idle) id(idle_since_ms) = 0;
           else if (id(idle_since_ms) == 0) id(idle_since_ms) = now | 1;
           bool idle_long = idle && now - id(idle_since_ms) >= ${idle_hold_s} * 1000UL;
@@ -1810,7 +1833,17 @@ interval:
           static box2::ShipGrace grace;
           bool grace_over = grace.over(now, id(event_open) || id(end_held), get_visit_store().pending(),
                                        ${ship_grace_s} * 1000UL);
-          bool network_done = sent || grace_over;
+          // An update from Pet Assistant: the last thing before going back to sleep.
+          box2::BoxState box{};
+          box.visit_open = visit_open;
+          box.visits_waiting = get_visit_store().pending();
+          // Nor in the middle of a guided calibration: it would lose a reading.
+          box.near_empty = near_empty && !id(calibration_page).in_use();
+          box.battery_pct = id(battery_level).state;
+          box.battery_v = id(battery_voltage).state;
+          bool may_start = idle_long && sent && !id(box2_sleep).is_running();
+          if (id(box2_firmware).collect(box, may_start)) return;
+          bool network_done = (sent && id(box2_firmware).notice_settled()) || grace_over;
           const char *why = nullptr;
           switch (mode) {
             case Mode::VISIT:
@@ -1858,23 +1891,13 @@ script:
               ESP_LOGI("box2", "Tare moved %+.1f g by drift seen while asleep", b.est_warm_g - cur_g);
             }
           }
-          if (b.mode == Mode::VISIT) {
+          if (b.mode == Mode::VISIT)
             ESP_LOGI("box2", "Woke on %.0f g (baseline %.0f g)", b.wake_reading_g, box2::state().base_g);
-            // The box tracker learns levels from what it sees, and it slept
-            // through the change. Show it a few seconds of the level the box
-            // stood at, so the step (a cat, the lid, a scoop) looks to it as
-            // it would on box 1.
-            float level_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
-            BoxMonitor &bm = get_box_monitor();
-            for (int i = 0; i < 30; i++) bm.process(level_g, level_g);
-          }
       - if:
           condition:
             lambda: 'return box2::boot().mode == box2::Mode::VISIT;'
           then:
-            # Whatever woke it is an event, even if nothing moves again (a
-            # lid set aside): the inactivity timeout then closes and judges it.
-            - script.execute: begin_event
+            - script.execute: box2_begin_missed_event
       - if:
           condition:
             lambda: 'return box2::boot().mode == box2::Mode::MAINTENANCE;'
@@ -1889,6 +1912,43 @@ script:
       - delay: 1s
       - component.update: fuel_gauge
 
+  # The scale changed while nobody was watching: asleep, or during an update.
+  - id: box2_begin_missed_event
+    then:
+      - lambda: !lambda |-
+          // The box tracker learns levels from what it sees, and it missed the
+          // change. Show it a few seconds of the level the box stood at, so
+          // the step (a cat, the lid, a scoop) looks to it as it would on box 1.
+          float level_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
+          BoxMonitor &bm = get_box_monitor();
+          for (int i = 0; i < 30; i++) bm.process(level_g, level_g);
+      # Whatever it is, it is an event, even if nothing moves again (a lid set
+      # aside): the inactivity timeout then closes and judges it.
+      - script.execute: begin_event
+
+  # A new firmware has been accepted. One that Pet Assistant sent needs nobody
+  # here, so no maintenance time: back to sleep once the box is idle.
+  - id: box2_after_update
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(box2_firmware).from_app() && box2::calibrated(id(calibration_coefficient)) &&
+                     box2::boot().mode == box2::Mode::MAINTENANCE && !id(maintenance_hold);
+          then:
+            - lambda: !lambda |-
+                // A cat that came during the update stood there from the first
+                // reading on, so nothing has seen a change. The tare, kept in
+                // flash, is what the empty box reads.
+                float off_g = id(weight_value).state * 1000.0f;
+                float wake_g = id(wake_threshold).state;
+                if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+                bool missed = !id(event_open) && fabsf(off_g) >= wake_g;
+                box2::boot().mode = missed || id(event_open) ? box2::Mode::VISIT : box2::Mode::HEARTBEAT;
+                id(wake_mode).publish_state(box2::mode_str(box2::boot().mode));
+                ESP_LOGI("box2", "Updated, scale at %+.0f g: %s", off_g, missed ? "starting a visit" : "nothing missed");
+                if (missed) id(box2_begin_missed_event).execute();
+
   - id: box2_publish_stats
     then:
       - lambda: !lambda |-
@@ -1898,7 +1958,7 @@ script:
           c.heartbeat_s = box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
           c.pending = get_visit_store().pending();
           box2::build_info(c);
-          const box2::OtaRecord &ota = id(box2_firmware).record();
+          const auto ota = id(box2_firmware).report();
           c.ota_send = ota.send_or_null();
           c.ota_result = box2::result_str(ota.state);
           c.ota_reason = box2::reason_str(ota.reason);
@@ -2599,14 +2659,20 @@ script:
 
 # Box 2: a new firmware is on trial until Wi-Fi, the broker (it echoes a token)
 # and the scale have worked; if that takes over 3 minutes, or it crashes or
-# hangs, the previous one comes back. See components/box2_ota/box2_ota.h.
+# hangs, the previous one comes back. It also collects new ones from Pet
+# Assistant. See components/box2_ota/box2_ota.h.
 box2_ota:
   id: box2_firmware
   scale_id: hx711_analog_value
   calibration_tare: 'return id(calibration_tare);'
   calibration_coefficient: 'return id(calibration_coefficient);'
+  # Pet Assistant's address, for example http://pet-assistant.example:3010.
+  app_url: !secret pet_assistant_url
   on_accepted:
+    - script.execute: box2_after_update
     # Tell the app now, not at the next check-in.
+    - script.execute: box2_publish_stats
+  on_report:
     - script.execute: box2_publish_stats
 
 # Box 2: guided calibration at http://192.168.4.1/calibrate on the hotspot, or
