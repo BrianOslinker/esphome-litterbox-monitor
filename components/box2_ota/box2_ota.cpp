@@ -124,20 +124,21 @@ void Box2Ota::load_() {
   this->loaded_ = true;
   nvs_handle_t nvs;
   if (nvs_open(NVS_NAMESPACE, NVS_READONLY, &nvs) != ESP_OK) return;  // nothing stored yet
-  uint8_t data[64];  // room for fields a later version adds
-  size_t len = sizeof(data);
-  if (nvs_get_blob(nvs, NVS_KEY, data, &len) == ESP_OK) this->record_ = this->stored_ = box2::read_record(data, len);
+  size_t len = sizeof(this->stored_.data);
+  if (nvs_get_blob(nvs, NVS_KEY, this->stored_.data, &len) == ESP_OK) this->stored_.len = len;
+  this->record_ = this->stored_.get();
   nvs_close(nvs);
 }
 
 bool Box2Ota::save(const box2::OtaRecord &record) {
   this->load_();
   this->record_ = record;
-  if (record == this->stored_) return true;
+  box2::RecordBlob blob = this->stored_;
+  if (!blob.put(record)) return true;
   nvs_handle_t nvs;
   esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &nvs);
   if (err == ESP_OK) {
-    err = nvs_set_blob(nvs, NVS_KEY, &record, sizeof(record));
+    err = nvs_set_blob(nvs, NVS_KEY, blob.data, blob.len);
     if (err == ESP_OK) err = nvs_commit(nvs);
     nvs_close(nvs);
   }
@@ -145,7 +146,7 @@ bool Box2Ota::save(const box2::OtaRecord &record) {
     ESP_LOGE(TAG, "Could not store the update record: %s", esp_err_to_name(err));
     return false;
   }
-  this->stored_ = record;
+  this->stored_ = blob;
   return true;
 }
 
