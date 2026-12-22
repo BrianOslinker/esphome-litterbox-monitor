@@ -10,11 +10,13 @@
 // start() runs before anything else in the boot. On trial, three things then
 // watch over it, each covering for the one before:
 // - loop() tests Wi-Fi, the broker and the scale, and accepts the image once
-//   all three have worked;
+//   all three have worked and it has run for a minute;
 // - a task of its own goes back when that hasn't happened after 3 minutes,
 //   however slow or stuck the main loop is;
 // - the RTC watchdog, which needs no software, resets the chip half a minute
 //   later. Any reset on trial makes the bootloader start the previous image.
+// Accepted, it is on probation until it has slept, woken and reached the broker:
+// start() counts its crashes, and goes back at the third.
 // The decisions and the flash record are in box2_ota_logic.h.
 
 #include <atomic>
@@ -106,6 +108,7 @@ class Box2Ota : public Component {
   void test_scale_();
   box2::SelfTest results_() const { return {this->wifi_ok_, this->broker_ok_, this->scale_ok_}; }
   void go_back_(box2::Reason reason);
+  void undo_accepted_();
   void end_trial_(box2::Reason reason);
   static void deadline_task(void *self);
   box2::Decision decide_(box2::BoxState box) const;

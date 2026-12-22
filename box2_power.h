@@ -83,7 +83,7 @@ struct Timing {
 
 struct Stats {
   uint32_t checks;
-  uint32_t timeouts;   // an HX711 never became ready
+  uint32_t timeouts;   // no usable reading: an HX711 never became ready, or the total made no sense
   uint32_t late_reads;  // a sample discarded: a cell's DOUT low after the read
   uint32_t false_wakes;  // first reading over the threshold, confirm not
   uint32_t visit_wakes;
@@ -99,7 +99,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52004;  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52005;  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -136,7 +136,9 @@ struct State {
   uint8_t last_mode;
   float last_check_g;
   float last_confirm_g;
-  uint8_t missing_mask;  // cells that didn't answer on the last timeout (bit 0 = cell 1)
+  uint8_t missing_mask;  // cells that didn't answer on the last timeout (bit 0 = cell 1); 0 = total out of range
+  uint8_t faults_in_row;  // checks without a usable reading, up to now
+  bool fault_told;        // a wake has reported that; the next ones wait for the heartbeat
 };
 
 inline State &state() {
@@ -337,6 +339,12 @@ static const float TRACK_G = 30.0f;
 static const float TRACK_ALPHA = 0.2f;
 // The drift-corrected warm level is trusted this far from the last warm one.
 static const float DRIFT_MAX_G = 50.0f;
+// A scale that gives no reading this many checks in a row is checked less
+// often: waiting for the cells takes 0.6 s, against some 50 ms normally.
+static const uint8_t FAULTS_SLOW = 3;
+static const uint32_t FAULT_INTERVAL_MS = 60000;
+
+inline bool in_scale_range(float g) { return g >= SCALE_MIN_KG * 1000.0f && g <= SCALE_MAX_KG * 1000.0f; }
 
 /**
  * Called first thing at boot. Decides the mode; on an idle check it goes
@@ -400,6 +408,17 @@ inline Mode early_check(const Pins &p) {
   t.ready_us = static_cast<uint32_t>(esp_timer_get_time() - b.powerup_us);
   ok = ok && hx_read(&c2, READY_TIMEOUT_US);  // the first conversion is discarded
   float g = ok ? counts_to_g(s.set, c2) : NAN;
+  if (ok && !in_scale_range(g)) {
+    // A cell with an open wire, or a glitch: only the next reading can tell.
+    ok = hx_read(&c2, READY_TIMEOUT_US);
+    if (ok) {
+      g = counts_to_g(s.set, c2);
+      ok = in_scale_range(g);
+      if (!ok) s.missing_mask = 0;
+    }
+    if (!ok) g = NAN;
+  }
+  s.faults_in_row = ok ? 0 : s.faults_in_row < UINT8_MAX ? s.faults_in_row + 1 : UINT8_MAX;
   s.last_check_g = g;
   s.st.checks++;
   s.st.sum_wake_us += t.wake_us;
@@ -413,11 +432,13 @@ inline Mode early_check(const Pins &p) {
 
   Mode next = Mode::CHECK;
   if (!ok) {
-    // No HX711 (wiring?): report it over Wi-Fi, then sleep on. Staying up
-    // would empty the battery in a day.
+    // No usable reading (wiring?): report it over Wi-Fi once, then sleep on
+    // and leave the rest to the heartbeats. Staying up, or sending on every
+    // check, would empty the battery in a day.
     t.outcome = OUT_TIMEOUT;
     s.st.timeouts++;
-    next = Mode::HEARTBEAT;
+    if (!s.fault_told) next = Mode::HEARTBEAT;
+    s.fault_told = true;
   } else if (std::isnan(ref)) {
     // Nothing to compare with yet: this reading is the baseline.
     s.base_g = g;
@@ -440,8 +461,14 @@ inline Mode early_check(const Pins &p) {
     if (std::isnan(s.base_g)) s.base_g = g;
     else if (fabsf(delta) < TRACK_G) s.base_g += TRACK_ALPHA * (g - s.base_g);
     if (!std::isnan(s.warm_g) && s.since_warm_ms >= LEARN_AFTER_MS && s.learn_n < LEARN_N) {
-      s.learn_sum += g - s.warm_g;
-      if (++s.learn_n == LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
+      if (fabsf(delta) < TRACK_G) {
+        s.learn_sum += g - s.warm_g;
+        if (++s.learn_n == LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
+      } else {
+        // Scooped or moved, by less than wakes the box: that is no offset.
+        s.learn_sum = 0.0f;
+        s.learn_n = 0;
+      }
     }
   }
 
@@ -454,7 +481,7 @@ inline Mode early_check(const Pins &p) {
     }
   }
 
-  if (next == Mode::CHECK && s.trace_after_checks > 0 && --s.trace_after_checks == 0) {
+  if (ok && next == Mode::CHECK && s.trace_after_checks > 0 && --s.trace_after_checks == 0) {
     next = Mode::WARMUP_TRACE;
     t.outcome = OUT_TRACE;
   }
@@ -462,16 +489,19 @@ inline Mode early_check(const Pins &p) {
     next = Mode::HEARTBEAT;
     t.outcome = OUT_HEARTBEAT;
     s.st.heartbeats++;
+    if (ok) s.fault_told = false;  // over: the next fault is news again
   }
 
   t.check_us = static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
   if (next == Mode::CHECK) {
     hx_power_down();
-    uint32_t awake = t.wake_us + static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
-    s.st.slept++;
-    s.st.sum_awake_us += awake;
-    if (awake > s.st.max_awake_us) s.st.max_awake_us = awake;
-    if (awake < s.st.min_awake_us) s.st.min_awake_us = awake;
+    if (ok) {  // a timeout says nothing about how long a check takes
+      uint32_t awake = t.wake_us + static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
+      s.st.slept++;
+      s.st.sum_awake_us += awake;
+      if (awake > s.st.max_awake_us) s.st.max_awake_us = awake;
+      if (awake < s.st.min_awake_us) s.st.min_awake_us = awake;
+    }
   }
   push_timing(t);
   s.last_mode = static_cast<uint8_t>(next);
@@ -487,7 +517,8 @@ inline Mode early_check(const Pins &p) {
       ESP_LOGI(TAG, "%s", buf);
       vTaskDelay(pdMS_TO_TICKS(100));
     }
-    enter_sleep(s.set.interval_ms);
+    const bool slow = s.faults_in_row >= FAULTS_SLOW && s.set.interval_ms < FAULT_INTERVAL_MS;
+    enter_sleep(slow ? FAULT_INTERVAL_MS : s.set.interval_ms);
   }
   b.mode = next;
   return next;
@@ -538,6 +569,75 @@ struct ShipGrace {
     pending = visits_pending;
     return now_ms - from_ms >= grace_ms;
   }
+};
+
+// ---------------------------------------------------------------- may the scale be left alone?
+
+/** What the scale shows while the box is awake. Everything but BUSY can end in sleep. */
+enum class Rest : uint8_t {
+  BUSY,    // a visit is open, or something moves or stands on the box
+  EMPTY,   // reads its tare
+  MOVED,   // off its tare with no visit to explain it: it happened asleep or unplugged
+  KNOWN,   // the box is off the scale, as it was when this last went to sleep
+  AWAY,    // the box is off the scale, and a visit on this wake has seen that
+  SILENT,  // no usable reading
+};
+
+struct Scale {
+  bool answers;     // all four cells, and the total makes sense
+  bool visit_open;  // or held open for the lid
+  bool active;      // movement, or enough weight for a cat
+  bool judged;      // a visit has been open on this wake
+  float off_g;      // from the tare
+  float level_g;    // absolute
+  float slept_at_g;  // absolute level when it last went to sleep, drift included; NAN = unknown
+};
+
+/**
+ * Judging a change ends with a new tare, except while the box is off the scale:
+ * then the old one is kept for when it is put back. Further below the tare than
+ * this, that may be so; anything else can be judged again without going round in
+ * circles.
+ */
+static const float BOX_OFF_G = -500.0f;
+
+/** `near_g`: how far apart two levels can be and still be the same. */
+inline Rest rest_of(const Scale &s, float near_g) {
+  if (!s.answers) return Rest::SILENT;  // what the last readings said means nothing now
+  if (s.visit_open || s.active || std::isnan(s.off_g)) return Rest::BUSY;
+  if (fabsf(s.off_g) < near_g) return Rest::EMPTY;
+  if (s.off_g > BOX_OFF_G) return Rest::MOVED;
+  if (fabsf(s.level_g - s.slept_at_g) < near_g) return Rest::KNOWN;  // false for NAN
+  return s.judged ? Rest::AWAY : Rest::MOVED;
+}
+
+/** How long the scale has been at rest in the same way. */
+class RestTimer {
+ public:
+  static const uint32_t HOLD_MS = 5000;
+  /** The box may be back any minute, and what is done to it meanwhile is worth seeing. */
+  static const uint32_t AWAY_MS = 30 * 60000;
+  /** Cells that stop answering during a visit: longer than the event timeout, which closes it. */
+  static const uint32_t SILENT_VISIT_MS = 180000;
+
+  /** Call every second or so; true once `rest` has lasted long enough to act on. */
+  bool lasted(Rest rest, uint32_t now_ms, bool visit_open) {
+    if (rest != rest_ || !running_) {
+      rest_ = rest;
+      since_ms_ = now_ms;
+      running_ = true;
+    }
+    if (rest == Rest::BUSY) return false;
+    const uint32_t need = rest == Rest::AWAY                   ? AWAY_MS
+                          : rest == Rest::SILENT && visit_open ? SILENT_VISIT_MS
+                                                               : HOLD_MS;
+    return now_ms - since_ms_ >= need;
+  }
+
+ private:
+  Rest rest_ = Rest::BUSY;
+  uint32_t since_ms_ = 0;
+  bool running_ = false;
 };
 
 // ---------------------------------------------------------------- MQTT stats

@@ -5,7 +5,9 @@
 //
 // A new image starts "on trial": the bootloader boots it once, and any reset
 // before it is accepted brings the previous image back. It accepts itself once
-// Wi-Fi, the broker and the scale have all worked, or goes back after 3 minutes.
+// Wi-Fi, the broker and the scale have all worked and it has run for a minute,
+// or goes back after 3 minutes. Then it is "on probation": the third crash
+// still brings the previous image back, until it has slept and been in touch.
 //
 // The record in flash is how the image that is running afterwards knows what
 // happened. Both images read and write it, so its layout only ever grows at
@@ -60,9 +62,11 @@ struct SelfTest {
 enum class Verdict : uint8_t { WAIT, ACCEPT, GO_BACK };
 
 static const uint32_t SELF_TEST_LIMIT_MS = 180000;
+/** An image that crashes a little later than its tests pass has to be caught too. */
+static const uint32_t SELF_TEST_MIN_MS = 60000;
 
 inline Verdict judge(const SelfTest &t, uint32_t elapsed_ms) {
-  if (t.wifi && t.broker && t.scale) return Verdict::ACCEPT;
+  if (t.wifi && t.broker && t.scale) return elapsed_ms >= SELF_TEST_MIN_MS ? Verdict::ACCEPT : Verdict::WAIT;
   return elapsed_ms >= SELF_TEST_LIMIT_MS ? Verdict::GO_BACK : Verdict::WAIT;
 }
 
@@ -141,6 +145,9 @@ struct OtaRecord {
   // another build is installed by hand, while its notice may still be there.
   OtaState over_state = OtaState::NONE;
   Reason over_reason = Reason::NONE;
+  // Crashes left before `build`, accepted and running, is given up after all.
+  // 0 = not on probation: it has proved itself, or there is nothing to go back to.
+  uint8_t probation = 0;
 
   static const uint8_t CALIBRATED = 1;
   /** An accepted image has seen this box calibrated. */
@@ -206,6 +213,7 @@ inline OtaRecord installing(OtaRecord r, const char *send, const char *build) {
   r.reason = Reason::NONE;
   set_id(r.send, send);
   set_id(r.build, build);
+  r.probation = 0;
   return r;
 }
 
@@ -222,7 +230,18 @@ inline OtaRecord over(OtaRecord r, OtaState state, Reason reason) {
 }
 
 /** The build on trial stays: it passed, or (with a reason) there is nothing to go back to. */
-inline OtaRecord accepted(OtaRecord r, Reason reason) { return over(r, OtaState::INSTALLED, reason); }
+static const uint8_t PROBATION_CRASHES = 3;
+inline OtaRecord accepted(OtaRecord r, Reason reason) {
+  r = over(r, OtaState::INSTALLED, reason);
+  r.probation = reason == Reason::NONE ? PROBATION_CRASHES : 0;
+  return r;
+}
+
+/** It has slept, checked the scale, woken up and reached the broker: the end of its probation. */
+inline OtaRecord proven(OtaRecord r) {
+  r.probation = 0;
+  return r;
+}
 
 /** Download tries per send, one a wake. */
 static const uint8_t MAX_TRIES = 3;
@@ -249,11 +268,27 @@ enum class Start : uint8_t { NORMAL, TRIAL, GO_BACK };
  * `running`: this build. `woke`: this start is a wake from deep sleep, not a
  * reset. `switched`: the boot slot has been set to the other image since the
  * last download began, so an open record's build has had its chance to run.
- * Save the record if it changed.
+ * `crashed`: a crash or a hang caused this start. Save the record if it changed.
  */
-inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke, bool switched = true) {
+inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke, bool switched = true,
+                      bool crashed = false) {
   const bool same = strcmp(r.build, running) == 0;
   const bool open = r.state == OtaState::INSTALLING || r.state == OtaState::TRIAL;
+  if (image == Image::SETTLED && same && r.probation > 0) {
+    // Already given up, but the power went before the boot slot was changed.
+    if (r.state == OtaState::TRIAL && r.reason != Reason::NONE) return Start::GO_BACK;
+    if (r.state == OtaState::INSTALLED) {
+      if (!crashed) return Start::NORMAL;
+      if (r.probation > 1) {
+        r.probation--;
+        return Start::NORMAL;
+      }
+      // As if it had failed its trial, which is what the previous image reports.
+      r.state = OtaState::TRIAL;
+      r.reason = Reason::CRASH;
+      return Start::GO_BACK;
+    }
+  }
   if (image == Image::TRIAL) {
     if (r.state == OtaState::TRIAL && same) {
       if (woke) return Start::TRIAL;

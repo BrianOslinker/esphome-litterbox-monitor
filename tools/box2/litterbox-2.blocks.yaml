@@ -56,10 +56,10 @@
   # (not counted in the figures). 0 for current measurements and in service.
   bench_log_every: "6"
 
-  # Back to sleep only once the event is closed and the scale reads within
-  # this of its tare for idle_hold_s. Not "still for 10 s": cats lie still.
+  # Back to sleep only once the event is closed and the scale has read within
+  # this of its tare for 5 s. Not "still for 10 s": cats lie still. Further off
+  # than this, see box2::Rest (box2_power.h).
   idle_near_tare_g: "50"
-  idle_hold_s: "5"
   # A wake that woke for a change stays up at most this long (battery guard).
   max_awake_min: "30"
   # Visit records or stats still to send: keep Wi-Fi up this long at most,
@@ -83,10 +83,6 @@
     initial_value: "false"
   # millis() when maintenance (re)started; Maintenance Time counts from it.
   - id: maint_start_ms
-    type: uint32_t
-    initial_value: "0"
-  # millis() since the scale has been idle; 0 = not idle.
-  - id: idle_since_ms
     type: uint32_t
     initial_value: "0"
   # The stats for this wake reached the broker.
@@ -533,16 +529,36 @@ wifi:
           float coef = id(calibration_coefficient);
           bool calibrated = coef != 1.0f && coef != 0.0f && std::isfinite(coef);
           float tared = id(weight_value).state;
-          // Idle: no event (or held one), no activity, the box tracker up to
-          // date, and the scale back near its tare. A cat lying still keeps
-          // the event open and the weight up, so it never counts as idle.
+          // At rest: no event (or held one), no activity, the box tracker up
+          // to date. A cat lying still keeps the event open and the weight up,
+          // so it never counts. Nor does a scale that gives no usable reading
+          // keep the box awake, or a loose wire would empty the battery.
           bool visit_open = id(event_open) || id(end_held) || id(suppress_visit);
-          bool near_empty = calibrated && !id(activity_detected).state && !std::isnan(tared) &&
-                            fabsf(tared) * 1000.0f < ${idle_near_tare_g};
-          bool idle = !visit_open && near_empty && get_box_monitor().ready();
-          if (!idle) id(idle_since_ms) = 0;
-          else if (id(idle_since_ms) == 0) id(idle_since_ms) = now | 1;
-          bool idle_long = idle && now - id(idle_since_ms) >= ${idle_hold_s} * 1000UL;
+          static bool judged = false;
+          if (visit_open) judged = true;
+          auto *cells = id(hx711_analog_value);
+          bool answers = !std::isnan(tared) && cells->missing_mask() == 0 &&
+                         box2::in_scale_range((cells->state - id(calibration_tare)) / coef * 1000.0f);
+          float level_g = (id(tare_value) + id(auto_tare_value) + tared) * 1000.0f;
+          bool active = id(activity_detected).state || !get_box_monitor().ready();
+          static box2::RestTimer rest_timer;
+          box2::Rest rest = box2::rest_of({answers, visit_open, active, judged, tared * 1000.0f, level_g,
+                                           box2::boot().est_warm_g}, ${idle_near_tare_g});
+          bool idle_long = calibrated && rest_timer.lasted(rest, now, visit_open);
+          bool near_empty = calibrated && rest == box2::Rest::EMPTY;
+          bool maintenance_over = !id(maintenance_hold) && !id(calibration_page).in_use() &&
+                                  now - id(maint_start_ms) > id(maintenance_minutes).state * 60000.0f;
+          // Scooped or topped up by less than wakes the box, or while it was
+          // unplugged: judge it now, like any other change, and tare there.
+          // Otherwise the next visit's waste is off by it.
+          if (idle_long && rest == box2::Rest::MOVED) {
+            if (mode == Mode::HEARTBEAT || mode == Mode::VISIT || (mode == Mode::MAINTENANCE && maintenance_over)) {
+              ESP_LOGI("box2", "The scale stands %+.0f g off its tare: judging what changed", tared * 1000.0f);
+              id(box2_begin_missed_event).execute();
+              return;
+            }
+            idle_long = false;
+          }
           // Visits and stats sent, or given up on (no Wi-Fi at the bench).
           bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);
           static box2::ShipGrace grace;
@@ -580,9 +596,7 @@ wifi:
               else if (now > ${max_awake_min} * 60000UL) why = "awake too long";
               break;
             case Mode::MAINTENANCE:
-              if (!id(maintenance_hold) && calibrated && idle_long &&
-                  now - id(maint_start_ms) > id(maintenance_minutes).state * 60000.0f)
-                why = "maintenance time over";
+              if (maintenance_over && idle_long) why = "maintenance time over";
               break;
             default:
               break;

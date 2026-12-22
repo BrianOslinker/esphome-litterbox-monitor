@@ -88,6 +88,20 @@ static bool other_slot_was_set() {
   return esp_ota_get_state_partition(esp_ota_get_next_update_partition(nullptr), &state) == ESP_OK;
 }
 
+/** Did a crash or a hang cause this start? Not a brownout: an empty battery is not the image's fault. */
+static bool crashed() {
+  switch (esp_reset_reason()) {
+    case ESP_RST_PANIC:
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:
+    case ESP_RST_CPU_LOCKUP:
+      return true;
+    default:
+      return false;
+  }
+}
+
 static uint32_t since_start_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
 void Box2Ota::start() {
@@ -110,9 +124,12 @@ void Box2Ota::start() {
 
   this->load_();
   box2::OtaRecord r = this->record_;
-  const box2::Start next = box2::on_start(r, box2::running_build(), image, woke, other_slot_was_set());
+  const box2::Start next = box2::on_start(r, box2::running_build(), image, woke, other_slot_was_set(), crashed());
   this->store_(r);
-  if (!trial) return;
+  if (!trial) {
+    if (next == box2::Start::GO_BACK) this->undo_accepted_();
+    return;
+  }
 
   this->update_lock_.try_acquire();  // see block_uploads_()
   ESP_LOGW(TAG, "New firmware %s on trial: Wi-Fi, broker and scale have to work within %" PRIu32 " s",
@@ -337,6 +354,15 @@ void Box2Ota::go_back_(box2::Reason reason) {
   this->end_trial_(reason);
 }
 
+/** Accepted, but it keeps crashing: restarts into the previous image. Returns if there is none that works. */
+void Box2Ota::undo_accepted_() {
+  ESP_LOGE(TAG, "Firmware %s keeps crashing: going back", box2::running_build());
+  vTaskDelay(pdMS_TO_TICKS(100));  // for the log
+  esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+  ESP_LOGE(TAG, "Going back failed (%s): staying on this one", esp_err_to_name(err));
+  this->store_(box2::accepted(this->record_, box2::Reason::CRASH));
+}
+
 /** This image stays. */
 void Box2Ota::end_trial_(box2::Reason reason) {
   this->store_(box2::accepted(this->record_, reason));
@@ -355,6 +381,9 @@ void Box2Ota::connected() {
   this->notice_seen_ = false;
   // On trial nothing sleeps or installs, and the echo is the self-test's.
   if (box2::on_trial()) return;
+  // Woken from sleep and in touch: whatever is wrong with this image, it can
+  // be replaced. store_() writes only if that is new.
+  if (esp_reset_reason() == ESP_RST_DEEPSLEEP) this->store_(box2::proven(this->record_));
   this->ask_for_echo_();
   this->notice_waiting_ = true;
 }
