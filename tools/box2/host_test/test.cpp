@@ -471,6 +471,18 @@ static void test_ota_record() {
   printf("ota record ok\n");
 }
 
+// Awake for long: a check-in every interval, counted from the last one.
+static void test_check_in_due() {
+  using box2::check_in_due;
+  assert(!check_in_due(1000 + 3599999, 1000, 3600) && check_in_due(1000 + 3600000, 1000, 3600));
+  assert(!check_in_due(43199999, 0, 43200) && check_in_due(43200000, 0, 43200));  // the longest setting
+  // millis() starts again at 0 after 49.7 days.
+  const uint32_t before = UINT32_MAX - 999;  // 1 s to go
+  assert(!check_in_due(298999, before, 300) && check_in_due(299000, before, 300));
+  assert(!check_in_due(before, before, 300));
+  printf("check-in while awake ok\n");
+}
+
 // Collecting an update from the app.
 static void test_notice() {
   using namespace box2;
@@ -698,6 +710,7 @@ int main() {
   test_echo();
   test_broker_confirms();
   test_ship_grace();
+  test_check_in_due();
   test_self_test();
   test_ota_record();
   test_notice();
