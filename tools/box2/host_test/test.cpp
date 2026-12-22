@@ -278,7 +278,9 @@ static void test_self_test() {
   using box2::Reason;
   using box2::Verdict;
   const uint32_t LIMIT = 180000;
-  assert(judge({true, true, true}, 0) == Verdict::ACCEPT);
+  // Everything works at once, but it also has to keep running for a while.
+  assert(judge({true, true, true}, 0) == Verdict::WAIT && judge({true, true, true}, 59999) == Verdict::WAIT);
+  assert(judge({true, true, true}, 60000) == Verdict::ACCEPT);
   assert(judge({true, true, true}, LIMIT + 5000) == Verdict::ACCEPT);
   for (int bits = 0; bits < 7; bits++) {
     box2::SelfTest t{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0};
@@ -315,6 +317,57 @@ static void test_self_test() {
       assert(!box2::scale_plausible(bad, 300000, tare, coef, true) && !box2::scale_plausible(bad, 300000, tare, 1.0f, false));
     }
   printf("self-test ok\n");
+}
+
+// An accepted image that keeps crashing goes back too, until it has slept and
+// been heard from again.
+static void test_probation() {
+  using namespace box2;
+  const char *OLD = "0a0a0a0a", *NEW = "7be20312", *SEND = "9f2c41aa";
+  OtaRecord blank{};
+  auto start = [](OtaRecord &r, const char *build, bool crashed, Image image = Image::SETTLED) {
+    return on_start(r, build, image, false, true, crashed);
+  };
+  OtaRecord r = installing(blank, SEND, NEW);
+  assert(r.probation == 0 && start(r, NEW, false, Image::TRIAL) == Start::TRIAL);
+  r = accepted(r, Reason::NONE);
+  const OtaRecord fresh = r;
+  assert(r.probation == PROBATION_CRASHES);
+  // Other resets (power, the button, a restart on purpose) don't count.
+  for (int i = 0; i < 10; i++) assert(start(r, NEW, false) == Start::NORMAL && r == fresh);
+  // The third crash is one too many.
+  assert(start(r, NEW, true) == Start::NORMAL && start(r, NEW, false) == Start::NORMAL);
+  assert(start(r, NEW, true) == Start::NORMAL && r.state == OtaState::INSTALLED);
+  assert(start(r, NEW, true) == Start::GO_BACK && r.reason == Reason::CRASH);
+  const OtaRecord going = r;
+  // The power goes before the boot slot is changed: it still goes back.
+  assert(start(r, NEW, false) == Start::GO_BACK && r == going);
+  // The old image reports it, and doesn't collect that send again.
+  assert(start(r, OLD, false) == Start::NORMAL && r.state == OtaState::WENT_BACK && r.reason == Reason::CRASH);
+  assert(!strcmp(r.over_send, SEND) && r.over_state == OtaState::WENT_BACK);
+  // ... and its own crashes are not the new one's.
+  const OtaRecord back = r;
+  for (int i = 0; i < 5; i++) assert(start(r, OLD, true) == Start::NORMAL && r == back);
+  // Nothing to go back to: it stays, and isn't sent back again.
+  r = accepted(going, Reason::CRASH);
+  const OtaRecord stays = r;
+  for (int i = 0; i < 5; i++) assert(start(r, NEW, true) == Start::NORMAL && r == stays);
+  // Proven: crashes are only crashes.
+  r = proven(fresh);
+  const OtaRecord ok = r;
+  assert(ok.probation == 0 && ok.state == OtaState::INSTALLED);
+  for (int i = 0; i < 5; i++) assert(start(r, NEW, true) == Start::NORMAL && r == ok);
+  // One uploaded by hand is on probation as well.
+  r = blank;
+  assert(start(r, NEW, false, Image::TRIAL) == Start::TRIAL);
+  r = accepted(r, Reason::NONE);
+  start(r, NEW, true), start(r, NEW, true);
+  assert(start(r, NEW, true) == Start::GO_BACK);
+  // Flash written by an image from before probation: not on probation.
+  uint8_t raw[RECORD_MAX_SIZE];
+  memcpy(raw, &fresh, sizeof fresh);
+  assert(read_record(raw, offsetof(OtaRecord, probation)).probation == 0);
+  printf("probation ok\n");
 }
 
 static void test_ota_record() {
@@ -700,6 +753,125 @@ static void test_no_sleep_on_trial() {
   printf("no sleep on trial ok\n");
 }
 
+// A cell that stops answering, or a total that makes no sense: said once, then
+// with the ordinary heartbeats, and checked less often. It must not keep Wi-Fi on.
+static void test_scale_fault() {
+  using box2::Mode;
+  auto &s = box2::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  auto idle = [&] {
+    sleep_from_firmware(5000);
+    s.fault_told = false;
+    s.faults_in_row = 0;
+    s.since_hb_ms = 0;
+    for (int i = 0; i < 30; i++) assert(run_boot(5010) == Mode::CHECK);
+  };
+  for (bool dead : {true, false}) {
+    // An open bridge wire puts one cell at the end of its range: about 400 kg here.
+    const float g = dead ? 5010 : 400000;
+    idle();
+    const uint32_t slept = s.st.slept, timeouts = s.st.timeouts;
+    g_dead = dead;
+    int64_t t0 = g_now_us;
+    int full = 0, checks = 0;
+    while (g_now_us - t0 < 4 * 3600 * 1000000LL) {
+      const Mode m = run_boot(g);
+      checks++;
+      if (m == Mode::CHECK) continue;
+      assert(m == Mode::HEARTBEAT);
+      full++;
+      sleep_from_firmware(NAN);
+    }
+    printf("%s for 4 h: %d full wakes, %d checks\n", dead ? "dead cell" : "total out of range", full, checks);
+    assert(full >= 4 && full <= 6 && checks < 300);
+    assert(s.st.slept == slept && s.st.timeouts == timeouts + checks);  // not in the idle check's figures
+    // It works again: back to the usual checks, and a cat wakes it.
+    g_dead = false;
+    assert(run_boot(5010) == Mode::CHECK && g_sleep_us == 5000000);
+    assert(run_boot(5010 + 5800) == Mode::VISIT);
+  }
+  // One reading out of range is a glitch, not a fault.
+  idle();
+  g_seq[0] = g_to_counts(5010); g_seq[1] = g_to_counts(400000); g_seq[2] = g_to_counts(5010); g_seq_n = 3; g_seq_i = 0;
+  const uint32_t timeouts = s.st.timeouts;
+  assert(run_boot(5010) == Mode::CHECK && s.st.timeouts == timeouts);
+  g_seq_n = 0;
+  // A lone timeout doesn't slow the checks down.
+  s.fault_told = true;
+  g_dead = true;
+  assert(run_boot(5010) == Mode::CHECK && g_sleep_us == 5000000);
+  g_dead = false;
+  // A dead cell must not start the warm-up trace, which has no end without readings.
+  s.trace_after_checks = 1;
+  g_dead = true;
+  assert(run_boot(5010) == Mode::CHECK);
+  g_dead = false;
+  s.trace_after_checks = 0;
+  printf("scale fault ok\n");
+}
+
+// The cold offset is learned from an undisturbed box only.
+static void test_learning_disturbed() {
+  using box2::Mode;
+  auto &s = box2::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  auto cold = [](int i) { return i < 12 ? 7 + 8 * i / 12.0f : 15.0f; };
+  for (float step : {-34.0f, 34.0f, -60.0f, 80.0f}) {
+    sleep_from_firmware(5000);
+    s.fault_told = false;
+    s.since_hb_ms = 0;
+    for (int i = 1; i <= 40; i++) assert(run_boot(5000 + cold(i)) == Mode::CHECK);
+    assert(std::fabs(s.cold_off_g - 15) < 0.5);
+    sleep_from_firmware(5000);
+    for (int i = 1; i <= 60; i++) assert(run_boot(5000 + cold(i) + (i > 20 ? step : 0)) == Mode::CHECK);
+    assert(std::fabs(s.cold_off_g - 15) < 0.5);
+    assert(std::fabs(box2::boot().est_warm_g - 5000) < 1);  // where it stood; the step is for the firmware to judge
+  }
+  printf("learning with a disturbed box ok\n");
+}
+
+// May the box go to sleep, as far as the scale is concerned?
+static void test_rest() {
+  using box2::Rest;
+  using box2::rest_of;
+  const float NEAR = 50, TARE = 5000;
+  auto at = [&](float off, float slept_at, bool judged) {
+    return rest_of({true, false, false, judged, off, TARE + off, slept_at}, NEAR);
+  };
+  assert(at(0, 5000, false) == Rest::EMPTY && at(-49, 5000, false) == Rest::EMPTY && at(49, NAN, true) == Rest::EMPTY);
+  // Scooped or topped up while asleep: something to judge first.
+  assert(at(-60, 5000, false) == Rest::MOVED && at(80, 5000, false) == Rest::MOVED && at(300, NAN, false) == Rest::MOVED);
+  // The same after a visit, or if it went to sleep like that: the tare is wrong
+  // until it is judged, and judging it sets the tare.
+  assert(at(-60, 5000, true) == Rest::MOVED && at(-60, 4940, false) == Rest::MOVED && at(80, 5080, true) == Rest::MOVED);
+  // Judged, and still not back: the box is off the scale.
+  assert(at(-3000, 5000, true) == Rest::AWAY);
+  // It already stood like this when it went to sleep: nothing new.
+  assert(at(-3000, 2000, false) == Rest::KNOWN && at(-3000, 2040, true) == Rest::KNOWN);
+  assert(at(-3000, 2060, false) == Rest::MOVED);
+  // Anything going on, or a cat on it.
+  assert(rest_of({true, true, false, false, 0, TARE, TARE}, NEAR) == Rest::BUSY);
+  assert(rest_of({true, false, true, false, 0, TARE, TARE}, NEAR) == Rest::BUSY);
+  // No usable reading, whatever the last one was.
+  assert(rest_of({false, false, false, false, NAN, NAN, TARE}, NEAR) == Rest::SILENT);
+  assert(rest_of({false, false, true, false, 5800, 10800, TARE}, NEAR) == Rest::SILENT);
+  assert(rest_of({false, true, true, false, 5800, 10800, TARE}, NEAR) == Rest::SILENT);
+  // How long each has to last.
+  box2::RestTimer t;
+  assert(!t.lasted(Rest::EMPTY, 1000, false) && !t.lasted(Rest::EMPTY, 5999, false) && t.lasted(Rest::EMPTY, 6000, false));
+  assert(!t.lasted(Rest::BUSY, 7000, false) && !t.lasted(Rest::BUSY, 99999999, false));
+  assert(!t.lasted(Rest::EMPTY, 100000000, false) && t.lasted(Rest::EMPTY, 100005000, false));
+  t = {};
+  assert(!t.lasted(Rest::AWAY, 0, false) && !t.lasted(Rest::AWAY, 1799999, false) && t.lasted(Rest::AWAY, 1800001, false));
+  t = {};  // no readings: soon, but an open visit first gets the time to close by itself
+  assert(!t.lasted(Rest::SILENT, 0, true) && !t.lasted(Rest::SILENT, 100000, true) && t.lasted(Rest::SILENT, 200000, true));
+  t = {};
+  assert(!t.lasted(Rest::SILENT, 0, false) && t.lasted(Rest::SILENT, 5001, false));
+  t = {};  // across the wrap of millis()
+  assert(!t.lasted(Rest::KNOWN, UINT32_MAX - 1000, false) && t.lasted(Rest::KNOWN, 4500, false));
+  printf("rest ok\n");
+}
+
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -765,6 +937,7 @@ int main() {
   // HX711 missing: heartbeat (report), not maintenance
   g_dead = true; Mode md = run_boot(0); g_dead = false;
   assert(s.missing_mask == 0x0F);
+  s.fault_told = false;
   // a cell whose DOUT stays low after every read (shorted wire): times out too, no hang
   g_late_n = 1000; Mode ms = run_boot(4565); g_late_n = 0;
   printf("stuck-low cell: %s, missing mask 0x%X\n", box2::mode_str(ms), s.missing_mask);
@@ -780,11 +953,15 @@ int main() {
   test_ship_grace();
   test_check_in_due();
   test_self_test();
+  test_probation();
   test_ota_record();
   test_notice();
   test_decide();
   test_still_held();
   test_report_due();
   test_no_sleep_on_trial();
+  test_scale_fault();
+  test_learning_disturbed();
+  test_rest();
   printf("ALL OK\n");
 }
