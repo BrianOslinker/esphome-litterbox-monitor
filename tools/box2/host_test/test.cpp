@@ -299,34 +299,34 @@ static void test_ota_record() {
   assert(is(blank, nullptr, nullptr, nullptr));
   // Nothing going on: an ordinary start changes nothing (so nothing is written).
   OtaRecord r = blank;
-  assert(on_start(r, OLD, false, false) == Start::NORMAL && r == blank);
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r == blank);
 
   // Installed: noted before the reboot, on trial after it, accepted.
   r = installing(blank, SEND, NEW);
   assert(is(r, SEND, nullptr, nullptr) && !strcmp(r.build, NEW));
   OtaRecord before = r;
-  assert(on_start(r, NEW, true, false) == Start::TRIAL);
+  assert(on_start(r, NEW, Image::TRIAL, false) == Start::TRIAL);
   assert(r.state == OtaState::TRIAL && is(r, SEND, nullptr, nullptr));
   OtaRecord trial = r;
   r = accepted(trial, Reason::NONE);
   assert(is(r, SEND, "installed", nullptr) && r.failed_send[0] == '\0');
   OtaRecord done = r;
-  assert(on_start(r, NEW, false, false) == Start::NORMAL && r == done);
+  assert(on_start(r, NEW, Image::SETTLED, false) == Start::NORMAL && r == done);
   // Accepted, but the power went before that was noted: still installed.
   r = trial;
-  assert(on_start(r, NEW, false, false) == Start::NORMAL && r == done);
+  assert(on_start(r, NEW, Image::SETTLED, false) == Start::NORMAL && r == done);
 
   // The new image failed its test and said why: the old one reports it, once.
   r = trial;
   r.reason = Reason::BROKER;
-  assert(on_start(r, OLD, false, false) == Start::NORMAL && is(r, SEND, "went_back", "broker"));
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, SEND, "went_back", "broker"));
   assert(!strcmp(r.failed_send, SEND));
   OtaRecord back = r;
-  assert(on_start(r, OLD, false, false) == Start::NORMAL && r == back);
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r == back);
   // It crashed or hung on trial, or before it could even note that.
   for (const OtaRecord &died : {trial, before}) {
     r = died;
-    assert(on_start(r, OLD, false, false) == Start::NORMAL && r == [&] {
+    assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r == [&] {
       OtaRecord x = back;
       x.reason = Reason::CRASH;
       return x;
@@ -335,33 +335,46 @@ static void test_ota_record() {
   // The same build installed over itself failed its test: still "went back".
   r = trial;
   r.reason = Reason::WIFI;
-  assert(on_start(r, NEW, false, false) == Start::NORMAL && is(r, SEND, "went_back", "wifi"));
+  assert(on_start(r, NEW, Image::SETTLED, false) == Start::NORMAL && is(r, SEND, "went_back", "wifi"));
 
   // Installed by hand (USB, esphome upload): no send, and the last failed send
   // is remembered.
   r = back;
-  assert(on_start(r, NEW, true, false) == Start::TRIAL);
+  assert(on_start(r, NEW, Image::TRIAL, false) == Start::TRIAL);
   assert(is(r, nullptr, nullptr, nullptr) && !strcmp(r.build, NEW) && !strcmp(r.failed_send, SEND));
-  assert(on_start(r, OLD, false, false) == Start::NORMAL && is(r, nullptr, "went_back", "crash"));
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, nullptr, "went_back", "crash"));
   assert(!strcmp(r.failed_send, SEND));
   // ... also when another build was about to be installed.
   r = before;
-  assert(on_start(r, "11111111", true, false) == Start::TRIAL && is(r, nullptr, nullptr, nullptr));
+  assert(on_start(r, "11111111", Image::TRIAL, false) == Start::TRIAL && is(r, nullptr, nullptr, nullptr));
   // Flashed over USB after an update: "installed" was about another build.
   r = done;
-  assert(on_start(r, OLD, false, false) == Start::NORMAL && is(r, nullptr, nullptr, nullptr));
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, nullptr, nullptr, nullptr));
 
   // A second start on trial: the bootloader should have gone back by itself, so
   // it is one that can't. Do it from here.
   r = trial;
-  assert(on_start(r, NEW, true, false) == Start::GO_BACK && r.reason == Reason::CRASH);
+  assert(on_start(r, NEW, Image::TRIAL, false) == Start::GO_BACK && r.reason == Reason::CRASH);
   // Waking from deep sleep on trial (never meant to happen) is no crash.
   r = trial;
-  assert(on_start(r, NEW, true, true) == Start::TRIAL && r == trial);
+  assert(on_start(r, NEW, Image::TRIAL, true) == Start::TRIAL && r == trial);
 
   // Nothing to go back to: the new build stays, with what failed.
   r = accepted(trial, Reason::SCALE);
   assert(is(r, SEND, "installed", "scale"));
+
+  // It crashed on trial, but nothing in the other slot boots, so the bootloader
+  // started it again: it stays, and not as a clean install.
+  for (const OtaRecord &died : {trial, before}) {
+    r = died;
+    assert(on_start(r, NEW, Image::ABORTED, false) == Start::NORMAL && is(r, SEND, "installed", "crash"));
+    OtaRecord kept = r;
+    assert(on_start(r, NEW, Image::ABORTED, false) == Start::NORMAL && r == kept);
+  }
+  // ... or it had failed its test and was going back.
+  r = trial;
+  r.reason = Reason::BROKER;
+  assert(on_start(r, NEW, Image::ABORTED, false) == Start::NORMAL && is(r, SEND, "installed", "broker"));
 
   // Flash: what one image writes, the other reads, also if a later one has
   // added fields at the end or states this one doesn't know.
