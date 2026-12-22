@@ -67,6 +67,8 @@
   ship_grace_s: "60"
   # A visit counts as sent once the broker echoes a token sent after it.
   echo_timeout_s: "15"
+  # An update is decided on a battery reading no older than this.
+  battery_fresh_s: "60"
   # Warm-up Trace: idle checks first (10 min at 5 s), then log this long.
   warmup_trace_checks: "120"
   warmup_trace_s: "120"
@@ -93,6 +95,10 @@
     initial_value: "false"
   # millis() when they last did.
   - id: stats_sent_ms
+    type: uint32_t
+    initial_value: "0"
+  # millis() when the battery was last read.
+  - id: battery_read_ms
     type: uint32_t
     initial_value: "0"
 
@@ -260,7 +266,8 @@ wifi:
 # Box 2
   - platform: max17043
     id: fuel_gauge
-    # Read once per full wake (box2_after_boot), not on a timer.
+    # Read by box2_read_battery: once per full wake, and again when the reading
+    # is needed later on. Not on a timer.
     update_interval: never
     battery_voltage:
       id: battery_voltage
@@ -545,17 +552,24 @@ wifi:
           // as a sleeping box does, or the app takes it for offline. Connecting
           // and going to sleep do it anyway, so an ordinary wake never gets here.
           if (id(mqtt_client).is_connected() &&
-              box2::check_in_due(now, id(stats_sent_ms), box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min})))
+              box2::check_in_due(now, id(stats_sent_ms), box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min}))) {
+            id(box2_read_battery).execute();
             id(box2_publish_stats).execute();
+          }
           // An update from Pet Assistant: the last thing before going back to sleep.
           box2::BoxState box{};
           box.visit_open = visit_open;
           box.visits_waiting = get_visit_store().pending();
           // Nor in the middle of a guided calibration: it would lose a reading.
           box.near_empty = near_empty && !id(calibration_page).in_use();
+          bool may_start = idle_long && sent && !id(box2_sleep).is_running();
+          // In maintenance the reading can be hours old. On an ordinary wake
+          // the one from the start still counts.
+          if (may_start && now - id(battery_read_ms) >= ${battery_fresh_s} * 1000UL &&
+              id(box2_firmware).battery_decides(box))
+            id(box2_read_battery).execute();
           box.battery_pct = id(battery_level).state;
           box.battery_v = id(battery_voltage).state;
-          bool may_start = idle_long && sent && !id(box2_sleep).is_running();
           if (id(box2_firmware).collect(box, may_start)) return;
           bool network_done = (sent && id(box2_firmware).notice_settled()) || grace_over;
           const char *why = nullptr;
@@ -616,7 +630,18 @@ wifi:
           then:
             - wifi.enable:
       - delay: 1s
-      - component.update: fuel_gauge
+      - script.execute: box2_read_battery
+
+  # Unknown if the gauge doesn't answer: it would keep its last reading.
+  - id: box2_read_battery
+    then:
+      - lambda: !lambda |-
+          id(fuel_gauge).update();
+          id(battery_read_ms) = millis();
+          if (id(fuel_gauge).status_has_warning()) {
+            id(battery_voltage).publish_state(NAN);
+            id(battery_level).publish_state(NAN);
+          }
 
   # The scale changed while nobody was watching: asleep, or during an update.
   - id: box2_begin_missed_event

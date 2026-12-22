@@ -82,6 +82,8 @@ class Box2Ota : public Component {
    * True while it is downloading: stay awake. on_trial and updating are filled in here.
    */
   bool collect(const box2::BoxState &box, bool may_start);
+  /** Only the battery is left to decide on: worth a fresh reading. */
+  bool battery_decides(box2::BoxState box) const;
 
   /** A message on the echo topic. */
   void heard(const char *data, size_t len);

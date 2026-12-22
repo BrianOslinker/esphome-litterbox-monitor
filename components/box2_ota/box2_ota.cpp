@@ -409,6 +409,12 @@ box2::Decision Box2Ota::decide_(box2::BoxState box) const {
                                     tried ? this->tried_ : box2::Reason::NONE});
 }
 
+bool Box2Ota::battery_decides(box2::BoxState box) const {
+  box.battery_pct = 100.0f;
+  box.battery_v = 4.2f;
+  return !this->download_.active() && this->decide_(box).action == box2::Action::INSTALL;
+}
+
 bool Box2Ota::collect(const box2::BoxState &box, bool may_start) {
   if (this->download_.active()) {
     if (box.visit_open || !box.near_empty) {
