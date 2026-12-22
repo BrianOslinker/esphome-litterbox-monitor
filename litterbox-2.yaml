@@ -179,7 +179,8 @@ substitutions:
   idle_hold_s: "5"
   # A wake that woke for a change stays up at most this long (battery guard).
   max_awake_min: "30"
-  # Visit records or stats still to send: keep Wi-Fi up this long at most.
+  # Visit records or stats still to send: keep Wi-Fi up this long at most,
+  # from boot or from the last visit's end if later.
   ship_grace_s: "60"
   # A visit counts as sent once the broker echoes a token sent after it.
   echo_timeout_s: "15"
@@ -1795,7 +1796,10 @@ interval:
           bool idle_long = idle && now - id(idle_since_ms) >= ${idle_hold_s} * 1000UL;
           // Visits and stats sent, or given up on (no Wi-Fi at the bench).
           bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);
-          bool network_done = sent || now > ${ship_grace_s} * 1000UL;
+          static box2::ShipGrace grace;
+          bool grace_over = grace.over(now, id(event_open) || id(end_held), get_visit_store().pending(),
+                                       ${ship_grace_s} * 1000UL);
+          bool network_done = sent || grace_over;
           const char *why = nullptr;
           switch (mode) {
             case Mode::VISIT:

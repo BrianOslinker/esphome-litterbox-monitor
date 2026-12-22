@@ -209,6 +209,44 @@ static void test_broker_confirms() {
   printf("broker_confirms ok\n");
 }
 
+// How long a wake waits for the network: from boot, or from the last visit.
+static void test_ship_grace() {
+  const uint32_t G = 60000;
+  // The interval calls it once a second.
+  auto run = [&](box2::ShipGrace &g, uint32_t from, uint32_t to, bool open, int pending) {
+    bool over = false;
+    for (uint32_t t = from; t != to; t += 1000) over = g.over(t, open, pending, G);
+    return over;
+  };
+  // no broker, no visit: the grace from boot
+  box2::ShipGrace idle;
+  assert(!idle.over(59999, false, 0, G) && idle.over(60000, false, 0, G));
+  // a long visit: the grace starts when its event closes, not at boot
+  box2::ShipGrace lng;
+  assert(!run(lng, 1000, 201000, true, 0));       // open for 200 s
+  assert(!lng.over(201000, false, 1, G));         // closed and journaled
+  assert(!run(lng, 202000, 261000, false, 1));    // 15 s wait + 30 s retry fit
+  assert(lng.over(261000, false, 1, G));          // no broker: ends after the grace
+  // several visits: each one starts it again; delivering one does not
+  box2::ShipGrace many;
+  run(many, 1000, 100000, true, 0);
+  assert(!many.over(100000, false, 1, G));
+  assert(!many.over(130000, false, 2, G));        // journaled between two ticks
+  assert(!many.over(150000, false, 1, G));        // one delivered
+  assert(!many.over(189999, false, 1, G) && many.over(190000, false, 1, G));
+  // an event that closed without an entry counts too
+  box2::ShipGrace lost;
+  run(lost, 1000, 101000, true, 0);
+  assert(!lost.over(101000, false, 0, G) && lost.over(160000, false, 0, G));
+  // millis() wraps during the grace
+  box2::ShipGrace wrap;
+  const uint32_t close = 0xFFFFFFFFu - 10000;
+  assert(!wrap.over(close, true, 0, G));
+  assert(!wrap.over(close + 1000, false, 1, G));
+  assert(!wrap.over(close + 60999, false, 1, G) && wrap.over(close + 61000, false, 1, G));
+  printf("ship grace ok\n");
+}
+
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -286,5 +324,6 @@ int main() {
   assert(box2::heartbeat_s(720, 60) == 43200 && box2::heartbeat_s(NAN, 60) == 3600 && box2::heartbeat_s(1, 60) == 3600);
   test_echo();
   test_broker_confirms();
+  test_ship_grace();
   printf("ALL OK\n");
 }
