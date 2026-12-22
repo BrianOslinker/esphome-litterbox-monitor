@@ -547,9 +547,15 @@ wifi:
   - id: box2_publish_stats
     then:
       - lambda: !lambda |-
-          char json[768];
+          box2::CheckIn c{};
+          auto now = id(sntp_time).now();
+          c.at = now.is_valid() ? static_cast<uint32_t>(now.timestamp) : 0;
+          c.heartbeat_s = box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
+          c.pending = get_visit_store().pending();
+          box2::build_info(c);
+          char json[box2::STATS_LEN];
           box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
-                           id(wifi_signal_db).state);
+                           id(wifi_signal_db).state, c);
           id(stats_sent) = id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 1, true);
           id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
 
@@ -583,8 +589,7 @@ wifi:
           if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
           set.wake_g = id(wake_threshold).state;
           if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
-          set.heartbeat_s = static_cast<uint32_t>(id(heartbeat_interval).state * 60.0f);
-          if (!(set.heartbeat_s >= 300)) set.heartbeat_s = ${heartbeat_min} * 60;
+          set.heartbeat_s = box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
           float every = id(bench_log_every_n).state;
           set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
           set.sps80 = id(check_80sps).state;

@@ -17,13 +17,16 @@
 // confirm before waking), same wake threshold and cold-offset handling.
 
 #include <cmath>
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
+#include "esp_app_desc.h"
 #include "esp_attr.h"
+#include "esp_ota_ops.h"
 #include "esp_private/esp_clk.h"
 #include "esp_rom_sys.h"
 #include "esp_sleep.h"
@@ -31,6 +34,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "sdkconfig.h"
 #include "soc/rtc.h"
 
 // Four HX711s, one per corner cell, on one PD_SCK (shared with the sensor).
@@ -513,20 +517,86 @@ inline uint32_t now_ms() {
 
 // ---------------------------------------------------------------- MQTT stats
 
-inline void jnum(char *&p, char *end, const char *key, double v, int dec) {
-  if (p >= end) return;
-  int n = std::isfinite(v) ? snprintf(p, end - p, "\"%s\":%.*f,", key, dec, v) : snprintf(p, end - p, "\"%s\":null,", key);
-  p += n > 0 ? n : 0;
+/** The configured check-in interval: the Heartbeat Interval setting, or its default until that is sane. */
+inline uint32_t heartbeat_s(float minutes, uint32_t default_min) {
+  return minutes >= 5.0f ? static_cast<uint32_t>(minutes * 60.0f) : default_min * 60;
 }
 
-/** The wake figures as JSON, for ${mqtt_topic}/stats (retained). */
-inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float rssi) {
+/** What a check-in says beyond the wake figures. */
+struct CheckIn {
+  uint32_t at;           // Unix seconds; 0 = clock not set
+  uint32_t heartbeat_s;  // check-in interval
+  int pending;           // visits the broker hasn't confirmed
+  // The running build (build_info()).
+  const char *project;
+  uint32_t chip;
+  uint32_t slot;  // app slot size, bytes
+  const char *fw;
+  // Firmware updates: null until there is something to say.
+  const char *ota_send = nullptr;
+  const char *ota_result = nullptr;
+  const char *ota_reason = nullptr;
+};
+
+inline void build_info(CheckIn &c) {
+  const esp_app_desc_t *app = esp_app_get_description();
+  static char fw[9];
+  const uint8_t *h = app->app_elf_sha256;
+  snprintf(fw, sizeof(fw), "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
+  c.fw = fw;
+  c.project = app->project_name;
+  c.chip = CONFIG_IDF_FIRMWARE_CHIP_ID;
+  c.slot = esp_ota_get_running_partition()->size;
+}
+
+// Appends to a JSON buffer; `p` stops at `end` once it is full.
+__attribute__((format(printf, 3, 4))) inline void jput(char *&p, char *end, const char *fmt, ...) {
+  if (p >= end) return;
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(p, end - p, fmt, args);
+  va_end(args);
+  if (n > 0) p += n < end - p ? n : end - p - 1;
+}
+
+inline void jnum(char *&p, char *end, const char *key, double v, int dec) {
+  if (std::isfinite(v))
+    jput(p, end, "\"%s\":%.*f,", key, dec, v);
+  else
+    jput(p, end, "\"%s\":null,", key);
+}
+
+/** For our own identifiers only: nothing is escaped. */
+inline void jstr(char *&p, char *end, const char *key, const char *v) {
+  if (v != nullptr)
+    jput(p, end, "\"%s\":\"%s\",", key, v);
+  else
+    jput(p, end, "\"%s\":null,", key);
+}
+
+/** Holds stats_json() with every field at its longest (host test). */
+static const size_t STATS_LEN = 1536;
+
+/** The check-in as JSON, for ${mqtt_topic}/stats (retained). */
+inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float rssi, const CheckIn &c) {
   State &s = state();
   Boot &b = boot();
   const Stats &st = s.st;
   uint32_t idle = st.slept;
-  char *p = buf, *end = buf + len - 2;
-  p += snprintf(p, end - p, "{\"mode\":\"%s\",", mode_str(b.mode));
+  char *p = buf, *end = buf + len - 1;  // room for the closing brace
+  jput(p, end, "{");
+  jstr(p, end, "kind", "litterbox");
+  jnum(p, end, "at", c.at ? c.at : NAN, 0);
+  jnum(p, end, "heartbeat_s", c.heartbeat_s, 0);
+  jnum(p, end, "pending", c.pending, 0);
+  jstr(p, end, "project", c.project);
+  jnum(p, end, "chip", c.chip, 0);
+  jnum(p, end, "slot", c.slot, 0);
+  jstr(p, end, "fw", c.fw);
+  jstr(p, end, "ota_send", c.ota_send);
+  jstr(p, end, "ota_result", c.ota_result);
+  jstr(p, end, "ota_reason", c.ota_reason);
+  jstr(p, end, "mode", mode_str(b.mode));
   jnum(p, end, "wake_cause", b.cause, 0);
   jnum(p, end, "boot_ms", b.wake_us / 1000.0, 1);
   jnum(p, end, "wake_reading_g", b.wake_reading_g, 1);
