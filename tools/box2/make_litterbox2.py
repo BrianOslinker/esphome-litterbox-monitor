@@ -78,6 +78,7 @@ once('''  name: litterbox
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - box2_ota_logic.h
     - box2_power.h
 ''')
 once('''    version: "esp32.hx711"

@@ -7,6 +7,7 @@ int g_state; uint32_t g_cdata[4]; int g_late_n;
 #include <cassert>
 #include <cfloat>
 #include <cmath>
+#include <cstddef>
 #include <map>
 #include <string>
 // scale: 0 kg = 100000 counts, 20000 counts/kg -> 1 g = 20 counts
@@ -247,6 +248,160 @@ static void test_ship_grace() {
   printf("ship grace ok\n");
 }
 
+// Undoing a bad update: the self-test's verdict, and the flash record both
+// images read and write.
+static void test_self_test() {
+  using box2::judge;
+  using box2::Reason;
+  using box2::Verdict;
+  const uint32_t LIMIT = 180000;
+  assert(judge({true, true, true}, 0) == Verdict::ACCEPT);
+  assert(judge({true, true, true}, LIMIT + 5000) == Verdict::ACCEPT);
+  for (int bits = 0; bits < 7; bits++) {
+    box2::SelfTest t{(bits & 1) != 0, (bits & 2) != 0, (bits & 4) != 0};
+    assert(judge(t, 0) == Verdict::WAIT && judge(t, LIMIT - 1) == Verdict::WAIT);
+    assert(judge(t, LIMIT) == Verdict::GO_BACK && judge(t, UINT32_MAX) == Verdict::GO_BACK);
+  }
+  // the first missing one is the reason
+  assert(box2::first_missing({false, false, false}) == Reason::WIFI);
+  assert(box2::first_missing({true, false, false}) == Reason::BROKER);
+  assert(box2::first_missing({true, true, false}) == Reason::SCALE);
+  assert(box2::first_missing({true, true, true}) == Reason::NONE);
+
+  // Scale: four plausible cells, and a total within -20 to 40 kg once calibrated.
+  const float tare = 100000, coef = 20000;  // counts at 0 kg, counts per kg
+  const int32_t ok[4] = {60000, 70000, 80000, 90000};
+  assert(box2::scale_plausible(ok, 300000, tare, coef));  // 10 kg
+  assert(box2::scale_plausible(ok, tare + 40 * coef, tare, coef) && !box2::scale_plausible(ok, tare + 41 * coef, tare, coef));
+  assert(box2::scale_plausible(ok, tare - 20 * coef, tare, coef) && !box2::scale_plausible(ok, tare - 21 * coef, tare, coef));
+  assert(!box2::scale_plausible(ok, NAN, tare, coef));
+  assert(box2::scale_plausible(ok, tare - 10 * coef, tare, -coef));  // a scale wired the other way round
+  // Not calibrated: the total means nothing yet, only the cells count.
+  for (float none : {1.0f, 0.0f, NAN}) assert(box2::scale_plausible(ok, 9e6f, tare, none));
+  // A cell at either end of the HX711's range is broken or not connected.
+  for (int c = 0; c < 4; c++)
+    for (int32_t rail : {0x7FFFFF, -0x800000}) {
+      int32_t bad[4] = {60000, 70000, 80000, 90000};
+      bad[c] = rail;
+      assert(!box2::scale_plausible(bad, 300000, tare, coef) && !box2::scale_plausible(bad, 300000, tare, 1.0f));
+    }
+  printf("self-test ok\n");
+}
+
+static void test_ota_record() {
+  using namespace box2;
+  const char *OLD = "0a0a0a0a", *NEW = "7be20312", *SEND = "9f2c41aa";
+  auto is = [](const OtaRecord &r, const char *send, const char *result, const char *reason) {
+    auto same = [](const char *a, const char *b) { return a == b || (a && b && !strcmp(a, b)); };
+    return same(r.send_or_null(), send) && same(result_str(r.state), result) && same(reason_str(r.reason), reason);
+  };
+  OtaRecord blank{};
+  assert(is(blank, nullptr, nullptr, nullptr));
+  // Nothing going on: an ordinary start changes nothing (so nothing is written).
+  OtaRecord r = blank;
+  assert(on_start(r, OLD, false, false) == Start::NORMAL && r == blank);
+
+  // Installed: noted before the reboot, on trial after it, accepted.
+  r = installing(blank, SEND, NEW);
+  assert(is(r, SEND, nullptr, nullptr) && !strcmp(r.build, NEW));
+  OtaRecord before = r;
+  assert(on_start(r, NEW, true, false) == Start::TRIAL);
+  assert(r.state == OtaState::TRIAL && is(r, SEND, nullptr, nullptr));
+  OtaRecord trial = r;
+  r = accepted(trial, Reason::NONE);
+  assert(is(r, SEND, "installed", nullptr) && r.failed_send[0] == '\0');
+  OtaRecord done = r;
+  assert(on_start(r, NEW, false, false) == Start::NORMAL && r == done);
+  // Accepted, but the power went before that was noted: still installed.
+  r = trial;
+  assert(on_start(r, NEW, false, false) == Start::NORMAL && r == done);
+
+  // The new image failed its test and said why: the old one reports it, once.
+  r = trial;
+  r.reason = Reason::BROKER;
+  assert(on_start(r, OLD, false, false) == Start::NORMAL && is(r, SEND, "went_back", "broker"));
+  assert(!strcmp(r.failed_send, SEND));
+  OtaRecord back = r;
+  assert(on_start(r, OLD, false, false) == Start::NORMAL && r == back);
+  // It crashed or hung on trial, or before it could even note that.
+  for (const OtaRecord &died : {trial, before}) {
+    r = died;
+    assert(on_start(r, OLD, false, false) == Start::NORMAL && r == [&] {
+      OtaRecord x = back;
+      x.reason = Reason::CRASH;
+      return x;
+    }());
+  }
+  // The same build installed over itself failed its test: still "went back".
+  r = trial;
+  r.reason = Reason::WIFI;
+  assert(on_start(r, NEW, false, false) == Start::NORMAL && is(r, SEND, "went_back", "wifi"));
+
+  // Installed by hand (USB, esphome upload): no send, and the last failed send
+  // is remembered.
+  r = back;
+  assert(on_start(r, NEW, true, false) == Start::TRIAL);
+  assert(is(r, nullptr, nullptr, nullptr) && !strcmp(r.build, NEW) && !strcmp(r.failed_send, SEND));
+  assert(on_start(r, OLD, false, false) == Start::NORMAL && is(r, nullptr, "went_back", "crash"));
+  assert(!strcmp(r.failed_send, SEND));
+  // ... also when another build was about to be installed.
+  r = before;
+  assert(on_start(r, "11111111", true, false) == Start::TRIAL && is(r, nullptr, nullptr, nullptr));
+  // Flashed over USB after an update: "installed" was about another build.
+  r = done;
+  assert(on_start(r, OLD, false, false) == Start::NORMAL && is(r, nullptr, nullptr, nullptr));
+
+  // A second start on trial: the bootloader should have gone back by itself, so
+  // it is one that can't. Do it from here.
+  r = trial;
+  assert(on_start(r, NEW, true, false) == Start::GO_BACK && r.reason == Reason::CRASH);
+  // Waking from deep sleep on trial (never meant to happen) is no crash.
+  r = trial;
+  assert(on_start(r, NEW, true, true) == Start::TRIAL && r == trial);
+
+  // Nothing to go back to: the new build stays, with what failed.
+  r = accepted(trial, Reason::SCALE);
+  assert(is(r, SEND, "installed", "scale"));
+
+  // Flash: what one image writes, the other reads, also if a later one has
+  // added fields at the end or states this one doesn't know.
+  uint8_t raw[sizeof(OtaRecord) + 8];
+  memset(raw, 0xEE, sizeof raw);
+  memcpy(raw, &back, sizeof back);
+  assert(read_record(raw, sizeof back) == back && read_record(raw, sizeof raw) == back);
+  assert(read_record(raw, sizeof back - 1) == blank && read_record(raw, 0) == blank);
+  raw[offsetof(OtaRecord, reason)] = 200;
+  assert(read_record(raw, sizeof back).reason == Reason::NONE);
+  raw[offsetof(OtaRecord, state)] = 200;
+  assert(read_record(raw, sizeof back) == blank);
+  memset(raw, 0xFF, sizeof raw);
+  assert(read_record(raw, sizeof raw) == blank);
+  memcpy(raw, &back, sizeof back);
+  memset(raw + offsetof(OtaRecord, send), 'x', sizeof back.send);  // no terminator
+  assert(strlen(read_record(raw, sizeof back).send) == sizeof(back.send) - 1);
+  // An id that is too long is cut, never overrun.
+  assert(strlen(installing(blank, "0123456789abcdef", NEW).send) == sizeof(blank.send) - 1);
+  printf("ota record ok\n");
+}
+
+// On trial the box never sleeps: not from an idle check, and may_sleep(), which
+// box2_sleep asks whatever it was called for, says no.
+static void test_no_sleep_on_trial() {
+  sleep_from_firmware(5010);
+  assert(box2::may_sleep());
+  assert(run_boot(5010) == box2::Mode::CHECK);
+  box2::on_trial() = true;
+  assert(!box2::may_sleep());
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  uint32_t checks = box2::state().st.checks;
+  assert(run_boot(5010) == box2::Mode::MAINTENANCE);         // idle
+  assert(run_boot(5010 + 5800) == box2::Mode::MAINTENANCE);  // and with a cat in
+  assert(box2::state().st.checks == checks);
+  box2::on_trial() = false;
+  assert(box2::may_sleep() && run_boot(5010) == box2::Mode::CHECK);
+  printf("no sleep on trial ok\n");
+}
+
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -325,5 +480,8 @@ int main() {
   test_echo();
   test_broker_confirms();
   test_ship_grace();
+  test_self_test();
+  test_ota_record();
+  test_no_sleep_on_trial();
   printf("ALL OK\n");
 }

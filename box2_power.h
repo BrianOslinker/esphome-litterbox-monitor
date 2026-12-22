@@ -43,6 +43,8 @@
 
 // Four HX711s, one per corner cell, on one PD_SCK (shared with the sensor).
 #include "esphome/components/quad_hx711/quad_hx711_core.h"
+// may_sleep(): no sleep while a new image is on trial.
+#include "box2_ota_logic.h"
 
 namespace box2 {
 
@@ -377,8 +379,8 @@ inline Mode early_check(const Pins &p) {
   if (timer_wake && valid && s.sleep_target_tick && tick_now >= s.sleep_target_tick)
     b.wake_us = ticks_to_us(tick_now - s.sleep_target_tick);
 
-  if (!timer_wake || !valid || !calibrated(s.set)) {
-    // Power-on, reset, BOOT button, first boot: stay up for setup. The HX711
+  if (!timer_wake || !valid || !calibrated(s.set) || !may_sleep()) {
+    // Power-on, reset, BOOT button, first boot, on trial: stay up for setup. The HX711
     // comes up with the rest of the firmware.
     b.mode = Mode::MAINTENANCE;
     gpio_set_level(b.sck, 0);
@@ -561,12 +563,17 @@ struct CheckIn {
   const char *ota_reason = nullptr;
 };
 
+/** This build's id: the first 8 hex characters of its ELF's SHA-256. */
+inline const char *running_build() {
+  static char fw[9];
+  const uint8_t *h = esp_app_get_description()->app_elf_sha256;
+  snprintf(fw, sizeof(fw), "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
+  return fw;
+}
+
 inline void build_info(CheckIn &c) {
   const esp_app_desc_t *app = esp_app_get_description();
-  static char fw[9];
-  const uint8_t *h = app->app_elf_sha256;
-  snprintf(fw, sizeof(fw), "%02x%02x%02x%02x", h[0], h[1], h[2], h[3]);
-  c.fw = fw;
+  c.fw = running_build();
   c.project = app->project_name;
   c.chip = CONFIG_IDF_FIRMWARE_CHIP_ID;
   c.slot = esp_ota_get_running_partition()->size;
