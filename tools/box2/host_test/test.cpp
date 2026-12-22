@@ -271,19 +271,25 @@ static void test_self_test() {
   // Scale: four plausible cells, and a total within -20 to 40 kg once calibrated.
   const float tare = 100000, coef = 20000;  // counts at 0 kg, counts per kg
   const int32_t ok[4] = {60000, 70000, 80000, 90000};
-  assert(box2::scale_plausible(ok, 300000, tare, coef));  // 10 kg
-  assert(box2::scale_plausible(ok, tare + 40 * coef, tare, coef) && !box2::scale_plausible(ok, tare + 41 * coef, tare, coef));
-  assert(box2::scale_plausible(ok, tare - 20 * coef, tare, coef) && !box2::scale_plausible(ok, tare - 21 * coef, tare, coef));
-  assert(!box2::scale_plausible(ok, NAN, tare, coef));
-  assert(box2::scale_plausible(ok, tare - 10 * coef, tare, -coef));  // a scale wired the other way round
-  // Not calibrated: the total means nothing yet, only the cells count.
-  for (float none : {1.0f, 0.0f, NAN}) assert(box2::scale_plausible(ok, 9e6f, tare, none));
+  assert(box2::scale_plausible(ok, 300000, tare, coef, true));  // 10 kg
+  assert(box2::scale_plausible(ok, tare + 40 * coef, tare, coef, true) && !box2::scale_plausible(ok, tare + 41 * coef, tare, coef, true));
+  assert(box2::scale_plausible(ok, tare - 20 * coef, tare, coef, true) && !box2::scale_plausible(ok, tare - 21 * coef, tare, coef, true));
+  assert(!box2::scale_plausible(ok, NAN, tare, coef, true));
+  assert(box2::scale_plausible(ok, tare - 10 * coef, tare, -coef, true));  // a scale wired the other way round
+  assert(box2::scale_plausible(ok, 300000, tare, coef, false));  // calibrated during the trial
+  // Never calibrated: the total means nothing yet, only the cells count. But a
+  // box that was calibrated has lost it, and would stay awake until it is flat.
+  for (float none : {1.0f, 0.0f, NAN}) {
+    assert(!box2::calibrated(none));
+    assert(box2::scale_plausible(ok, 9e6f, tare, none, false) && !box2::scale_plausible(ok, 9e6f, tare, none, true));
+  }
+  assert(box2::calibrated(coef) && box2::calibrated(-coef));
   // A cell at either end of the HX711's range is broken or not connected.
   for (int c = 0; c < 4; c++)
     for (int32_t rail : {0x7FFFFF, -0x800000}) {
       int32_t bad[4] = {60000, 70000, 80000, 90000};
       bad[c] = rail;
-      assert(!box2::scale_plausible(bad, 300000, tare, coef) && !box2::scale_plausible(bad, 300000, tare, 1.0f));
+      assert(!box2::scale_plausible(bad, 300000, tare, coef, true) && !box2::scale_plausible(bad, 300000, tare, 1.0f, false));
     }
   printf("self-test ok\n");
 }
@@ -375,6 +381,24 @@ static void test_ota_record() {
   r = trial;
   r.reason = Reason::BROKER;
   assert(on_start(r, NEW, Image::ABORTED, false) == Start::NORMAL && is(r, SEND, "installed", "broker"));
+
+  // "This box was calibrated" outlives every update, by the app or by hand.
+  assert(!blank.was_calibrated());
+  OtaRecord cal = blank;
+  cal.set_calibrated(true);
+  assert(cal.was_calibrated() && cal != blank);
+  r = installing(cal, SEND, NEW);
+  assert(on_start(r, NEW, Image::TRIAL, false) == Start::TRIAL && r.was_calibrated());
+  assert(accepted(r, Reason::NONE).was_calibrated());
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r.was_calibrated());
+  r = cal;  // no record of an update yet, and one uploaded by hand
+  assert(on_start(r, NEW, Image::TRIAL, false) == Start::TRIAL && r.was_calibrated());
+  r = accepted(r, Reason::NONE);  // then flashed over USB
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r.was_calibrated());
+  // Clearing it leaves other bits alone: a later image may use them.
+  r.flags = 0xFF;
+  r.set_calibrated(false);
+  assert(!r.was_calibrated() && r.flags == 0xFE);
 
   // Flash: what one image writes, the other reads.
   uint8_t raw[RECORD_MAX_SIZE];

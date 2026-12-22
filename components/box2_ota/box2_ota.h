@@ -39,7 +39,11 @@ class Box2Ota : public Component {
 
   /** The last update: what the check-in reports. */
   const box2::OtaRecord &record() const { return this->record_; }
-  /** Stores the record; writes to flash only if it changed. */
+  /**
+   * Stores the record; writes to flash only if it changed. Refused on trial,
+   * when the record is the trial's (the deadline task writes it too). Start
+   * from record(), so that what else is in it is kept.
+   */
   bool save(const box2::OtaRecord &record);
 
   /** A message on the echo topic. */
@@ -52,6 +56,8 @@ class Box2Ota : public Component {
 
  protected:
   void load_();
+  bool store_(const box2::OtaRecord &record);
+  void note_calibration_();
   void test_wifi_();
   void test_broker_();
   void test_scale_();

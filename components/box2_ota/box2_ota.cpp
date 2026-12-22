@@ -44,6 +44,7 @@ static const char *const NVS_KEY = "record";
 
 static const uint32_t TEST_EVERY_MS = 50;
 static const uint32_t RETRY_MS = 1000;
+static const uint32_t CALIBRATION_EVERY_MS = 1000;
 static const uint32_t ECHO_TIMEOUT_MS = 15000;
 // How long after the deadline the RTC watchdog resets the chip: going back
 // first checks the other image and writes to flash, a second or two.
@@ -98,7 +99,7 @@ void Box2Ota::start() {
   this->load_();
   box2::OtaRecord r = this->record_;
   const box2::Start next = box2::on_start(r, box2::running_build(), image, woke);
-  this->save(r);
+  this->store_(r);
   if (!trial) return;
 
   // An upload would overwrite the image we may have to go back to, and ESPHome
@@ -131,6 +132,14 @@ void Box2Ota::load_() {
 }
 
 bool Box2Ota::save(const box2::OtaRecord &record) {
+  if (box2::on_trial()) {
+    ESP_LOGE(TAG, "The update record can't be changed during a trial");
+    return false;
+  }
+  return this->store_(record);
+}
+
+bool Box2Ota::store_(const box2::OtaRecord &record) {
   this->load_();
   this->record_ = record;
   box2::RecordBlob blob = this->stored_;
@@ -152,7 +161,23 @@ bool Box2Ota::save(const box2::OtaRecord &record) {
 
 void Box2Ota::setup() {
   this->load_();
+  // Full wakes only: an idle check never gets as far as setup().
+  this->set_interval(CALIBRATION_EVERY_MS, [this]() { this->note_calibration_(); });
   if (box2::may_sleep() && !this->announce_) this->disable_loop();
+}
+
+/**
+ * An accepted image keeps the record's "this box was calibrated" up to date, so
+ * that the next one on trial can tell a calibration it lost from one that was
+ * never there or that somebody reset. A new image on trial leaves it alone.
+ */
+void Box2Ota::note_calibration_() {
+  if (box2::on_trial()) return;
+  const bool now = box2::calibrated(this->cal_coef_());
+  if (now == this->record_.was_calibrated()) return;
+  box2::OtaRecord r = this->record_;
+  r.set_calibrated(now);
+  this->store_(r);
 }
 
 void Box2Ota::loop() {
@@ -223,7 +248,8 @@ void Box2Ota::test_scale_() {
   if (this->scale_ok_ || !this->scale_->has_state() || this->scale_->missing_mask() != 0) return;
   int32_t raw[quadhx::CH];
   for (int c = 0; c < quadhx::CH; c++) raw[c] = this->scale_->last_raw(c);
-  if (!box2::scale_plausible(raw, quadhx::weighted(raw, this->scale_->trims()), this->cal_tare_(), this->cal_coef_()))
+  if (!box2::scale_plausible(raw, quadhx::weighted(raw, this->scale_->trims()), this->cal_tare_(), this->cal_coef_(),
+                             this->record_.was_calibrated()))
     return;
   this->scale_ok_ = true;
   ESP_LOGI(TAG, "Self-test: the scale works");
@@ -249,7 +275,7 @@ void Box2Ota::go_back_(box2::Reason reason) {
   ESP_LOGE(TAG, "New firmware %s failed (%s): going back", box2::running_build(), box2::reason_str(reason));
   box2::OtaRecord r = this->record_;
   r.reason = reason;
-  this->save(r);
+  this->store_(r);
   vTaskDelay(pdMS_TO_TICKS(100));  // for the log
   esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
   if (err != ESP_ERR_OTA_ROLLBACK_FAILED) {
@@ -265,7 +291,7 @@ void Box2Ota::go_back_(box2::Reason reason) {
 
 /** This image stays. */
 void Box2Ota::end_trial_(box2::Reason reason) {
-  this->save(box2::accepted(this->record_, reason));
+  this->store_(box2::accepted(this->record_, reason));
   set_rtc_watchdog(0);
   s_rtc_on_trial = false;
   this->update_lock_.release();

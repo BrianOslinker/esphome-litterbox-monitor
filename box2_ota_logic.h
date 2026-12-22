@@ -75,16 +75,20 @@ inline Reason first_missing(const SelfTest &t) {
 // The range litterbox-2.yaml accepts readings in (hx711_value's filter).
 static const float SCALE_MIN_KG = -20.0f, SCALE_MAX_KG = 40.0f;
 
+/** Is this calibration coefficient (counts per kg) a real one? 1 is the setting's first value. */
+inline bool calibrated(float coef) { return std::isfinite(coef) && coef != 0.0f && coef != 1.0f; }
+
 /**
  * Do four fresh readings (counts) look like a working scale? No cell at an end
  * of the HX711's range, and the trimmed total within the scale's range. On a
- * scale that isn't calibrated (coefficient 1) the total means nothing yet, so
- * only the cells count.
+ * scale that was never calibrated the total means nothing yet, so only the
+ * cells count. If this box was calibrated and this image doesn't see it, it has
+ * lost a setting the old image still has, and would never sleep.
  */
-inline bool scale_plausible(const int32_t (&raw)[4], float total, float cal_tare, float cal_coef) {
+inline bool scale_plausible(const int32_t (&raw)[4], float total, float cal_tare, float cal_coef, bool was_calibrated) {
   for (int32_t r : raw)
     if (r >= 0x7FFFFF || r <= -0x800000) return false;
-  if (!std::isfinite(cal_coef) || cal_coef == 0.0f || cal_coef == 1.0f) return true;
+  if (!calibrated(cal_coef)) return !was_calibrated;
   float kg = (total - cal_tare) / cal_coef;
   return kg >= SCALE_MIN_KG && kg <= SCALE_MAX_KG;  // false for NAN
 }
@@ -115,7 +119,7 @@ inline const char *result_str(OtaState s) {
 
 static const uint8_t RECORD_VERSION = 1;
 /** Bytes in the first version of the record: what every image can count on. Never changes. */
-static const size_t RECORD_V1_SIZE = 31;
+static const size_t RECORD_V1_SIZE = 32;
 /** No version may grow past this: older images have room for so much. */
 static const size_t RECORD_MAX_SIZE = 128;
 
@@ -132,12 +136,18 @@ struct OtaRecord {
   char send[9] = {};         // the app's id for this update; empty = installed by hand
   char build[9] = {};        // the build being installed: first 8 hex of its ELF SHA-256
   char failed_send[9] = {};  // the last send that went back or failed: never installed again
+  uint8_t flags = 0;         // see below; the other bits are kept as they are
+
+  static const uint8_t CALIBRATED = 1;
+  /** An accepted image has seen this box calibrated. */
+  bool was_calibrated() const { return flags & CALIBRATED; }
+  void set_calibrated(bool yes) { flags = yes ? flags | CALIBRATED : flags & ~CALIBRATED; }
 
   const char *send_or_null() const { return send[0] ? send : nullptr; }
   bool operator==(const OtaRecord &o) const { return memcmp(this, &o, sizeof(o)) == 0; }
   bool operator!=(const OtaRecord &o) const { return !(*this == o); }
 };
-static_assert(offsetof(OtaRecord, failed_send) + sizeof(OtaRecord::failed_send) == RECORD_V1_SIZE,
+static_assert(offsetof(OtaRecord, flags) + sizeof(OtaRecord::flags) == RECORD_V1_SIZE,
               "the other image reads this layout: only add fields at the end");
 static_assert(sizeof(OtaRecord) <= RECORD_MAX_SIZE, "older images can't load this");
 
