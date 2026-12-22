@@ -273,7 +273,18 @@ void Box2Ota::deadline_task(void *self) {
   auto *that = static_cast<Box2Ota *>(self);
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(250));
+    // An upload over the hotspot (see block_uploads_()) makes ESPHome accept
+    // this image untested. It keeps the main loop busy until the restart, so
+    // the trial's end is noted here, or the app's send would be forgotten and
+    // installed over what was uploaded.
+    const bool accepted = image_state() == ESP_OTA_IMG_VALID;
     if (that->decided_) break;
+    if (accepted) {
+      if (that->decided_.exchange(true)) break;
+      ESP_LOGW(TAG, "An upload has ended the trial of firmware %s", box2::running_build());
+      that->end_trial_(box2::first_missing(that->results_()));
+      break;
+    }
     // Read once: the main loop may pass a test between the verdict and the reason.
     const box2::SelfTest results = that->results_();
     // ACCEPT is the main loop's to carry out.
@@ -287,8 +298,8 @@ void Box2Ota::deadline_task(void *self) {
 /** Restarts into the previous image. Returns only if this one has to stay. */
 void Box2Ota::go_back_(box2::Reason reason) {
   if (image_state() == ESP_OTA_IMG_VALID) {
-    // Somebody is uploading over the hotspot: ESPHome has accepted this image,
-    // and the one we would go back to is being overwritten.
+    // An upload over the hotspot has just started: ESPHome has accepted this
+    // image, and the one we would go back to is being overwritten.
     ESP_LOGE(TAG, "New firmware %s failed (%s), but an upload is replacing the old one: staying",
              box2::running_build(), box2::reason_str(reason));
     this->end_trial_(reason);

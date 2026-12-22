@@ -315,7 +315,7 @@ static void test_ota_record() {
   assert(r.state == OtaState::TRIAL && is(r, SEND, nullptr, nullptr));
   OtaRecord trial = r;
   r = accepted(trial, Reason::NONE);
-  assert(is(r, SEND, "installed", nullptr) && r.failed_send[0] == '\0');
+  assert(is(r, SEND, "installed", nullptr) && !strcmp(r.over_send, SEND) && r.over_state == OtaState::INSTALLED);
   OtaRecord done = r;
   assert(on_start(r, NEW, Image::SETTLED, false) == Start::NORMAL && r == done);
   // Accepted, but the power went before that was noted: still installed.
@@ -326,7 +326,7 @@ static void test_ota_record() {
   r = trial;
   r.reason = Reason::BROKER;
   assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, SEND, "went_back", "broker"));
-  assert(!strcmp(r.failed_send, SEND));
+  assert(!strcmp(r.over_send, SEND));
   OtaRecord back = r;
   assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r == back);
   // It crashed or hung on trial, or before it could even note that.
@@ -334,7 +334,7 @@ static void test_ota_record() {
     r = died;
     assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && r == [&] {
       OtaRecord x = back;
-      x.reason = Reason::CRASH;
+      x.reason = x.over_reason = Reason::CRASH;
       return x;
     }());
   }
@@ -347,15 +347,21 @@ static void test_ota_record() {
   // is remembered.
   r = back;
   assert(on_start(r, NEW, Image::TRIAL, false) == Start::TRIAL);
-  assert(is(r, nullptr, nullptr, nullptr) && !strcmp(r.build, NEW) && !strcmp(r.failed_send, SEND));
+  assert(is(r, nullptr, nullptr, nullptr) && !strcmp(r.build, NEW) && !strcmp(r.over_send, SEND));
   assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, nullptr, "went_back", "crash"));
-  assert(!strcmp(r.failed_send, SEND));
+  assert(!strcmp(r.over_send, SEND));
   // ... also when another build was about to be installed.
   r = before;
   assert(on_start(r, "11111111", Image::TRIAL, false) == Start::TRIAL && is(r, nullptr, nullptr, nullptr));
   // Flashed over USB after an update: "installed" was about another build.
   r = done;
   assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, nullptr, nullptr, nullptr));
+
+  // ... or another build uploaded by hand while the app's was still on trial.
+  r = trial;
+  r.reason = Reason::SCALE;
+  assert(on_start(r, "11111111", Image::TRIAL, false) == Start::TRIAL && is(r, nullptr, nullptr, nullptr));
+  assert(!strcmp(r.over_send, SEND) && r.over_state == OtaState::INSTALLED && r.over_reason == Reason::SCALE);
 
   // A second start on trial: the bootloader should have gone back by itself, so
   // it is one that can't. Do it from here.
@@ -412,7 +418,7 @@ static void test_ota_record() {
   assert(read_record(raw, sizeof back).reason == Reason::NONE);
   raw[offsetof(OtaRecord, state)] = 200;
   r = read_record(raw, sizeof back);
-  assert(is(r, SEND, nullptr, nullptr) && !strcmp(r.failed_send, SEND));
+  assert(is(r, SEND, nullptr, nullptr) && !strcmp(r.over_send, SEND));
   memset(raw, 0xFF, sizeof raw);
   assert(read_record(raw, sizeof raw) == blank);
   memset(raw, 0, sizeof raw);
@@ -442,7 +448,7 @@ static void test_ota_record() {
   assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, SEND, "went_back", "wifi"));
   assert(theirs.put(r) && theirs.len == sizeof later && theirs.get() == r);
   later = read_record<Later>(theirs.data, theirs.len);
-  assert(is(later, SEND, "went_back", "wifi") && !strcmp(later.failed_send, SEND) && !strcmp(later.extra, "kept"));
+  assert(is(later, SEND, "went_back", "wifi") && !strcmp(later.over_send, SEND) && !strcmp(later.extra, "kept"));
   // Unchanged: nothing to write.
   assert(!theirs.put(r) && !RecordBlob{}.put(blank));
   // Bytes that are no record don't linger behind a new one.
