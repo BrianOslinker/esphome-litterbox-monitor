@@ -286,6 +286,7 @@ esphome:
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - mqtt_confirm.h
   project:
     name: "CristianChelu.LitterboxMonitor"
     version: "esp32.hx711"
@@ -315,7 +316,8 @@ esphome:
       # broker can queue visits for the logger while it is down.
       - lambda: !lambda |-
           get_visit_store().setup("visits", [](const char *data, size_t len) {
-            return id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true);
+            // Local: only the broker's confirmation takes it off the journal.
+            return mqtt_publish_confirmed(*id(mqtt_client), "${mqtt_topic}/visit/last", data, len, true);
           });
 
 # Classic ESP32 with 4 MB flash. Only the last few minutes of a visit are
@@ -344,6 +346,9 @@ debug:
   update_interval: 60s
 
 api:
+  # Local: Home Assistant being down is no reason to restart, least of all in
+  # the middle of a visit. Wi-Fi keeps its own restart.
+  reboot_timeout: 0s
   encryption:
     key: !secret litterbox_api_key
   # Local choice: 'actions' is ESPHome's current name. Upstream still says
@@ -437,11 +442,14 @@ captive_portal:
 # `local: true` embeds the page's JS, so it works with no internet.
 web_server:
   port: 80
+  # Firmware comes over the encrypted OTA only (or the hotspot's portal).
+  ota: false
   version: 3
   local: true
   # It also answers on home Wi-Fi (plain HTTP), so it has its own password
-  # rather than the hotspot's.
+  # rather than the hotspot's. Digest: the password itself isn't sent.
   auth:
+    type: digest
     username: admin
     password: !secret litterbox_web_password
 
@@ -1800,8 +1808,10 @@ script:
               // means nothing any more.
               id(low_hold_ms) = 0;
             }
-            id(tare_value) = id(hx711_raw_value).state - zero_kg;
-            id(auto_tare_value) = 0;
+            if (!std::isnan(id(hx711_raw_value).state)) {
+              id(tare_value) = id(hx711_raw_value).state - zero_kg;
+              id(auto_tare_value) = 0;
+            }
             id(suppress_visit) = false;
           }
 
@@ -1871,8 +1881,10 @@ script:
           id(suppress_visit) = false;
           id(low_hold_ms) = 0;
           id(cat_detected).publish_state(false);
-          id(tare_value) = id(hx711_raw_value).state;
-          id(auto_tare_value) = 0;
+          if (!std::isnan(id(hx711_raw_value).state)) {  // none yet since the start
+            id(tare_value) = id(hx711_raw_value).state;
+            id(auto_tare_value) = 0;
+          }
           id(event_start) = 0;
   # Begin a countdown for event timeout
   - id: event_timeout
@@ -1952,6 +1964,14 @@ script:
                 float measured_raw = id(hx711_analog_value).get_raw_state() - id(calibration_tare_temp);
 
                 float new_coefficient = measured_raw / known_weight_kg;
+                // Pressed again without the weight on, that is only noise. A
+                // real cell gives tens of thousands of counts per kg.
+                if (!std::isfinite(new_coefficient) || fabsf(new_coefficient) < 1000.0f) {
+                  ESP_LOGE("calibration", "No weight seen (%.0f counts): calibration unchanged", measured_raw);
+                  id(calibration_tare_temp) = 0;
+                  id(calibration_step).publish_state("No weight seen – press to re-tare");
+                  return;
+                }
 
                 id(calibration_tare) = id(calibration_tare_temp);
                 id(calibration_coefficient) = new_coefficient;
@@ -1963,9 +1983,7 @@ script:
                 id(calibration_last_performed).update();
 
                 ESP_LOGI("calibration", "New tare: %.2f, New coefficient: %.2f", id(calibration_tare), new_coefficient);
-            - text_sensor.template.publish:
-                id: calibration_step
-                state: "Calibrated"
+                id(calibration_step).publish_state("Calibrated");
           else:
             - logger.log:
                 level: ERROR
