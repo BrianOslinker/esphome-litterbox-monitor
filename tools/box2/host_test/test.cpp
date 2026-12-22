@@ -71,9 +71,19 @@ static void test_stats_json() {
   assert(m.at("pending") == "0" && m.at("project") == "\"litterbox-2\"" && m.at("chip") == "9");
   assert(m.at("slot") == "2031616" && m.at("fw") == "\"7be20312\"");
   assert(m.at("ota_send") == "null" && m.at("ota_result") == "null" && m.at("ota_reason") == "null");
-  c.at = 1798000000u;
-  box2::stats_json(js, sizeof js, 3.9f, 80, -60, c);
-  assert(parse_flat_json(js).at("at") == "1798000000");
+  // Integers print exactly, whatever their size: a float holds Unix time only
+  // to the nearest 128 s.
+  for (uint32_t at : {1798000001u, 1798000065u}) {
+    box2::CheckIn x = c;
+    x.at = at;
+    x.heartbeat_s = x.chip = x.slot = 16777217u;  // the first integer a float can't hold
+    x.pending = 16777217;
+    box2::stats_json(js, sizeof js, 3.9f, 80, -60, x);
+    auto n = parse_flat_json(js);
+    assert(n.at("at") == std::to_string(at));
+    assert(n.at("heartbeat_s") == "16777217" && n.at("pending") == "16777217");
+    assert(n.at("chip") == "16777217" && n.at("slot") == "16777217");
+  }
 
   // Every field at its longest.
   box2::State saved = box2::state();
