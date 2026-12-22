@@ -798,6 +798,9 @@ wifi:
                 for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
                 box2::before_sleep(set, id(sleep_from_g));
                 App.run_safe_shutdown_hooks();
+                // Say goodbye to the broker, or it takes the box for lost after
+                // 20 s and replaces "asleep" with "offline".
+                App.teardown_components(2000);
                 box2::enter_sleep(set.interval_ms);
           else:
             # Not every time: the sleep check asks again every second.

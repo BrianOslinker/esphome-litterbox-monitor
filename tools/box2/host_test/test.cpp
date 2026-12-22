@@ -951,6 +951,32 @@ static void test_trace_limit() {
   box2::boot() = box2::Boot{};
   printf("trace limit ok\n");
 }
+static uint32_t g_guard_ms;
+static void test_sleep_guard() {
+  using namespace box2;
+  // Armed only for the image that is on probation, not for the one that came back.
+  OtaRecord r = accepted(installing(OtaRecord{}, "a1b2c3d4", "0000aaaa"), Reason::NONE);
+  assert(on_probation(r, "0000aaaa") && !on_probation(r, "0000bbbb"));
+  assert(!on_probation(proven(r), "0000aaaa") && !on_probation(OtaRecord{}, "0000aaaa"));
+  assert(!on_probation(accepted(r, Reason::CRASH), "0000aaaa"));
+  // It never wakes: the watchdog's resets count as crashes, and the third undoes it.
+  for (int i = 0; i < 2; i++) assert(on_start(r, "0000aaaa", Image::SETTLED, false, true, true) == Start::NORMAL);
+  assert(on_probation(r, "0000aaaa"));
+  assert(on_start(r, "0000aaaa", Image::SETTLED, false, true, true) == Start::GO_BACK);
+  assert(on_start(r, "0000bbbb", Image::SETTLED, false) == Start::NORMAL && r.state == OtaState::WENT_BACK);
+  assert(!on_probation(r, "0000bbbb"));
+  // Every sleep sets it, well past the time to wake; without a hook nothing happens.
+  sleep_watchdog() = [](uint32_t ms) { g_guard_ms = ms; };
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  sleep_from_firmware(5000);
+  assert(g_guard_ms >= 5000 + 60000 && g_guard_ms < 120000);
+  g_guard_ms = 0;
+  assert(run_boot(5010) == Mode::CHECK && g_guard_ms >= 65000);
+  sleep_watchdog() = nullptr;
+  g_guard_ms = 0;
+  assert(run_boot(5010) == Mode::CHECK && g_guard_ms == 0);
+  printf("sleep guard ok\n");
+}
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -1045,5 +1071,6 @@ int main() {
   test_clock();
   test_last_look();
   test_trace_limit();
+  test_sleep_guard();
   printf("ALL OK\n");
 }

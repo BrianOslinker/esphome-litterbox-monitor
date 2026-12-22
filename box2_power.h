@@ -228,6 +228,18 @@ inline void push_timing(const Timing &t) {
 }
 
 /**
+ * Set by box2_ota while a new firmware is on probation: resets the chip after
+ * so many ms, asleep or not, in case it doesn't wake up. Null otherwise.
+ */
+using SleepWatchdog = void (*)(uint32_t ms);
+inline SleepWatchdog &sleep_watchdog() {
+  static SleepWatchdog fn = nullptr;
+  return fn;
+}
+/** Past the time to wake: the bootloader sets the watchdog anew within milliseconds of that. */
+static const uint32_t SLEEP_WATCHDOG_SLACK_MS = 60000;
+
+/**
  * Hold the HX711 off and sleep for `ms`. BOOT button (active low) wakes too.
  * Never returns.
  */
@@ -254,6 +266,7 @@ inline void push_timing(const Timing &t) {
   s.sleep_target_tick = now + rtc_time_us_to_slowclk(static_cast<uint64_t>(ms) * 1000ULL, esp_clk_slowclk_cal_get());
   s.since_warm_ms += ms;
   s.since_hb_ms += ms;
+  if (sleep_watchdog() != nullptr) sleep_watchdog()(ms + ms / 4 + SLEEP_WATCHDOG_SLACK_MS);
   esp_deep_sleep_start();
 }
 
