@@ -519,6 +519,25 @@ inline uint32_t now_ms() {
   return static_cast<uint32_t>(rtc_time_slowclk_to_us(rtc_time_get(), esp_clk_slowclk_cal_get()) / 1000ULL);
 }
 
+// ---------------------------------------------------------------- staying up to send
+
+/**
+ * How long a wake stays up for the network: the grace counts from boot, or from
+ * the last visit's event closing or being journaled if that is later, so a
+ * visit that ends late still has time to be sent and confirmed.
+ */
+struct ShipGrace {
+  uint32_t from_ms = 0;  // millis() the grace counts from
+  int pending = 0;       // visits waiting, as last seen
+
+  /** Call every second or so; true once the grace is over. */
+  bool over(uint32_t now_ms, bool event_open, int visits_pending, uint32_t grace_ms) {
+    if (event_open || visits_pending > pending) from_ms = now_ms;
+    pending = visits_pending;
+    return now_ms - from_ms >= grace_ms;
+  }
+};
+
 // ---------------------------------------------------------------- MQTT stats
 
 /** The configured check-in interval: the Heartbeat Interval setting, or its default until that is sane. */
