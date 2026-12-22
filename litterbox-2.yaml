@@ -209,6 +209,10 @@ globals:
   - id: stats_sent
     type: bool
     initial_value: "false"
+  # millis() when they last did.
+  - id: stats_sent_ms
+    type: uint32_t
+    initial_value: "0"
 
   ## General state
 
@@ -1833,6 +1837,12 @@ interval:
           static box2::ShipGrace grace;
           bool grace_over = grace.over(now, id(event_open) || id(end_held), get_visit_store().pending(),
                                        ${ship_grace_s} * 1000UL);
+          // Kept awake for long (maintenance, a long visit): check in as often
+          // as a sleeping box does, or the app takes it for offline. Connecting
+          // and going to sleep do it anyway, so an ordinary wake never gets here.
+          if (id(mqtt_client).is_connected() &&
+              box2::check_in_due(now, id(stats_sent_ms), box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min})))
+            id(box2_publish_stats).execute();
           // An update from Pet Assistant: the last thing before going back to sleep.
           box2::BoxState box{};
           box.visit_open = visit_open;
@@ -1966,6 +1976,7 @@ script:
           box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
                            id(wifi_signal_db).state, c);
           id(stats_sent) = id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 1, true);
+          if (id(stats_sent)) id(stats_sent_ms) = millis();
           id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
 
   - id: box2_enter_maintenance

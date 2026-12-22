@@ -547,6 +547,11 @@ inline uint32_t heartbeat_s(float minutes, uint32_t default_min) {
   return minutes >= 5.0f ? static_cast<uint32_t>(minutes * 60.0f) : default_min * 60;
 }
 
+/** Awake for long: is it time to check in again? Times are millis(), which may have wrapped in between. */
+inline bool check_in_due(uint32_t now_ms, uint32_t last_ms, uint32_t interval_s) {
+  return now_ms - last_ms >= interval_s * 1000;
+}
+
 /** What a check-in says beyond the wake figures. */
 struct CheckIn {
   uint32_t at;           // Unix seconds; 0 = clock not set
