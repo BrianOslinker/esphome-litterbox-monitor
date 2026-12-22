@@ -66,7 +66,7 @@ class Box2Ota : public Component {
   Trigger<> accepted_trigger_;
 
   box2::OtaRecord record_;
-  box2::OtaRecord stored_;  // as it is in flash
+  box2::RecordBlob stored_;  // as it is in flash
   bool loaded_{false};
 
   ota::UpdateLock update_lock_;  // held during the trial: no uploads

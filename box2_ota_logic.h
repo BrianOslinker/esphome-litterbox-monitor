@@ -114,8 +114,16 @@ inline const char *result_str(OtaState s) {
 }
 
 static const uint8_t RECORD_VERSION = 1;
+/** Bytes in the first version of the record: what every image can count on. Never changes. */
+static const size_t RECORD_V1_SIZE = 31;
+/** No version may grow past this: older images have room for so much. */
+static const size_t RECORD_MAX_SIZE = 128;
 
-/** The last update, as stored in flash. Bytes only, so there is no padding. */
+/**
+ * The last update, as stored in flash. Bytes only, so there is no padding. A
+ * later version adds fields at the end, each with a default that means "written
+ * by an image that didn't know this field".
+ */
 struct OtaRecord {
   uint8_t version = RECORD_VERSION;
   OtaState state = OtaState::NONE;
@@ -129,7 +137,9 @@ struct OtaRecord {
   bool operator==(const OtaRecord &o) const { return memcmp(this, &o, sizeof(o)) == 0; }
   bool operator!=(const OtaRecord &o) const { return !(*this == o); }
 };
-static_assert(sizeof(OtaRecord) == 31, "the other image reads this layout: only add fields at the end");
+static_assert(offsetof(OtaRecord, failed_send) + sizeof(OtaRecord::failed_send) == RECORD_V1_SIZE,
+              "the other image reads this layout: only add fields at the end");
+static_assert(sizeof(OtaRecord) <= RECORD_MAX_SIZE, "older images can't load this");
 
 /** Copies an id of up to 8 characters; the rest is zeroed, so records compare bytewise. */
 inline void set_id(char (&to)[9], const char *from) {
@@ -138,16 +148,41 @@ inline void set_id(char (&to)[9], const char *from) {
   memcpy(to, id, sizeof(id));
 }
 
-/** The record from its stored bytes; a blank one if they aren't one. */
-inline OtaRecord read_record(const void *data, size_t len) {
-  OtaRecord r;
-  if (len < sizeof(r)) return r;
-  memcpy(&r, data, sizeof(r));
-  if (r.version == 0 || r.version == 0xFF || static_cast<uint8_t>(r.state) >= OTA_STATES) return OtaRecord{};
+/** Do these stored bytes hold a record, of this version or a later one? */
+inline bool is_record(const uint8_t *data, size_t len) {
+  return len >= RECORD_V1_SIZE && data[0] != 0 && data[0] != 0xFF;
+}
+
+/**
+ * The record from its stored bytes, whichever image wrote them: fields it
+ * didn't have keep their defaults, fields this image doesn't know are left out.
+ * Blank if the bytes aren't a record. (R: a longer record, in the host test.)
+ */
+template<class R = OtaRecord> R read_record(const uint8_t *data, size_t len) {
+  R r;
+  if (!is_record(data, len)) return r;
+  memcpy(static_cast<void *>(&r), data, len < sizeof(r) ? len : sizeof(r));
+  if (static_cast<uint8_t>(r.state) >= OTA_STATES) r.state = OtaState::NONE;
   if (static_cast<uint8_t>(r.reason) >= REASONS) r.reason = Reason::NONE;
   r.send[8] = r.build[8] = r.failed_send[8] = '\0';
   return r;
 }
+
+/** The stored bytes, kept whole so that a later image's extra fields survive our writes. */
+struct RecordBlob {
+  uint8_t data[RECORD_MAX_SIZE] = {};
+  size_t len = 0;
+
+  OtaRecord get() const { return read_record(this->data, this->len); }
+  /** Takes the record in; false if that changes nothing, so there is nothing to write. */
+  bool put(const OtaRecord &r) {
+    if (this->get() == r) return false;
+    if (!is_record(this->data, this->len)) this->len = 0;
+    memcpy(this->data, &r, sizeof(r));
+    if (this->len < sizeof(r)) this->len = sizeof(r);
+    return true;
+  }
+};
 
 /** To save just before the boot slot is switched to `build` and the box restarts. */
 inline OtaRecord installing(OtaRecord r, const char *send, const char *build) {

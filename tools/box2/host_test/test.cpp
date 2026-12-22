@@ -376,22 +376,56 @@ static void test_ota_record() {
   r.reason = Reason::BROKER;
   assert(on_start(r, NEW, Image::ABORTED, false) == Start::NORMAL && is(r, SEND, "installed", "broker"));
 
-  // Flash: what one image writes, the other reads, also if a later one has
-  // added fields at the end or states this one doesn't know.
-  uint8_t raw[sizeof(OtaRecord) + 8];
+  // Flash: what one image writes, the other reads.
+  uint8_t raw[RECORD_MAX_SIZE];
   memset(raw, 0xEE, sizeof raw);
   memcpy(raw, &back, sizeof back);
-  assert(read_record(raw, sizeof back) == back && read_record(raw, sizeof raw) == back);
-  assert(read_record(raw, sizeof back - 1) == blank && read_record(raw, 0) == blank);
+  assert(read_record(raw, sizeof back) == back);
+  assert(read_record(raw, RECORD_V1_SIZE - 1) == blank && read_record(raw, 0) == blank);
+  // A state or reason this image doesn't know: the rest still counts, above all
+  // the send that must not be installed again.
   raw[offsetof(OtaRecord, reason)] = 200;
   assert(read_record(raw, sizeof back).reason == Reason::NONE);
   raw[offsetof(OtaRecord, state)] = 200;
-  assert(read_record(raw, sizeof back) == blank);
+  r = read_record(raw, sizeof back);
+  assert(is(r, SEND, nullptr, nullptr) && !strcmp(r.failed_send, SEND));
   memset(raw, 0xFF, sizeof raw);
+  assert(read_record(raw, sizeof raw) == blank);
+  memset(raw, 0, sizeof raw);
   assert(read_record(raw, sizeof raw) == blank);
   memcpy(raw, &back, sizeof back);
   memset(raw + offsetof(OtaRecord, send), 'x', sizeof back.send);  // no terminator
   assert(strlen(read_record(raw, sizeof back).send) == sizeof(back.send) - 1);
+
+  // A later image's record has more fields at the end.
+  struct Later : OtaRecord {
+    char extra[5] = {'n', 'o', 'n', 'e', 0};
+  };
+  static_assert(sizeof(Later) == sizeof(OtaRecord) + 5, "extra follows directly");
+  // It reads this image's shorter record: nothing lost, its own field at its default.
+  RecordBlob blob;
+  assert(blob.put(before) && blob.len == sizeof(OtaRecord));
+  Later later = read_record<Later>(blob.data, blob.len);
+  assert(static_cast<OtaRecord &>(later) == before && !strcmp(later.extra, "none"));
+  // It writes its own; this image reads that, and updates its part of it only.
+  later.reason = Reason::WIFI;
+  later.state = OtaState::TRIAL;
+  memcpy(later.extra, "kept", 5);
+  RecordBlob theirs;
+  memcpy(theirs.data, &later, sizeof later);
+  theirs.len = sizeof later;
+  r = theirs.get();
+  assert(on_start(r, OLD, Image::SETTLED, false) == Start::NORMAL && is(r, SEND, "went_back", "wifi"));
+  assert(theirs.put(r) && theirs.len == sizeof later && theirs.get() == r);
+  later = read_record<Later>(theirs.data, theirs.len);
+  assert(is(later, SEND, "went_back", "wifi") && !strcmp(later.failed_send, SEND) && !strcmp(later.extra, "kept"));
+  // Unchanged: nothing to write.
+  assert(!theirs.put(r) && !RecordBlob{}.put(blank));
+  // Bytes that are no record don't linger behind a new one.
+  memset(theirs.data, 0xFF, sizeof theirs.data);
+  theirs.len = sizeof theirs.data;
+  assert(theirs.put(back) && theirs.len == sizeof back && theirs.get() == back);
+
   // An id that is too long is cut, never overrun.
   assert(strlen(installing(blank, "0123456789abcdef", NEW).send) == sizeof(blank.send) - 1);
   printf("ota record ok\n");
