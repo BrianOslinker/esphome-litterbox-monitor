@@ -135,8 +135,12 @@ struct OtaRecord {
   uint8_t tries = 0;         // download tries for `send` (Task 10)
   char send[9] = {};         // the app's id for this update; empty = installed by hand
   char build[9] = {};        // the build being installed: first 8 hex of its ELF SHA-256
-  char failed_send[9] = {};  // the last send that went back or failed: never installed again
+  char over_send[9] = {};    // the last send that is over, however it ended: never installed again
   uint8_t flags = 0;         // see below; the other bits are kept as they are
+  // How `over_send` ended. Kept apart from state and reason: those move on when
+  // another build is installed by hand, while its notice may still be there.
+  OtaState over_state = OtaState::NONE;
+  Reason over_reason = Reason::NONE;
 
   static const uint8_t CALIBRATED = 1;
   /** An accepted image has seen this box calibrated. */
@@ -174,7 +178,9 @@ template<class R = OtaRecord> R read_record(const uint8_t *data, size_t len) {
   memcpy(static_cast<void *>(&r), data, len < sizeof(r) ? len : sizeof(r));
   if (static_cast<uint8_t>(r.state) >= OTA_STATES) r.state = OtaState::NONE;
   if (static_cast<uint8_t>(r.reason) >= REASONS) r.reason = Reason::NONE;
-  r.send[8] = r.build[8] = r.failed_send[8] = '\0';
+  if (static_cast<uint8_t>(r.over_state) >= OTA_STATES) r.over_state = OtaState::NONE;
+  if (static_cast<uint8_t>(r.over_reason) >= REASONS) r.over_reason = Reason::NONE;
+  r.send[8] = r.build[8] = r.over_send[8] = '\0';
   return r;
 }
 
@@ -203,12 +209,20 @@ inline OtaRecord installing(OtaRecord r, const char *send, const char *build) {
   return r;
 }
 
-/** The build on trial stays: it passed, or (with a reason) there is nothing to go back to. */
-inline OtaRecord accepted(OtaRecord r, Reason reason) {
-  r.state = OtaState::INSTALLED;
+/** This is how `send` ended. Not remembered for a build installed by hand, which has none. */
+inline OtaRecord over(OtaRecord r, OtaState state, Reason reason) {
+  r.state = state;
   r.reason = reason;
+  if (r.send[0]) {
+    set_id(r.over_send, r.send);
+    r.over_state = state;
+    r.over_reason = reason;
+  }
   return r;
 }
+
+/** The build on trial stays: it passed, or (with a reason) there is nothing to go back to. */
+inline OtaRecord accepted(OtaRecord r, Reason reason) { return over(r, OtaState::INSTALLED, reason); }
 
 /** What the bootloader has noted about the running image. */
 enum class Image : uint8_t {
@@ -235,6 +249,8 @@ inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke)
       if (r.reason == Reason::NONE) r.reason = Reason::CRASH;
       return Start::GO_BACK;
     }
+    // Another build was uploaded by hand while the app's was on trial.
+    if (r.state == OtaState::TRIAL) r = accepted(r, r.reason);
     // Not the one that was noted: installed by hand.
     if (r.state != OtaState::INSTALLING || !same) r = installing(r, "", running);
     r.state = OtaState::TRIAL;
@@ -245,9 +261,7 @@ inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke)
   } else if (open && same && r.reason == Reason::NONE) {
     r = accepted(r, Reason::NONE);  // the power went before that was noted
   } else if (open) {
-    r.state = OtaState::WENT_BACK;
-    if (r.reason == Reason::NONE) r.reason = Reason::CRASH;
-    if (r.send[0]) set_id(r.failed_send, r.send);
+    r = over(r, OtaState::WENT_BACK, r.reason == Reason::NONE ? Reason::CRASH : r.reason);
   } else if (r.state == OtaState::INSTALLED && !same) {
     // Flashed over USB since: that result was about another build.
     r.state = OtaState::NONE;
