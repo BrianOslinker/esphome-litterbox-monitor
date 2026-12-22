@@ -913,18 +913,6 @@ static void test_last_look() {
   assert(run_boot(8200) == box2::Mode::VISIT);
   printf("last look ok\n");
 }
-static void test_awake_limit() {
-  const uint32_t MIN = 60000, idle = 30 * MIN, visit = 120 * MIN;
-  assert(!box2::awake_too_long(30 * MIN, false, true, idle, visit));
-  assert(box2::awake_too_long(30 * MIN + 1, false, true, idle, visit));
-  // Not in the middle of a visit, nor before it has had its time to be sent.
-  assert(!box2::awake_too_long(31 * MIN, true, false, idle, visit));
-  assert(!box2::awake_too_long(31 * MIN, true, true, idle, visit));
-  assert(!box2::awake_too_long(31 * MIN, false, false, idle, visit));
-  // Something left on the scale must not empty the battery.
-  assert(box2::awake_too_long(120 * MIN + 1, true, false, idle, visit));
-  printf("awake limit ok\n");
-}
 static void test_trace_limit() {
   auto &t = box2::trace();
   auto start = [&] {
@@ -1056,7 +1044,6 @@ int main() {
   test_rest();
   test_clock();
   test_last_look();
-  test_awake_limit();
   test_trace_limit();
   printf("ALL OK\n");
 }

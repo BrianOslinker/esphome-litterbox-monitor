@@ -645,17 +645,6 @@ class RestTimer {
 
 // ---------------------------------------------------------------- the last look before sleeping
 
-/**
- * The battery guard. An open visit may go on for longer, but not for ever:
- * something left on the scale can look like one. Once it has ended it gets its
- * time to be sent (`grace_over`, ShipGrace).
- */
-inline bool awake_too_long(uint32_t awake_ms, bool visit_open, bool grace_over, uint32_t limit_ms,
-                           uint32_t visit_limit_ms) {
-  if (awake_ms > visit_limit_ms) return true;
-  return awake_ms > limit_ms && !visit_open && grace_over;
-}
-
 /** Between deciding to sleep and sleeping, the last messages go out. What has happened meanwhile? */
 struct LastLook {
   bool forced;           // the battery guard: sleep whatever is on the scale
