@@ -61,10 +61,8 @@
   # than this, see box2::Rest (box2_power.h).
   idle_near_tare_g: "50"
   # A wake that woke for a change stays up at most this long (battery guard).
+  # Open visits too: something left on the scale can look like one.
   max_awake_min: "30"
-  # The same with a visit open: a cat may take its time, but something left on
-  # the scale can look like one.
-  max_visit_min: "120"
   # Visit records or stats still to send: keep Wi-Fi up this long at most,
   # from boot or from the last visit's end if later.
   ship_grace_s: "60"
@@ -608,9 +606,7 @@ wifi:
             case Mode::VISIT:
             case Mode::HEARTBEAT:
               if (!id(maintenance_hold) && idle_long && network_done) why = "idle";
-              else if (box2::awake_too_long(now, visit_open, grace_over, ${max_awake_min} * 60000UL,
-                                            ${max_visit_min} * 60000UL))
-                why = "awake too long";
+              else if (now > ${max_awake_min} * 60000UL) why = "awake too long";
               break;
             case Mode::MAINTENANCE:
               if (maintenance_over && idle_long) why = "maintenance time over";
