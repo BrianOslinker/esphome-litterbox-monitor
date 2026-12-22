@@ -197,6 +197,12 @@ once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WD
                 case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
 ''')
 
+# --- a visit counts as sent once the broker is known to have it
+once('''          get_visit_store().setup("visits", [](const char *data, size_t len) {
+            return id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true);
+          });
+''', blocks["visit_publish"])
+
 # --- box 2 entities, appended to the existing lists
 for section in ("globals", "sensor", "text_sensor", "number", "button", "script"):
     once(f"\n{section}:\n", f"\n{section}:\n" + blocks[section])

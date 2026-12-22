@@ -64,6 +64,8 @@
   max_awake_min: "30"
   # Visit records or stats still to send: keep Wi-Fi up this long at most.
   ship_grace_s: "60"
+  # A visit counts as sent once the broker echoes a token sent after it.
+  echo_timeout_s: "15"
   # Warm-up Trace: idle checks first (10 min at 5 s), then log this long.
   warmup_trace_checks: "120"
   warmup_trace_s: "120"
@@ -108,6 +110,19 @@
     - priority: -100
       then:
 
+### visit_publish
+          box2::echo_sender() = [](const char *token) {
+            return id(mqtt_client).publish("${mqtt_topic}/cmd/echo", token, strlen(token), 1, false);
+          };
+          // Box 2: the client taking the bytes isn't enough, as the box sleeps
+          // soon after. Wait (on the store's task) for the broker to have the
+          // visit; without that it stays in the journal and goes out again,
+          // and the app drops repeats by record id.
+          get_visit_store().setup("visits", [](const char *data, size_t len) {
+            uint32_t link = box2::mqtt_link().id();
+            return link != 0 && id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true) &&
+                   box2::broker_confirms(${echo_timeout_s} * 1000, link);
+          });
 ### hardware
       # Box 2: what this wake is for.
       - script.execute: box2_after_boot
@@ -158,10 +173,22 @@ i2c:
 
 ### mqtt_connect
   on_connect:
-    - lambda: 'get_visit_store().kick();'
+    # The subscriptions are out by now, the echo's among them, so the visit
+    # store may publish: the broker takes them in that order.
+    - lambda: |-
+        box2::mqtt_link().up();
+        get_visit_store().kick();
     # Box 2: what the checks have been doing, and why it is awake.
     - script.execute: box2_publish_stats
+  on_disconnect:
+    - lambda: 'box2::mqtt_link().down();'
   on_message:
+    # Our own token back: what was published before it has arrived. Listed
+    # first, so it is subscribed first.
+    - topic: ${mqtt_topic}/cmd/echo
+      qos: 1
+      then:
+        - lambda: 'box2::echo().heard(x.c_str(), x.size());'
     # Retained "on": every wake that reaches the broker stays up for
     # maintenance (OTA, the web page) until it is set back to "off".
     - topic: ${mqtt_topic}/cmd/maintenance
