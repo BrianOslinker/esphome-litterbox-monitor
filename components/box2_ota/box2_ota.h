@@ -63,6 +63,8 @@ class Box2Ota : public Component {
 
   /** What the check-in reports: about the app's notice if there is one, else the last update. */
   Report report() const;
+  /** A check-in with this report has gone out, for whatever reason. */
+  void told(const Report &report) { this->told_ = report; }
   /** The running firmware was sent by the app, not uploaded by hand. */
   bool from_app() const { return this->record_.send[0] != '\0'; }
 
@@ -142,7 +144,8 @@ class Box2Ota : public Component {
   // Collecting an update; main loop only.
   box2::Notice notice_;
   box2::Decision decision_{};  // about notice_
-  Report told_;                // the last report the YAML knows of
+  Report told_;                // the last report that went out
+  uint32_t told_ms_{0};        // millis() of the last one sent for a change; 0 = none on this wake
   Download download_;
   box2::OtaRecord before_try_;
   char tried_send_[9]{};  // the send that had its try on this wake ...
