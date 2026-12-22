@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdint>
 
+#include "esphome/components/ota/ota_backend.h"
 #include "esphome/components/quad_hx711/quad_hx711.h"
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
@@ -67,6 +68,8 @@ class Box2Ota : public Component {
   box2::OtaRecord record_;
   box2::OtaRecord stored_;  // as it is in flash
   bool loaded_{false};
+
+  ota::UpdateLock update_lock_;  // held during the trial: no uploads
 
   // Set by the main loop, read by the deadline task.
   std::atomic<bool> wifi_ok_{false}, broker_ok_{false}, scale_ok_{false};
