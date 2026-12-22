@@ -38,7 +38,7 @@
   # 1 front left, 2 front right, 3 back left, 4 back right. PD_SCK and RATE
   # are shared: one wire to all four chips each.
   hx711_dout1_pin: "1"  # D0, cell 1
-  hx711_dout2_pin: "3"  # D2, cell 2
+  hx711_dout2_pin: "9"  # D10, cell 2 (not D2: GPIO3 is a strapping pin)
   hx711_dout3_pin: "7"  # D8, cell 3
   hx711_dout4_pin: "8"  # D9, cell 4
   hx711_sck_pin: "2"    # D1, held high through sleep = HX711s and bridges off
