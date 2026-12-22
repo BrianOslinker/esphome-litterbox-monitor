@@ -377,17 +377,21 @@ esphome:
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - box2_ota_logic.h
     - box2_power.h
   project:
     name: "CristianChelu.LitterboxMonitor"
     version: "esp32s3.quadhx711.battery"
   on_boot:
-    # Box 2: before anything else is set up. An idle check goes straight back
-    # to sleep from in here; otherwise this boot carries on in the mode it
-    # picked (visit, heartbeat, maintenance, warm-up trace).
+    # Box 2: before anything else is set up. A new firmware starts its trial
+    # here (components/box2_ota). An idle check goes straight back to sleep
+    # from in here; otherwise this boot carries on in the mode it picked
+    # (visit, heartbeat, maintenance, warm-up trace).
     - priority: 1000
       then:
         - lambda: !lambda |-
+            // Is this a new firmware on trial? Then no idle check, no sleep.
+            id(box2_firmware).start();
             box2::Pins pins{{${hx711_dout1_pin}, ${hx711_dout2_pin}, ${hx711_dout3_pin}, ${hx711_dout4_pin}},
                             ${hx711_sck_pin}, ${hx711_rate_pin}, ${wake_button_pin}};
             box2::Mode m = box2::early_check(pins);
@@ -441,7 +445,7 @@ external_components:
   - source:
       type: local
       path: components
-    components: [quad_hx711, cal_page]
+    components: [quad_hx711, cal_page, box2_ota]
 
 # Seeed XIAO ESP32-S3: 8 MB flash. PSRAM is left off: its start-up test would
 # run on every wake, and the visit fits in RAM as on box 1.
@@ -451,6 +455,10 @@ esp32:
   flash_size: 8MB
   framework:
     type: esp-idf
+    advanced:
+      # ESPHome's own undo needs safe mode, which can't run here (see below);
+      # box2_ota turns the bootloader's undo on and decides instead.
+      enable_ota_rollback: false
     sdkconfig_options:
       # Every check is a full boot: keep it short. The app image is still
       # verified on power-on and after an update, not on each deep-sleep wake.
@@ -470,6 +478,7 @@ logger:
 # Box 2 reboots every few seconds by design, which the boot-loop counter
 # would take for a crash loop within a minute. Recovery: the BOOT button
 # (maintenance mode), or hold BOOT while plugging in USB (download mode).
+# Undoing a bad update, which ESPHome leaves to safe mode, is box2_ota's job.
 safe_mode:
   disabled: true
 
@@ -511,7 +520,9 @@ mqtt:
     - topic: ${mqtt_topic}/cmd/echo
       qos: 1
       then:
-        - lambda: 'box2::echo().heard(x.c_str(), x.size());'
+        - lambda: |-
+            box2::echo().heard(x.c_str(), x.size());
+            id(box2_firmware).heard(x.c_str(), x.size());
     # Retained "on": every wake that reaches the broker stays up for
     # maintenance (OTA, the web page) until it is set back to "off".
     - topic: ${mqtt_topic}/cmd/maintenance
@@ -1887,6 +1898,10 @@ script:
           c.heartbeat_s = box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
           c.pending = get_visit_store().pending();
           box2::build_info(c);
+          const box2::OtaRecord &ota = id(box2_firmware).record();
+          c.ota_send = ota.send_or_null();
+          c.ota_result = box2::result_str(ota.state);
+          c.ota_reason = box2::reason_str(ota.reason);
           char json[box2::STATS_LEN];
           box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
                            id(wifi_signal_db).state, c);
@@ -1907,34 +1922,46 @@ script:
     parameters:
       reason: string
     then:
-      - lambda: !lambda |-
-          ESP_LOGI("box2", "Going to sleep (%s) after %.1f s awake", reason.c_str(), millis() / 1000.0f);
-          if (id(mqtt_client).is_connected()) {
-            // Again, now that the battery has been read.
-            id(box2_publish_stats).execute();
-            id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
-          }
-      - delay: 300ms
-      - lambda: !lambda |-
-          box2::Settings set{};
-          set.cal_tare = id(calibration_tare);
-          set.cal_coef = id(calibration_coefficient);
-          set.interval_ms = static_cast<uint32_t>(id(check_interval).state * 1000.0f);
-          if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
-          set.wake_g = id(wake_threshold).state;
-          if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
-          set.heartbeat_s = box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
-          float every = id(bench_log_every_n).state;
-          set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
-          set.sps80 = id(check_80sps).state;
-          set.warmup_correction = id(warmup_correction).state;
-          for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
-          // Where the box stands now (warm-up corrected): what the next
-          // checks learn the cold offset against.
-          float warm_g = (id(tare_value) + id(auto_tare_value) + id(weight_value).state) * 1000.0f;
-          box2::before_sleep(set, warm_g);
-          App.run_safe_shutdown_hooks();
-          box2::enter_sleep(set.interval_ms);
+      # Nothing puts a new firmware to sleep before it has passed its test:
+      # not Sleep Now, not Max Awake, not the end of maintenance.
+      - if:
+          condition:
+            lambda: 'return box2::may_sleep();'
+          then:
+            - lambda: !lambda |-
+                ESP_LOGI("box2", "Going to sleep (%s) after %.1f s awake", reason.c_str(), millis() / 1000.0f);
+                if (id(mqtt_client).is_connected()) {
+                  // Again, now that the battery has been read.
+                  id(box2_publish_stats).execute();
+                  id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
+                }
+            - delay: 300ms
+            - lambda: !lambda |-
+                box2::Settings set{};
+                set.cal_tare = id(calibration_tare);
+                set.cal_coef = id(calibration_coefficient);
+                set.interval_ms = static_cast<uint32_t>(id(check_interval).state * 1000.0f);
+                if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
+                set.wake_g = id(wake_threshold).state;
+                if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
+                set.heartbeat_s = box2::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
+                float every = id(bench_log_every_n).state;
+                set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
+                set.sps80 = id(check_80sps).state;
+                set.warmup_correction = id(warmup_correction).state;
+                for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
+                // Where the box stands now (warm-up corrected): what the next
+                // checks learn the cold offset against.
+                float warm_g = (id(tare_value) + id(auto_tare_value) + id(weight_value).state) * 1000.0f;
+                box2::before_sleep(set, warm_g);
+                App.run_safe_shutdown_hooks();
+                box2::enter_sleep(set.interval_ms);
+          else:
+            - logger.log:
+                tag: box2
+                level: INFO
+                format: "Not going to sleep (%s): new firmware on trial"
+                args: ["reason.c_str()"]
 
   # Bench: one reading of the warm-up trace (kg, absolute, uncorrected).
   - id: warmup_trace_sample
@@ -2569,6 +2596,18 @@ script:
             - text_sensor.template.publish:
                 id: calibration_step
                 state: "Expired – press to re-tare"
+
+# Box 2: a new firmware is on trial until Wi-Fi, the broker (it echoes a token)
+# and the scale have worked; if that takes over 3 minutes, or it crashes or
+# hangs, the previous one comes back. See components/box2_ota/box2_ota.h.
+box2_ota:
+  id: box2_firmware
+  scale_id: hx711_analog_value
+  calibration_tare: 'return id(calibration_tare);'
+  calibration_coefficient: 'return id(calibration_coefficient);'
+  on_accepted:
+    # Tell the app now, not at the next check-in.
+    - script.execute: box2_publish_stats
 
 # Box 2: guided calibration at http://192.168.4.1/calibrate on the hotspot, or
 # /calibrate on its address at home. Same login as the main page. It measures
