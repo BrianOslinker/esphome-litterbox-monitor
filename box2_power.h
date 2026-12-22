@@ -162,7 +162,7 @@ inline Boot &boot() {
   return b;
 }
 
-inline bool calibrated(const Settings &s) { return s.cal_coef != 0.0f && std::isfinite(s.cal_coef) && s.cal_coef != 1.0f; }
+inline bool calibrated(const Settings &s) { return calibrated(s.cal_coef); }
 
 inline float counts_to_g(const Settings &s, float c) { return (c - s.cal_tare) / s.cal_coef * 1000.0f; }
 
