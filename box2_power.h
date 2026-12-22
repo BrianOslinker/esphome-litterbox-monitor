@@ -16,11 +16,14 @@
 // pins (all RTC-capable), same check (80 SPS, discard the first conversion,
 // confirm before waking), same wake threshold and cold-offset handling.
 
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <functional>
 
 #include "driver/gpio.h"
 #include "driver/rtc_io.h"
@@ -28,6 +31,7 @@
 #include "esp_attr.h"
 #include "esp_ota_ops.h"
 #include "esp_private/esp_clk.h"
+#include "esp_random.h"
 #include "esp_rom_sys.h"
 #include "esp_sleep.h"
 #include "esp_system.h"
@@ -625,6 +629,113 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   if (p > buf && p[-1] == ',') p--;
   *p++ = '}';
   *p = '\0';
+}
+
+// ---------------------------------------------------------------- broker echo
+//
+// Proof that the broker has what we published: publish a random token to a
+// topic we subscribe to ourselves, and wait to hear it back. The broker takes
+// one connection's messages in order, so the echo proves everything published
+// before it on that connection arrived. A QoS 1 publish "succeeding" only says
+// the client took the bytes.
+
+/** Which MQTT connection is up. Written by the main loop, read from any task. */
+class MqttLink {
+ public:
+  /** Connected, and this connection's subscriptions have been sent. */
+  void up() {
+    if (++count_ == 0) count_ = 1;
+    id_.store(count_);
+  }
+  void down() { id_.store(0); }
+  /** 0 while down, else a number no earlier connection had. */
+  uint32_t id() const { return id_.load(); }
+
+ private:
+  std::atomic<uint32_t> id_{0};
+  uint32_t count_ = 0;
+};
+
+/**
+ * One wait for one echo; never blocks. One waiter at a time: a second one needs
+ * its own instance, fed by the same messages.
+ */
+class Echo {
+ public:
+  enum class Result : uint8_t { WAITING, HEARD, FAILED };
+  static const size_t TOKEN_LEN = 8;
+
+  /**
+   * Start waiting, and write the token to publish. `link` is the connection
+   * that carried what the echo is to confirm (MqttLink::id()).
+   */
+  void begin(uint32_t link, uint32_t random, uint32_t now_ms, uint32_t timeout_ms, char (&token)[TOKEN_LEN + 1]) {
+    link_ = link;
+    start_ms_ = now_ms;
+    timeout_ms_ = timeout_ms;
+    want_ = random | 1;  // never 0, which heard_ starts as
+    snprintf(token, sizeof(token), "%08x", static_cast<unsigned>(want_));
+  }
+
+  /** A message on the echo topic; from any task. */
+  void heard(const char *data, size_t len) {
+    if (len != TOKEN_LEN) return;
+    char text[TOKEN_LEN + 1];
+    memcpy(text, data, TOKEN_LEN);
+    text[TOKEN_LEN] = '\0';
+    heard_.store(static_cast<uint32_t>(strtoul(text, nullptr, 16)));
+  }
+
+  /** Where the wait stands. `link_now` is MqttLink::id() now. */
+  Result poll(uint32_t link_now, uint32_t now_ms) const {
+    if (link_ == 0 || link_now != link_) return Result::FAILED;
+    if (heard_.load() == want_) return Result::HEARD;
+    return now_ms - start_ms_ >= timeout_ms_ ? Result::FAILED : Result::WAITING;
+  }
+
+ private:
+  std::atomic<uint32_t> heard_{0};  // the only field another task writes
+  uint32_t want_ = 0;
+  uint32_t link_ = 0;
+  uint32_t start_ms_ = 0;
+  uint32_t timeout_ms_ = 0;
+};
+
+inline MqttLink &mqtt_link() {
+  static MqttLink l;
+  return l;
+}
+
+inline Echo &echo() {
+  static Echo e;
+  return e;
+}
+
+/** Publishes a token to the echo topic; set by the YAML, which has the client. */
+using EchoSend = std::function<bool(const char *token)>;
+inline EchoSend &echo_sender() {
+  static EchoSend f;
+  return f;
+}
+
+static const uint32_t ECHO_POLL_MS = 10;
+
+/**
+ * true once the broker is known to have everything published on connection
+ * `link` before this call (take mqtt_link().id() before publishing it). Blocks
+ * the calling task for up to `timeout_ms`; never call it from the main loop,
+ * which is what delivers the echo.
+ */
+inline bool broker_confirms(uint32_t timeout_ms, uint32_t link = mqtt_link().id()) {
+  if (link == 0 || link != mqtt_link().id() || !echo_sender()) return false;
+  auto now_ms = [] { return static_cast<uint32_t>(esp_timer_get_time() / 1000); };
+  char token[Echo::TOKEN_LEN + 1];
+  echo().begin(link, esp_random(), now_ms(), timeout_ms, token);
+  if (!echo_sender()(token)) return false;
+  Echo::Result r;
+  while ((r = echo().poll(mqtt_link().id(), now_ms())) == Echo::Result::WAITING) vTaskDelay(pdMS_TO_TICKS(ECHO_POLL_MS));
+  if (r != Echo::Result::HEARD) ESP_LOGI(TAG, "No echo from the broker");
+  return r == Echo::Result::HEARD;
 }
 
 // ---------------------------------------------------------------- warm-up trace (bench)

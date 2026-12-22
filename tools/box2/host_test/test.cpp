@@ -114,6 +114,91 @@ static void test_stats_json() {
   box2::boot() = saved_boot;
 }
 
+// The echo core: a token out, the same token back on the same connection in time.
+static void test_echo() {
+  using R = box2::Echo::Result;
+  box2::MqttLink link;
+  box2::Echo e;
+  char tok[box2::Echo::TOKEN_LEN + 1], old[box2::Echo::TOKEN_LEN + 1];
+  assert(link.id() == 0);
+  link.down();
+  assert(link.id() == 0);
+  link.up();
+  uint32_t conn = link.id();
+  assert(conn != 0);
+  // the right token within the time
+  e.begin(conn, 0xab12, 1000, 15000, tok);
+  assert(strlen(tok) == 8);
+  assert(e.poll(link.id(), 1000) == R::WAITING);
+  e.heard(tok, 8);
+  assert(e.poll(link.id(), 1020) == R::HEARD);
+  // a new token forgets the last one; wrong, short and longer texts don't count
+  memcpy(old, tok, sizeof tok);
+  e.begin(conn, 0xcd34, 2000, 15000, tok);
+  assert(strcmp(old, tok) != 0);
+  e.heard(old, 8);
+  e.heard(tok, 7);
+  e.heard("", 0);
+  std::string longer = std::string(tok) + "0";
+  e.heard(longer.data(), longer.size());
+  assert(e.poll(link.id(), 2000 + 14999) == R::WAITING);
+  // none in 15 s
+  assert(e.poll(link.id(), 2000 + 15000) == R::FAILED);
+  // across the millisecond counter's wrap
+  e.begin(conn, 5, 0xFFFFFF00u, 15000, tok);
+  assert(e.poll(link.id(), 100) == R::WAITING);
+  // the connection dropped, or was replaced, since what is being confirmed was sent:
+  // an echo then proves nothing
+  e.begin(conn, 0xef56, 3000, 15000, tok);
+  link.down();
+  e.heard(tok, 8);
+  assert(e.poll(link.id(), 3010) == R::FAILED);
+  link.up();
+  assert(link.id() != conn);
+  assert(e.poll(link.id(), 3020) == R::FAILED);
+  uint32_t second = link.id();
+  link.up();  // reconnected without a disconnect seen
+  assert(link.id() != second && link.id() != 0);
+  // no connection at all
+  e.begin(0, 1, 0, 15000, tok);
+  e.heard(tok, 8);
+  assert(e.poll(0, 0) == R::FAILED);
+  printf("echo core ok\n");
+}
+// broker_confirms(): the wait around the core, with a fake broker.
+static void test_broker_confirms() {
+  box2::MqttLink &link = box2::mqtt_link();
+  std::string sent;
+  int sends = 0;
+  // no sender yet, then no connection: false at once, nothing sent
+  assert(!box2::broker_confirms(15000));
+  box2::echo_sender() = [&](const char *t) { sends++; sent = t; box2::echo().heard(t, strlen(t)); return true; };
+  link.down();
+  assert(!box2::broker_confirms(15000) && sends == 0);
+  link.up();
+  int64_t t0 = g_now_us;
+  assert(box2::broker_confirms(15000) && sends == 1 && g_now_us - t0 < 100000);
+  // a wrong token, or none: false after 15 s
+  box2::echo_sender() = [&](const char *) { box2::echo().heard("00000000", 8); return true; };
+  t0 = g_now_us;
+  assert(!box2::broker_confirms(15000));
+  assert(g_now_us - t0 >= 15000000 && g_now_us - t0 < 15100000);
+  // the token can't be sent: false at once
+  box2::echo_sender() = [](const char *) { return false; };
+  t0 = g_now_us;
+  assert(!box2::broker_confirms(15000) && g_now_us == t0);
+  // reconnected between the visit's publish and the echo
+  box2::echo_sender() = [&](const char *t) { box2::echo().heard(t, strlen(t)); return true; };
+  uint32_t before = link.id();
+  link.down();
+  link.up();
+  assert(!box2::broker_confirms(15000, before));
+  assert(box2::broker_confirms(15000, link.id()));
+  box2::echo_sender() = nullptr;
+  link.down();
+  printf("broker_confirms ok\n");
+}
+
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -189,5 +274,7 @@ int main() {
   printf("share 0/5/20/45/60: %.2f %.2f %.2f %.2f %.2f\n", box2::warmup_share(0), box2::warmup_share(5), box2::warmup_share(20), box2::warmup_share(45), box2::warmup_share(60));
   // heartbeat interval from the setting in minutes, with the fallback
   assert(box2::heartbeat_s(720, 60) == 43200 && box2::heartbeat_s(NAN, 60) == 3600 && box2::heartbeat_s(1, 60) == 3600);
+  test_echo();
+  test_broker_confirms();
   printf("ALL OK\n");
 }
