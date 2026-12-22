@@ -46,6 +46,10 @@ void CalPage::loop() {
   }
 }
 
+bool CalPage::in_use() const {
+  return this->last_active_ms_ != 0 && millis() - this->last_active_ms_ < 2 * ACTIVE_EVERY_MS;
+}
+
 bool CalPage::canHandle(AsyncWebServerRequest *request) const {
   char buf[AsyncWebServerRequest::URL_BUF_SIZE];
   StringRef url = request->url_to(buf);

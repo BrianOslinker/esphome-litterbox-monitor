@@ -1,6 +1,12 @@
 #pragma once
-// Box 2: a new firmware proves itself or the previous one comes back.
+// Box 2: collects firmware updates from the app; a new firmware then proves
+// itself or the previous one comes back.
 //
+// Collecting: the app leaves a retained notice on cmd/firmware. Once a wake has
+// nothing else left to do, collect() decides, downloads the file (download.h)
+// and restarts into it. One try a wake, three a send.
+//
+// Proving:
 // start() runs before anything else in the boot. On trial, three things then
 // watch over it, each covering for the one before:
 // - loop() tests Wi-Fi, the broker and the scale, and accepts the image once
@@ -14,21 +20,39 @@
 #include <atomic>
 #include <cstdint>
 
+#include "esphome/components/http_request/http_request.h"
 #include "esphome/components/ota/ota_backend.h"
 #include "esphome/components/quad_hx711/quad_hx711.h"
 #include "esphome/core/automation.h"
 #include "esphome/core/component.h"
 
 #include "box2_ota_logic.h"
+#include "download.h"
 
 namespace esphome::box2_ota {
+
+/** What the check-in says about updates. */
+struct Report {
+  char send[9] = {};
+  box2::OtaState state = box2::OtaState::NONE;
+  box2::Reason reason = box2::Reason::NONE;
+
+  const char *send_or_null() const { return this->send[0] ? this->send : nullptr; }
+  bool operator==(const Report &o) const {
+    return strcmp(this->send, o.send) == 0 && this->state == o.state && this->reason == o.reason;
+  }
+};
 
 class Box2Ota : public Component {
  public:
   void set_scale(quad_hx711::QuadHX711Sensor *scale) { this->scale_ = scale; }
   void set_calibration_tare(float (*f)()) { this->cal_tare_ = f; }
   void set_calibration_coefficient(float (*f)()) { this->cal_coef_ = f; }
+  void set_http(http_request::HttpRequestComponent *http) { this->http_ = http; }
+  /** The app's address, without a slash at the end. */
+  void set_app_url(const char *url) { this->app_url_ = url; }
   Trigger<> *get_accepted_trigger() { return &this->accepted_trigger_; }
+  Trigger<> *get_report_trigger() { return &this->report_trigger_; }
 
   /**
    * First thing in on_boot (priority 1000), before the wake check: is this
@@ -37,14 +61,27 @@ class Box2Ota : public Component {
    */
   void start();
 
-  /** The last update: what the check-in reports. */
-  const box2::OtaRecord &record() const { return this->record_; }
+  /** What the check-in reports: about the app's notice if there is one, else the last update. */
+  Report report() const;
+  /** The running firmware was sent by the app, not uploaded by hand. */
+  bool from_app() const { return this->record_.send[0] != '\0'; }
+
+  /** The MQTT connection is up, its subscriptions and the stats are sent. */
+  void connected();
+  /** A message on cmd/firmware. */
+  void notice(const char *data, size_t len);
   /**
-   * Stores the record; writes to flash only if it changed. Refused on trial,
-   * when the record is the trial's (the deadline task writes it too). Start
-   * from record(), so that what else is in it is kept.
+   * The notice is in, or there is none. Told apart by an echo: the broker sends
+   * a retained notice when it takes the subscription, before it gets to the
+   * token published after that. Without an echo, 2 s after connecting.
    */
-  bool save(const box2::OtaRecord &record);
+  bool notice_settled();
+  /**
+   * Once a second on full wakes. Decides about the notice, and installs it when
+   * that is possible and `may_start` (nothing else is left to do on this wake).
+   * True while it is downloading: stay awake. on_trial and updating are filled in here.
+   */
+  bool collect(const box2::BoxState &box, bool may_start);
 
   /** A message on the echo topic. */
   void heard(const char *data, size_t len);
@@ -56,6 +93,7 @@ class Box2Ota : public Component {
 
  protected:
   void load_();
+  /** Writes to flash only if the record changed. Not from the main loop on trial: the deadline task writes it too. */
   bool store_(const box2::OtaRecord &record);
   void note_calibration_();
   void block_uploads_();
@@ -66,11 +104,19 @@ class Box2Ota : public Component {
   void go_back_(box2::Reason reason);
   void end_trial_(box2::Reason reason);
   static void deadline_task(void *self);
+  box2::Decision decide_(box2::BoxState box) const;
+  void start_download_();
+  void drop_download_();
+  void try_failed_(box2::Reason reason);
+  void install_();
 
   quad_hx711::QuadHX711Sensor *scale_{nullptr};
   float (*cal_tare_)(){nullptr};
   float (*cal_coef_)(){nullptr};
   Trigger<> accepted_trigger_;
+  Trigger<> report_trigger_;
+  http_request::HttpRequestComponent *http_{nullptr};
+  const char *app_url_{nullptr};
 
   box2::OtaRecord record_;
   box2::RecordBlob stored_;  // as it is in flash
@@ -88,6 +134,16 @@ class Box2Ota : public Component {
   uint32_t last_accept_ms_{0};
   uint32_t last_echo_ms_{0};
   bool echo_waiting_{false};
+
+  // Collecting an update; main loop only.
+  box2::Notice notice_;
+  box2::Decision decision_{};  // about notice_
+  Report told_;                // the last report the YAML knows of
+  Download download_;
+  box2::OtaRecord before_try_;
+  char tried_send_[9]{};  // the send that had its try on this wake ...
+  box2::Reason tried_{box2::Reason::NONE};  // ... and what came of it
+  bool notice_waiting_{false};
 };
 
 }  // namespace esphome::box2_ota
