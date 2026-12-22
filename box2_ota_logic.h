@@ -389,6 +389,20 @@ inline Decision decide(const Notice &n, const BoxState &box, const History &h) {
   return {Action::INSTALL, OtaState::NONE, Reason::NONE};
 }
 
+static const uint32_t REPORT_EVERY_MS = 60000;
+
+/**
+ * A result has changed: send a check-in for it now? With the weight around the
+ * limit it can change every second, so there is one a minute at most, except for
+ * how an update ended and for another send. What is held back goes with a later
+ * check-in, at the latest the one before sleeping. `last_ms` is the millis() of
+ * the last one sent for a change, 0 = none yet.
+ */
+inline bool report_due(OtaState state, bool other_send, uint32_t now_ms, uint32_t last_ms) {
+  if (state == OtaState::INSTALLED || state == OtaState::WENT_BACK || state == OtaState::FAILED) return true;
+  return other_send || last_ms == 0 || now_ms - last_ms >= REPORT_EVERY_MS;
+}
+
 /**
  * The record for a try that is about to start: counted, and noted as failed
  * already. If the power goes or the box crashes during the download, that is

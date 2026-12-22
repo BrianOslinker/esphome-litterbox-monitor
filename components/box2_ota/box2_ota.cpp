@@ -468,8 +468,10 @@ bool Box2Ota::collect(const box2::BoxState &box, bool may_start) {
     if (this->decision_.action == box2::Action::INSTALL && may_start) this->start_download_();
   }
   const Report now = this->report();
-  if (!(now == this->told_)) {
+  if (!(now == this->told_) &&
+      box2::report_due(now.state, strcmp(now.send, this->told_.send) != 0, millis(), this->told_ms_)) {
     this->told_ = now;
+    this->told_ms_ = millis() | 1;
     this->report_trigger_.trigger();
   }
   return this->download_.active();

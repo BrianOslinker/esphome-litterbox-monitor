@@ -654,6 +654,36 @@ static void test_still_held() {
   printf("still held ok\n");
 }
 
+// When a changed result is worth a check-in of its own.
+static void test_report_due() {
+  using namespace box2;
+  const uint32_t t = 500000;
+  // busy, nothing, busy ...: the first at once, then one a minute
+  assert(report_due(OtaState::NOT_YET, false, t, 0));
+  assert(!report_due(OtaState::NONE, false, t + 1000, t | 1) && !report_due(OtaState::NOT_YET, false, t + 59999, t));
+  assert(report_due(OtaState::NOT_YET, false, t + 60000, t) && report_due(OtaState::NONE, false, t + 60000, t));
+  // how it ended, or an answer about another send, doesn't wait
+  for (OtaState s : {OtaState::INSTALLED, OtaState::WENT_BACK, OtaState::FAILED})
+    assert(report_due(s, false, t + 1, t));
+  assert(report_due(OtaState::NOT_YET, true, t + 1, t));
+  // across the millisecond counter's wrap
+  assert(!report_due(OtaState::NOT_YET, false, 58000, UINT32_MAX - 999) &&
+         report_due(OtaState::NOT_YET, false, 59000, UINT32_MAX - 999));
+  // weight hovering for an hour, the result changing every second
+  int sent = 0;
+  uint32_t last = 0;
+  OtaState told = OtaState::NONE;
+  for (uint32_t s = 1; s <= 3600; s++) {
+    const OtaState now = s % 2 ? OtaState::NOT_YET : OtaState::NONE;
+    if (now == told || !report_due(now, false, s * 1000, last)) continue;
+    told = now;
+    last = s * 1000;
+    sent++;
+  }
+  assert(sent > 50 && sent <= 60);
+  printf("report due ok\n");
+}
+
 static void test_no_sleep_on_trial() {
   sleep_from_firmware(5010);
   assert(box2::may_sleep());
@@ -754,6 +784,7 @@ int main() {
   test_notice();
   test_decide();
   test_still_held();
+  test_report_due();
   test_no_sleep_on_trial();
   printf("ALL OK\n");
 }
