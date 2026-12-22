@@ -5,7 +5,10 @@ int g_cause; jmp_buf g_sleep_jmp; uint64_t g_sleep_us;
 int g_state; uint32_t g_cdata[4]; int g_late_n;
 #include "box2_power.h"
 #include <cassert>
+#include <cfloat>
 #include <cmath>
+#include <map>
+#include <string>
 // scale: 0 kg = 100000 counts, 20000 counts/kg -> 1 g = 20 counts
 static const float TARE = 100000, COEF = 20000;
 static float g_to_counts(float g) { return TARE + g / 1000.0f * COEF; }
@@ -24,6 +27,93 @@ static void sleep_from_firmware(float warm_g) {
   if (setjmp(g_sleep_jmp)) { g_now_us += g_sleep_us + 150000; return; }
   box2::enter_sleep(5000);
 }
+// The stats are one flat JSON object of strings, numbers and nulls. Returns
+// key -> raw value text, or an empty map if it isn't exactly that.
+static std::map<std::string, std::string> parse_flat_json(const char *p) {
+  std::map<std::string, std::string> m, bad;
+  auto str = [&](std::string *out) {
+    if (*p != '"') return false;
+    const char *a = p++;
+    while (*p && *p != '"' && *p != '\\') p++;
+    if (*p != '"') return false;
+    *out = std::string(a, ++p);
+    return true;
+  };
+  if (*p++ != '{') return bad;
+  for (;;) {
+    std::string k, v;
+    if (!str(&k) || *p++ != ':') return bad;
+    if (*p == '"') {
+      if (!str(&v)) return bad;
+    } else if (!strncmp(p, "null", 4)) {
+      v = "null", p += 4;
+    } else {
+      char *end;
+      strtod(p, &end);
+      if (end == p) return bad;
+      v = std::string(p, static_cast<const char *>(end)), p = end;
+    }
+    if (!m.emplace(k.substr(1, k.size() - 2), v).second) return bad;
+    if (*p == ',') { p++; continue; }
+    return *p == '}' && p[1] == '\0' ? m : bad;
+  }
+}
+static void test_stats_json() {
+  box2::CheckIn c{};
+  c.heartbeat_s = 3600;
+  c.pending = 0;
+  box2::build_info(c);
+  static char js[box2::STATS_LEN];
+  box2::stats_json(js, sizeof js, NAN, NAN, -60, c);
+  auto m = parse_flat_json(js);
+  assert(!m.empty());
+  assert(m.at("kind") == "\"litterbox\"" && m.at("at") == "null" && m.at("heartbeat_s") == "3600");
+  assert(m.at("pending") == "0" && m.at("project") == "\"litterbox-2\"" && m.at("chip") == "9");
+  assert(m.at("slot") == "2031616" && m.at("fw") == "\"7be20312\"");
+  assert(m.at("ota_send") == "null" && m.at("ota_result") == "null" && m.at("ota_reason") == "null");
+  c.at = 1798000000u;
+  box2::stats_json(js, sizeof js, 3.9f, 80, -60, c);
+  assert(parse_flat_json(js).at("at") == "1798000000");
+
+  // Every field at its longest.
+  box2::State saved = box2::state();
+  box2::Boot saved_boot = box2::boot();
+  box2::State &s = box2::state();
+  s.base_g = s.warm_g = s.cold_off_g = -FLT_MAX;
+  s.st.checks = s.st.visit_wakes = s.st.false_wakes = s.st.timeouts = s.st.late_reads = UINT32_MAX;
+  s.st.heartbeats = s.st.full_wakes = s.st.max_awake_us = s.st.min_awake_us = UINT32_MAX;
+  s.st.slept = 1;
+  s.st.sum_awake_us = s.st.sum_wake_us = s.st.sum_ready_us = s.st.full_awake_ms = UINT64_MAX;
+  s.missing_mask = 255;
+  s.set.interval_ms = UINT32_MAX;
+  s.set.wake_g = -FLT_MAX;
+  box2::boot().mode = box2::Mode::WARMUP_TRACE;
+  box2::boot().cause = INT32_MIN;
+  box2::boot().wake_us = UINT32_MAX;
+  box2::boot().wake_reading_g = -FLT_MAX;
+  c.at = c.heartbeat_s = c.chip = c.slot = UINT32_MAX;
+  c.pending = INT32_MIN;
+  c.project = "0123456789012345678901234567890";  // the 31 characters an image header holds
+  c.fw = "ffffffff";
+  c.ota_send = "ffffffff";
+  c.ota_result = "went_back";
+  c.ota_reason = "download";
+  box2::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
+  m = parse_flat_json(js);
+  assert(!m.empty());
+  assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
+  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 37);
+  printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
+  // A buffer too small cuts fields, but never writes past its end.
+  char small[64 + 16];
+  memset(small, 0x5A, sizeof small);
+  box2::stats_json(small, 64, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
+  for (int i = 64; i < 80; i++) assert(small[i] == 0x5A);
+  assert(strlen(small) < 64);
+  box2::state() = saved;
+  box2::boot() = saved_boot;
+}
+
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -84,7 +174,7 @@ int main() {
   printf("heartbeat after %d checks (%.0f min)\n", hb, hb * 5 / 60.0);
   assert(hb > 640 && hb < 670);  // 64 checks before this stretch: 720 in all = 60 min
   char buf[256]; box2::summary(buf, sizeof buf); printf("%s\n", buf);
-  char js[768]; box2::stats_json(js, sizeof js, NAN, NAN, -60); printf("%s\n", js);
+  test_stats_json();
   box2::log_ring(3);
   // HX711 missing: heartbeat (report), not maintenance
   g_dead = true; Mode md = run_boot(0); g_dead = false;
@@ -97,5 +187,7 @@ int main() {
   assert(md == Mode::HEARTBEAT);
   // warm-up correction share
   printf("share 0/5/20/45/60: %.2f %.2f %.2f %.2f %.2f\n", box2::warmup_share(0), box2::warmup_share(5), box2::warmup_share(20), box2::warmup_share(45), box2::warmup_share(60));
+  // heartbeat interval from the setting in minutes, with the fallback
+  assert(box2::heartbeat_s(720, 60) == 43200 && box2::heartbeat_s(NAN, 60) == 3600 && box2::heartbeat_s(1, 60) == 3600);
   printf("ALL OK\n");
 }
