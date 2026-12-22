@@ -10,6 +10,7 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#include <hal/rwdt_ll.h>
 #include <hal/wdt_hal.h>
 #include <nvs.h>
 #include <sdkconfig.h>
@@ -59,21 +60,30 @@ static const uint32_t DEADLINE_STACK = 8192;  // it verifies an app image, as th
 // Kept through deep sleep, false after any other reset: lets a wake skip
 // reading the image state from flash.
 RTC_DATA_ATTR static bool s_rtc_on_trial = false;
+// The same for probation: the idle checks go back to sleep without the record.
+RTC_DATA_ATTR static bool s_rtc_on_probation = false;
 
 // Our own waiter: box2::echo() belongs to the visit store's task. Used for the
 // self-test on trial, and for the notice otherwise.
 static box2::Echo s_echo;
 
-/** The RTC watchdog resets the whole chip after `ms`; 0 turns it off. */
-static void set_rtc_watchdog(uint32_t ms) {
+/** The RTC watchdog resets the whole chip after `ms`; 0 turns it off. It stops during sleep unless `in_sleep`. */
+static void set_rtc_watchdog(uint32_t ms, bool in_sleep = false) {
   wdt_hal_context_t wdt;
   wdt_hal_init(&wdt, WDT_RWDT, 0, false);  // also stops the bootloader's
   if (ms == 0) return;
   uint32_t ticks = static_cast<uint32_t>(static_cast<uint64_t>(ms) * rtc_clk_slow_freq_get_hz() / 1000);
   wdt_hal_write_protect_disable(&wdt);
   wdt_hal_config_stage(&wdt, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_RTC);
+  if (in_sleep) rwdt_ll_set_pause_in_sleep_en(wdt.rwdt_dev, false);
   wdt_hal_enable(&wdt);
   wdt_hal_write_protect_enable(&wdt);
+}
+
+/** From here on, sleep under the watchdog or not (box2::enter_sleep()). */
+static void guard_sleep(bool on) {
+  s_rtc_on_probation = on;
+  box2::sleep_watchdog() = on ? +[](uint32_t ms) { set_rtc_watchdog(ms, true); } : nullptr;
 }
 
 static esp_ota_img_states_t image_state() {
@@ -108,6 +118,7 @@ void Box2Ota::start() {
   const bool woke = esp_reset_reason() == ESP_RST_DEEPSLEEP;
   if (woke && !s_rtc_on_trial) {
     set_rtc_watchdog(0);
+    guard_sleep(s_rtc_on_probation);
     return;
   }
   // NEW: a bootloader without undo started it. We can still go back ourselves,
@@ -160,6 +171,7 @@ void Box2Ota::load_() {
 bool Box2Ota::store_(const box2::OtaRecord &record) {
   this->load_();
   this->record_ = record;
+  guard_sleep(box2::on_probation(record, box2::running_build()));
   box2::RecordBlob blob = this->stored_;
   if (!blob.put(record)) return true;
   nvs_handle_t nvs;

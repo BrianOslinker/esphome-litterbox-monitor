@@ -7,7 +7,8 @@
 // before it is accepted brings the previous image back. It accepts itself once
 // Wi-Fi, the broker and the scale have all worked and it has run for a minute,
 // or goes back after 3 minutes. Then it is "on probation": the third crash
-// still brings the previous image back, until it has slept and been in touch.
+// still brings the previous image back, until it has slept and been in touch. Not
+// waking up counts as a crash.
 //
 // The record in flash is how the image that is running afterwards knows what
 // happened. Both images read and write it, so its layout only ever grows at
@@ -241,6 +242,11 @@ inline OtaRecord accepted(OtaRecord r, Reason reason) {
 inline OtaRecord proven(OtaRecord r) {
   r.probation = 0;
   return r;
+}
+
+/** Is this the image on probation? The record can be about the one it replaced. */
+inline bool on_probation(const OtaRecord &r, const char *running) {
+  return r.state == OtaState::INSTALLED && r.probation > 0 && strcmp(r.build, running) == 0;
 }
 
 /** Download tries per send, one a wake. */
