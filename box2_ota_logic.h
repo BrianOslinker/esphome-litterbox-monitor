@@ -1,7 +1,7 @@
 #pragma once
-// Box 2: undoing a bad update. The decisions and the flash record, free of
-// ESP-IDF so they run on the Mac (tools/box2/host_test). components/box2_ota
-// does the work.
+// Box 2: collecting an update from the app, and undoing a bad one. The decisions
+// and the flash record, free of ESP-IDF so they run on the Mac
+// (tools/box2/host_test). components/box2_ota does the work.
 //
 // A new image starts "on trial": the bootloader boots it once, and any reset
 // before it is accepted brings the previous image back. It accepts itself once
@@ -132,7 +132,7 @@ struct OtaRecord {
   uint8_t version = RECORD_VERSION;
   OtaState state = OtaState::NONE;
   Reason reason = Reason::NONE;
-  uint8_t tries = 0;         // download tries for `send` (Task 10)
+  uint8_t tries = 0;         // download tries for `send`
   char send[9] = {};         // the app's id for this update; empty = installed by hand
   char build[9] = {};        // the build being installed: first 8 hex of its ELF SHA-256
   char over_send[9] = {};    // the last send that is over, however it ended: never installed again
@@ -224,6 +224,17 @@ inline OtaRecord over(OtaRecord r, OtaState state, Reason reason) {
 /** The build on trial stays: it passed, or (with a reason) there is nothing to go back to. */
 inline OtaRecord accepted(OtaRecord r, Reason reason) { return over(r, OtaState::INSTALLED, reason); }
 
+/** Download tries per send, one a wake. */
+static const uint8_t MAX_TRIES = 3;
+
+/** This try to collect `send` came to nothing; the last one ends it. */
+inline OtaRecord try_failed(OtaRecord r, Reason reason) {
+  if (r.tries >= MAX_TRIES) return over(r, OtaState::FAILED, reason);
+  r.state = OtaState::NOT_YET;
+  r.reason = reason;
+  return r;
+}
+
 /** What the bootloader has noted about the running image. */
 enum class Image : uint8_t {
   SETTLED,  // accepted, or never on trial
@@ -236,9 +247,11 @@ enum class Start : uint8_t { NORMAL, TRIAL, GO_BACK };
 /**
  * Brings the record up to date at the start of an image, and says what to do.
  * `running`: this build. `woke`: this start is a wake from deep sleep, not a
- * reset. Save the record if it changed.
+ * reset. `switched`: the boot slot has been set to the other image since the
+ * last download began, so an open record's build has had its chance to run.
+ * Save the record if it changed.
  */
-inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke) {
+inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke, bool switched = true) {
   const bool same = strcmp(r.build, running) == 0;
   const bool open = r.state == OtaState::INSTALLING || r.state == OtaState::TRIAL;
   if (image == Image::TRIAL) {
@@ -260,6 +273,8 @@ inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke)
     r = accepted(r, r.reason == Reason::NONE ? Reason::CRASH : r.reason);
   } else if (open && same && r.reason == Reason::NONE) {
     r = accepted(r, Reason::NONE);  // the power went before that was noted
+  } else if (r.state == OtaState::INSTALLING && !same && !switched) {
+    r = try_failed(r, Reason::DOWNLOAD);  // the power went before it could be started
   } else if (open) {
     r = over(r, OtaState::WENT_BACK, r.reason == Reason::NONE ? Reason::CRASH : r.reason);
   } else if (r.state == OtaState::INSTALLED && !same) {
@@ -269,6 +284,108 @@ inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke)
     set_id(r.send, "");
   }
   return Start::NORMAL;
+}
+
+// ---------------------------------------------------------------- the app's notice
+
+/** The update the app is holding for this box, from cmd/firmware. Checked by make_notice(). */
+struct Notice {
+  char send[9] = {};   // the app's id for this update
+  char fw[9] = {};     // the build: first 8 hex of its ELF SHA-256
+  uint32_t size = 0;   // bytes
+  char md5[33] = {};
+  char code[33] = {};  // the file's address is <app>/api/firmware/<code>. A secret: never log it.
+
+  bool valid() const { return this->send[0] != '\0'; }
+};
+
+/** Copies exactly N - 1 hex digits, in lower case; false for anything else. */
+template<size_t N> bool copy_hex(char (&to)[N], const char *from) {
+  if (from == nullptr || strlen(from) != N - 1) return false;
+  for (size_t i = 0; i < N - 1; i++) {
+    const char c = from[i];
+    if (c >= 'A' && c <= 'F') {
+      to[i] = static_cast<char>(c - 'A' + 'a');
+    } else if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+      to[i] = c;
+    } else {
+      return false;
+    }
+  }
+  to[N - 1] = '\0';
+  return true;
+}
+
+/** The notice from its fields (null = missing), or an invalid one if any of them is not as agreed. */
+inline Notice make_notice(const char *send, const char *fw, uint32_t size, const char *md5, const char *code) {
+  Notice n;
+  n.size = size;
+  const bool ok =
+      size > 0 && copy_hex(n.send, send) && copy_hex(n.fw, fw) && copy_hex(n.md5, md5) && copy_hex(n.code, code);
+  return ok ? n : Notice{};
+}
+
+// ---------------------------------------------------------------- install it?
+
+static const float MIN_BATTERY_PCT = 25.0f, MIN_BATTERY_V = 3.6f;  // has to be above both
+
+struct BoxState {
+  bool on_trial;
+  bool updating;       // somebody is uploading a firmware
+  bool visit_open;     // or held open for the lid
+  int visits_waiting;  // not confirmed by the broker
+  bool near_empty;     // the scale works, is still, and reads what the empty box does
+  float battery_pct, battery_v;  // NAN = the gauge doesn't answer
+};
+
+struct History {
+  const OtaRecord &record;
+  const char *running;  // this build
+  uint32_t slot;        // bytes an app may take
+  Reason this_wake;     // why this send's try on this wake came to nothing; NONE = not tried yet
+};
+
+enum class Action : uint8_t { IGNORE, NOT_YET, INSTALL };
+
+struct Decision {
+  Action action;
+  OtaState result;  // to report for the notice's send; NONE = nothing to say yet
+  Reason reason;
+  bool operator==(const Decision &o) const {
+    return this->action == o.action && this->result == o.result && this->reason == o.reason;
+  }
+};
+
+inline Decision decide(const Notice &n, const BoxState &box, const History &h) {
+  const OtaRecord &r = h.record;
+  if (!n.valid() || n.size > h.slot) return {Action::IGNORE, OtaState::NONE, Reason::NONE};
+  if (strcmp(n.fw, h.running) == 0) {
+    // On trial, whether it stays is still open.
+    if (box.on_trial) return {Action::IGNORE, OtaState::NONE, Reason::NONE};
+    const bool ours = r.over_state == OtaState::INSTALLED && strcmp(n.send, r.over_send) == 0;
+    return {Action::IGNORE, OtaState::INSTALLED, ours ? r.over_reason : Reason::NONE};
+  }
+  // The notice stays on the broker until the app has read how it ended.
+  if (strcmp(n.send, r.over_send) == 0) return {Action::IGNORE, r.over_state, r.over_reason};
+  if (box.on_trial || box.updating || box.visit_open || box.visits_waiting > 0 || !box.near_empty)
+    return {Action::NOT_YET, OtaState::NOT_YET, Reason::BUSY};
+  if (!(box.battery_pct > MIN_BATTERY_PCT && box.battery_v > MIN_BATTERY_V))
+    return {Action::NOT_YET, OtaState::NOT_YET, Reason::BATTERY};
+  if (h.this_wake != Reason::NONE) return {Action::NOT_YET, OtaState::NOT_YET, h.this_wake};
+  return {Action::INSTALL, OtaState::NONE, Reason::NONE};
+}
+
+/**
+ * The record for a try that is about to start: counted, and noted as failed
+ * already. If the power goes or the box crashes during the download, that is
+ * what the next start finds, and it is right.
+ */
+inline OtaRecord try_started(OtaRecord r, const Notice &n) {
+  if (strcmp(r.send, n.send) != 0) r.tries = 0;
+  if (r.tries < MAX_TRIES) r.tries++;
+  set_id(r.send, n.send);
+  set_id(r.build, n.fw);
+  return try_failed(r, Reason::DOWNLOAD);
 }
 
 }  // namespace box2

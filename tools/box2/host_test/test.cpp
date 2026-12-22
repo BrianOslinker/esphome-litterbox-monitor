@@ -362,6 +362,16 @@ static void test_ota_record() {
   r.reason = Reason::SCALE;
   assert(on_start(r, "11111111", Image::TRIAL, false) == Start::TRIAL && is(r, nullptr, nullptr, nullptr));
   assert(!strcmp(r.over_send, SEND) && r.over_state == OtaState::INSTALLED && r.over_reason == Reason::SCALE);
+  // The power went after the download, before the boot slot was switched: the
+  // new build never ran, so that is a failed try and not "went back".
+  r = before;
+  r.tries = 1;
+  assert(on_start(r, OLD, Image::SETTLED, false, false) == Start::NORMAL && is(r, SEND, "not_yet", "download"));
+  assert(r.tries == 1 && r.over_send[0] == '\0');
+  r = before;
+  r.tries = 3;
+  assert(on_start(r, OLD, Image::SETTLED, false, false) == Start::NORMAL && is(r, SEND, "failed", "download"));
+  assert(!strcmp(r.over_send, SEND) && r.over_state == OtaState::FAILED);
 
   // A second start on trial: the bootloader should have gone back by itself, so
   // it is one that can't. Do it from here.
@@ -459,6 +469,137 @@ static void test_ota_record() {
   // An id that is too long is cut, never overrun.
   assert(strlen(installing(blank, "0123456789abcdef", NEW).send) == sizeof(blank.send) - 1);
   printf("ota record ok\n");
+}
+
+// Collecting an update from the app.
+static void test_notice() {
+  using namespace box2;
+  static const char *const CODE = "00112233445566778899aabbccddeeff", *const MD5 = "FFeeddccbbaa99887766554433221100";
+  Notice n = make_notice("9f2c41aa", "7BE20312", 1102544, MD5, CODE);
+  assert(n.valid() && !strcmp(n.send, "9f2c41aa") && !strcmp(n.fw, "7be20312") && n.size == 1102544);
+  assert(!strcmp(n.md5, "ffeeddccbbaa99887766554433221100") && !strcmp(n.code, CODE));
+  assert(!Notice{}.valid());
+  assert(!make_notice(nullptr, nullptr, 0, nullptr, nullptr).valid());
+  for (const char *bad : {"", "9f2c41a", "9f2c41aab", "9f2c41ag", "9f2c\"1aa"}) {
+    assert(!make_notice(bad, "7be20312", 1, MD5, CODE).valid());
+    assert(!make_notice("9f2c41aa", bad, 1, MD5, CODE).valid());
+  }
+  for (const char *bad : {"", "../../../../etc/passwd/aaaaaaaaaa", "00112233445566778899aabbccddeef",
+                          "00112233445566778899aabbccddeeff0", "00112233445566778899aabbccddeef?"}) {
+    assert(!make_notice("9f2c41aa", "7be20312", 1, bad, CODE).valid());
+    assert(!make_notice("9f2c41aa", "7be20312", 1, MD5, bad).valid());
+  }
+  assert(!make_notice("9f2c41aa", "7be20312", 0, MD5, CODE).valid());
+  printf("notice ok\n");
+}
+
+static void test_decide() {
+  using namespace box2;
+  static const char *const OLD = "a41c9e00", *const NEW = "7be20312", *const SEND = "9f2c41aa", *const AGAIN = "0badcafe";
+  static const char *const HEX32 = "00112233445566778899aabbccddeeff";
+  static const uint32_t SLOT = 2031616;
+  const Notice n = make_notice(SEND, NEW, 1102544, HEX32, HEX32);
+  const Notice again = make_notice(AGAIN, NEW, 1102544, HEX32, HEX32);
+  BoxState ok{};
+  ok.near_empty = true;
+  ok.battery_pct = 25.1f;
+  ok.battery_v = 3.61f;
+  OtaRecord blank{};
+  auto look = [&](const Notice &notice, const BoxState &box, const OtaRecord &r, const char *running = nullptr,
+                  Reason this_wake = Reason::NONE) {
+    return decide(notice, box, History{r, running ? running : OLD, SLOT, this_wake});
+  };
+  const Decision install{Action::INSTALL, OtaState::NONE, Reason::NONE};
+  auto not_yet = [](Reason why) { return Decision{Action::NOT_YET, OtaState::NOT_YET, why}; };
+  auto ignore = [](OtaState s, Reason why) { return Decision{Action::IGNORE, s, why}; };
+  assert(look(n, ok, blank) == install);
+
+  // Malformed, empty, or too big for the slot.
+  assert(look(Notice{}, ok, blank) == ignore(OtaState::NONE, Reason::NONE));
+  Notice big = n;
+  big.size = SLOT;
+  assert(look(big, ok, blank) == install);
+  big.size++;
+  assert(look(big, ok, blank) == ignore(OtaState::NONE, Reason::NONE));
+
+  // Busy. Each on its own, and before the battery.
+  for (int i = 0; i < 4; i++) {
+    BoxState b = ok;
+    b.battery_pct = NAN;
+    if (i == 0) b.visit_open = true;
+    if (i == 1) b.visits_waiting = 1;
+    if (i == 2) b.near_empty = false;
+    if (i == 3) b.updating = true;
+    assert(look(n, b, blank) == not_yet(Reason::BUSY));
+  }
+  // Battery: above 25 % and above 3.6 V, with a working gauge.
+  for (auto [pct, v] : {std::pair{25.0f, 3.9f}, {80.0f, 3.60f}, {NAN, 3.9f}, {80.0f, NAN}, {NAN, NAN}, {0.0f, 0.0f}}) {
+    BoxState b = ok;
+    b.battery_pct = pct;
+    b.battery_v = v;
+    assert(look(n, b, blank) == not_yet(Reason::BATTERY));
+  }
+
+  // Already running it, whatever else is going on.
+  BoxState busy{};
+  assert(look(n, busy, blank, NEW) == ignore(OtaState::INSTALLED, Reason::NONE));
+  // ... with the reason, if it only stayed because there was nothing to go back to.
+  OtaRecord stayed = accepted(installing(blank, SEND, NEW), Reason::SCALE);
+  assert(look(n, ok, stayed, NEW) == ignore(OtaState::INSTALLED, Reason::SCALE));
+  // ... but on trial that isn't settled yet: no result.
+  BoxState trial = ok;
+  trial.on_trial = true;
+  assert(look(n, trial, installing(blank, SEND, NEW), NEW) == ignore(OtaState::NONE, Reason::NONE));
+  assert(look(again, trial, blank) == not_yet(Reason::BUSY));
+
+  // It went back: never again under this send, also after a power cut (the
+  // record is what flash holds). Under a new send, yes.
+  OtaRecord r = installing(blank, SEND, NEW);
+  r.state = OtaState::TRIAL;
+  r.reason = Reason::BROKER;
+  on_start(r, OLD, Image::SETTLED, false);
+  RecordBlob flash;
+  flash.put(r);
+  assert(look(n, ok, flash.get()) == ignore(OtaState::WENT_BACK, Reason::BROKER));
+  assert(look(again, ok, flash.get()) == install);
+  // Still so after another build was uploaded by hand, and after USB.
+  on_start(r, "11111111", Image::TRIAL, false);
+  assert(look(n, ok, r, "11111111") == ignore(OtaState::WENT_BACK, Reason::BROKER));
+  // Installed, then replaced by hand: the old notice doesn't undo that.
+  OtaRecord done = accepted(installing(blank, SEND, NEW), Reason::NONE);
+  on_start(done, OLD, Image::SETTLED, false);
+  assert(look(n, ok, done) == ignore(OtaState::INSTALLED, Reason::NONE));
+
+  // Three tries. The record is written before each as if it had failed already,
+  // so a crash or power cut during the download needs nothing more.
+  r = blank;
+  r.set_calibrated(true);
+  for (int i = 1; i <= 3; i++) {
+    assert(look(n, ok, r) == install);
+    r = try_started(r, n);
+    assert(r.tries == i && !strcmp(r.send, SEND) && !strcmp(r.build, NEW) && r.was_calibrated());
+    if (i < 3) {
+      assert(r.state == OtaState::NOT_YET && r.reason == Reason::DOWNLOAD);
+      // One a wake; what is in the way now comes first.
+      assert(look(n, ok, r, OLD, Reason::DOWNLOAD) == not_yet(Reason::DOWNLOAD));
+      assert(look(n, busy, r, OLD, Reason::DOWNLOAD) == not_yet(Reason::BUSY));
+      OtaRecord cut = r;
+      assert(on_start(cut, OLD, Image::SETTLED, false) == Start::NORMAL && cut == r);
+    }
+    r = try_failed(r, i == 3 ? Reason::CHECKSUM : Reason::DOWNLOAD);
+  }
+  assert(r.state == OtaState::FAILED && look(n, ok, r) == ignore(OtaState::FAILED, Reason::CHECKSUM));
+  assert(look(n, busy, r) == ignore(OtaState::FAILED, Reason::CHECKSUM));
+  OtaRecord later = r;
+  assert(on_start(later, OLD, Image::SETTLED, false) == Start::NORMAL && later == r);
+  // A new send starts counting again, and the third try can still succeed.
+  assert(look(again, ok, r) == install && try_started(r, again).tries == 1);
+  OtaRecord third = try_started(try_started(try_started(blank, n), n), n);
+  assert(third.state == OtaState::FAILED);
+  third = installing(third, SEND, NEW);
+  assert(on_start(third, NEW, Image::TRIAL, false) == Start::TRIAL);
+  assert(accepted(third, Reason::NONE).over_state == OtaState::INSTALLED);
+  printf("decide ok\n");
 }
 
 // On trial the box never sleeps: not from an idle check, and may_sleep(), which
@@ -559,6 +700,8 @@ int main() {
   test_ship_grace();
   test_self_test();
   test_ota_record();
+  test_notice();
+  test_decide();
   test_no_sleep_on_trial();
   printf("ALL OK\n");
 }
