@@ -547,10 +547,13 @@ inline void before_sleep(const Settings &set, float warm_g) {
   s.st.full_awake_ms += (esp_timer_get_time() - b.entry_us) / 1000;
 }
 
-/** Milliseconds that keep counting through deep sleep (RTC timer); restart at power-on. */
-inline uint32_t now_ms() {
-  return static_cast<uint32_t>(rtc_time_slowclk_to_us(rtc_time_get(), esp_clk_slowclk_cal_get()) / 1000ULL);
-}
+/**
+ * Milliseconds that keep counting through deep sleep; restart at power-on.
+ * ESP-IDF's sum, not the RTC ticks times today's calibration: each boot measures
+ * the slow clock again, and that would shift everything counted so far. An
+ * update may still start it again (the sum lies in RTC memory).
+ */
+inline uint32_t now_ms() { return static_cast<uint32_t>(esp_clk_rtc_time() / 1000ULL); }
 
 // ---------------------------------------------------------------- staying up to send
 
@@ -639,6 +642,37 @@ class RestTimer {
   uint32_t since_ms_ = 0;
   bool running_ = false;
 };
+
+// ---------------------------------------------------------------- the last look before sleeping
+
+/**
+ * The battery guard. An open visit may go on for longer, but not for ever:
+ * something left on the scale can look like one. Once it has ended it gets its
+ * time to be sent (`grace_over`, ShipGrace).
+ */
+inline bool awake_too_long(uint32_t awake_ms, bool visit_open, bool grace_over, uint32_t limit_ms,
+                           uint32_t visit_limit_ms) {
+  if (awake_ms > visit_limit_ms) return true;
+  return awake_ms > limit_ms && !visit_open && grace_over;
+}
+
+/** Between deciding to sleep and sleeping, the last messages go out. What has happened meanwhile? */
+struct LastLook {
+  bool forced;           // the battery guard: sleep whatever is on the scale
+  bool visit_was_open;   // when it was decided
+  bool visit_open;       // now
+  bool answers;          // there is a usable reading now
+  float from_g, now_g;   // absolute level, then and now
+};
+
+enum class StayUp : uint8_t { NO, VISIT, MOVED };
+
+inline StayUp last_look(const LastLook &l, float near_g) {
+  if (l.forced) return StayUp::NO;
+  if (l.visit_open && !l.visit_was_open) return StayUp::VISIT;
+  if (l.answers && fabsf(l.now_g - l.from_g) >= near_g) return StayUp::MOVED;  // false for NAN
+  return StayUp::NO;
+}
 
 // ---------------------------------------------------------------- MQTT stats
 
@@ -928,6 +962,22 @@ inline bool trace_sample(float g, int dur_s) {
            ref, s.last_check_g - ref, at(0), at(1), at(5), at(10), at(20), at(45), at(60), at(90), s.cold_off_g);
   ESP_LOGI(TAG, "Warm-up trace: %s", t.report);
   t.done = true;
+  return true;
+}
+
+/**
+ * Only readings end the trace, and a cell that stops answering stops those.
+ * true once, when it is long overdue; the reason is in trace().report.
+ */
+inline bool trace_gave_up(int dur_s) {
+  static const int SLACK_S = 30;
+  Trace &t = trace();
+  Boot &b = boot();
+  if (b.mode != Mode::WARMUP_TRACE || t.done) return false;
+  if ((esp_timer_get_time() - b.powerup_us) / 1000000 < dur_s + SLACK_S) return false;
+  t.done = true;
+  snprintf(t.report, sizeof(t.report), "Gave up: no usable readings for the last part. Check the cells");
+  ESP_LOGI(TAG, "Warm-up trace: %s", t.report);
   return true;
 }
 

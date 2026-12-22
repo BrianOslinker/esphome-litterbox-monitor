@@ -179,6 +179,9 @@ substitutions:
   idle_near_tare_g: "50"
   # A wake that woke for a change stays up at most this long (battery guard).
   max_awake_min: "30"
+  # The same with a visit open: a cat may take its time, but something left on
+  # the scale can look like one.
+  max_visit_min: "120"
   # Visit records or stats still to send: keep Wi-Fi up this long at most,
   # from boot or from the last visit's end if later.
   ship_grace_s: "60"
@@ -195,6 +198,13 @@ substitutions:
 
 globals:
   ## Box 2
+  # box2_sleep: what it decided on. The absolute level (g), and whether a visit was open.
+  - id: sleep_from_g
+    type: float
+    initial_value: "NAN"
+  - id: sleep_visit_open
+    type: bool
+    initial_value: "false"
   # The retained cmd/maintenance topic says "on": stay up.
   - id: maintenance_hold
     type: bool
@@ -1822,6 +1832,11 @@ interval:
           using box2::Mode;
           Mode mode = box2::boot().mode;
           uint32_t now = millis();
+          if (box2::trace_gave_up(${warmup_trace_s})) {
+            id(warmup_report).publish_state(box2::trace().report);
+            id(box2_enter_maintenance).execute();
+            return;
+          }
           float coef = id(calibration_coefficient);
           bool calibrated = coef != 1.0f && coef != 0.0f && std::isfinite(coef);
           float tared = id(weight_value).state;
@@ -1889,7 +1904,9 @@ interval:
             case Mode::VISIT:
             case Mode::HEARTBEAT:
               if (!id(maintenance_hold) && idle_long && network_done) why = "idle";
-              else if (now > ${max_awake_min} * 60000UL) why = "awake too long";
+              else if (box2::awake_too_long(now, visit_open, grace_over, ${max_awake_min} * 60000UL,
+                                            ${max_visit_min} * 60000UL))
+                why = "awake too long";
               break;
             case Mode::MAINTENANCE:
               if (maintenance_over && idle_long) why = "maintenance time over";
@@ -2036,12 +2053,18 @@ script:
       reason: string
     then:
       # Nothing puts a new firmware to sleep before it has passed its test:
-      # not Sleep Now, not Max Awake, not the end of maintenance.
+      # not Sleep Now, not Max Awake, not the end of maintenance. Nor while one
+      # is being uploaded: the web server takes it in beside the main loop.
       - if:
           condition:
-            lambda: 'return box2::may_sleep();'
+            lambda: 'return box2::may_sleep() && !ota::UpdateLock::any_held();'
           then:
             - lambda: !lambda |-
+                // Where the box stands now (warm-up corrected): what the next
+                // checks learn the cold offset against. Taken here, so that a
+                // cat stepping on from now on is a change to them.
+                id(sleep_from_g) = (id(tare_value) + id(auto_tare_value) + id(weight_value).state) * 1000.0f;
+                id(sleep_visit_open) = id(event_open) || id(end_held) || id(suppress_visit);
                 ESP_LOGI("box2", "Going to sleep (%s) after %.1f s awake", reason.c_str(), millis() / 1000.0f);
                 if (id(mqtt_client).is_connected()) {
                   // Again, now that the battery has been read.
@@ -2050,6 +2073,24 @@ script:
                 }
             - delay: 300ms
             - lambda: !lambda |-
+                // One last look: did anything come up while the messages went out?
+                auto *cells = id(hx711_analog_value);
+                float now_g = (cells->state - id(calibration_tare)) / id(calibration_coefficient) * 1000.0f;
+                bool answers = box2::calibrated(id(calibration_coefficient)) && cells->missing_mask() == 0 &&
+                               box2::in_scale_range(now_g);
+                bool visit_open = id(event_open) || id(end_held) || id(suppress_visit);
+                box2::StayUp up = box2::last_look({reason == "awake too long", id(sleep_visit_open), visit_open, answers,
+                                                   id(sleep_from_g), now_g - box2::warmup_correction_g()},
+                                                  ${idle_near_tare_g});
+                // From here on no upload can start; one that just did has the lock.
+                static ota::UpdateLock lock;
+                if (up != box2::StayUp::NO || !lock.try_acquire()) {
+                  ESP_LOGI("box2", "Staying awake after all: %s", up == box2::StayUp::VISIT   ? "a visit began"
+                                                                  : up == box2::StayUp::MOVED ? "the scale moved"
+                                                                                              : "an upload began");
+                  if (id(mqtt_client).is_connected()) id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
+                  return;
+                }
                 box2::Settings set{};
                 set.cal_tare = id(calibration_tare);
                 set.cal_coef = id(calibration_coefficient);
@@ -2063,18 +2104,17 @@ script:
                 set.sps80 = id(check_80sps).state;
                 set.warmup_correction = id(warmup_correction).state;
                 for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
-                // Where the box stands now (warm-up corrected): what the next
-                // checks learn the cold offset against.
-                float warm_g = (id(tare_value) + id(auto_tare_value) + id(weight_value).state) * 1000.0f;
-                box2::before_sleep(set, warm_g);
+                box2::before_sleep(set, id(sleep_from_g));
                 App.run_safe_shutdown_hooks();
                 box2::enter_sleep(set.interval_ms);
           else:
-            # Once per trial: the sleep check asks again every second.
+            # Not every time: the sleep check asks again every second.
             - lambda: |-
-                static bool said = false;
-                if (!said) ESP_LOGI("box2", "Not going to sleep (%s): new firmware on trial", reason.c_str());
-                said = true;
+                static uint32_t said_ms = 0;
+                if (said_ms != 0 && millis() - said_ms < 60000) return;
+                said_ms = millis() | 1;
+                ESP_LOGI("box2", "Not going to sleep (%s): %s", reason.c_str(),
+                         box2::may_sleep() ? "an update is coming in" : "new firmware on trial");
 
   # Bench: one reading of the warm-up trace (kg, absolute, uncorrected).
   - id: warmup_trace_sample

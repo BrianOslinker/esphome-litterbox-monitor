@@ -27,7 +27,17 @@ extern float g_seq[8]; extern int g_seq_n, g_seq_i; extern bool g_dead;
 extern int g_cause; extern jmp_buf g_sleep_jmp; extern uint64_t g_sleep_us;
 inline int64_t esp_timer_get_time() { return g_now_us; }
 inline uint64_t rtc_time_get() { return (uint64_t) (g_now_us / 7); }  // ~150 kHz-ish tick
-inline uint32_t esp_clk_slowclk_cal_get() { return 7; }
+// The slow clock is measured again at every boot. ESP-IDF's own time adds up what
+// has passed at each calibration (esp_clk.c, esp_rtc_get_time_us()).
+extern uint32_t g_cal; extern uint64_t g_rtc_us, g_rtc_ticks;
+inline uint32_t esp_clk_slowclk_cal_get() { return g_cal; }
+inline uint64_t esp_clk_rtc_time() {
+  const uint64_t ticks = rtc_time_get();
+  g_rtc_us += (ticks - g_rtc_ticks) * g_cal;
+  g_rtc_ticks = ticks;
+  return g_rtc_us;
+}
+inline void recalibrate(uint32_t cal) { esp_clk_rtc_time(); g_cal = cal; }
 inline uint64_t rtc_time_slowclk_to_us(uint64_t t, uint32_t cal) { return t * cal; }
 inline uint64_t rtc_time_us_to_slowclk(uint64_t us, uint32_t cal) { return us / cal; }
 // Four fake HX711s: DOUT on GPIO 1, 3, 7, 8, shared PD_SCK on GPIO 2. Each
