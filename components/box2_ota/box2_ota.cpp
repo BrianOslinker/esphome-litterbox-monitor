@@ -87,13 +87,17 @@ void Box2Ota::start() {
   // though not if this image dies before it gets here.
   const esp_ota_img_states_t state = image_state();
   const bool trial = state == ESP_OTA_IMG_PENDING_VERIFY || state == ESP_OTA_IMG_NEW;
+  const bool aborted = state == ESP_OTA_IMG_ABORTED || state == ESP_OTA_IMG_INVALID;
+  const box2::Image image = trial     ? box2::Image::TRIAL
+                            : aborted ? box2::Image::ABORTED
+                                      : box2::Image::SETTLED;
   set_rtc_watchdog(trial ? BACKSTOP_MS : 0);
   box2::on_trial() = trial;
   s_rtc_on_trial = trial;
 
   this->load_();
   box2::OtaRecord r = this->record_;
-  const box2::Start next = box2::on_start(r, box2::running_build(), trial, woke);
+  const box2::Start next = box2::on_start(r, box2::running_build(), image, woke);
   this->save(r);
   if (!trial) return;
 

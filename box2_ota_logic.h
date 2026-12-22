@@ -165,17 +165,24 @@ inline OtaRecord accepted(OtaRecord r, Reason reason) {
   return r;
 }
 
+/** What the bootloader has noted about the running image. */
+enum class Image : uint8_t {
+  SETTLED,  // accepted, or never on trial
+  TRIAL,
+  ABORTED,  // failed its trial, and runs again because the other slot has nothing that boots
+};
+
 enum class Start : uint8_t { NORMAL, TRIAL, GO_BACK };
 
 /**
  * Brings the record up to date at the start of an image, and says what to do.
- * `running`: this build. `trial`: the bootloader has it on trial. `woke`: this
- * start is a wake from deep sleep, not a reset. Save the record if it changed.
+ * `running`: this build. `woke`: this start is a wake from deep sleep, not a
+ * reset. Save the record if it changed.
  */
-inline Start on_start(OtaRecord &r, const char *running, bool trial, bool woke) {
+inline Start on_start(OtaRecord &r, const char *running, Image image, bool woke) {
   const bool same = strcmp(r.build, running) == 0;
   const bool open = r.state == OtaState::INSTALLING || r.state == OtaState::TRIAL;
-  if (trial) {
+  if (image == Image::TRIAL) {
     if (r.state == OtaState::TRIAL && same) {
       if (woke) return Start::TRIAL;
       // Any reset on trial should have brought the old image back. This box's
@@ -188,7 +195,9 @@ inline Start on_start(OtaRecord &r, const char *running, bool trial, bool woke) 
     r.state = OtaState::TRIAL;
     return Start::TRIAL;
   }
-  if (open && same && r.reason == Reason::NONE) {
+  if (open && same && image == Image::ABORTED) {
+    r = accepted(r, r.reason == Reason::NONE ? Reason::CRASH : r.reason);
+  } else if (open && same && r.reason == Reason::NONE) {
     r = accepted(r, Reason::NONE);  // the power went before that was noted
   } else if (open) {
     r.state = OtaState::WENT_BACK;
