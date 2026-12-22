@@ -225,9 +225,11 @@ void Box2Ota::deadline_task(void *self) {
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(250));
     if (that->decided_) break;
+    // Read once: the main loop may pass a test between the verdict and the reason.
+    const box2::SelfTest results = that->results_();
     // ACCEPT is the main loop's to carry out.
-    if (box2::judge(that->results_(), since_start_ms()) != box2::Verdict::GO_BACK) continue;
-    if (!that->decided_.exchange(true)) that->go_back_(box2::first_missing(that->results_()));
+    if (box2::judge(results, since_start_ms()) != box2::Verdict::GO_BACK) continue;
+    if (!that->decided_.exchange(true)) that->go_back_(box2::first_missing(results));
     break;
   }
   vTaskDelete(nullptr);
