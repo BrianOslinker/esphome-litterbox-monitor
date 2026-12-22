@@ -325,6 +325,20 @@ inline Notice make_notice(const char *send, const char *fw, uint32_t size, const
   return ok ? n : Notice{};
 }
 
+enum class Held : uint8_t { YES, NO, UNKNOWN };
+
+/**
+ * Is the notice we go by still on the broker? The broker sends it again on every
+ * connection, ahead of the echo of a token published after subscribing. `seen`
+ * and `echo_heard` are about this connection; while there is none, or no echo
+ * has come, the notice may have been withdrawn without our knowing.
+ */
+inline Held still_held(bool connected, bool seen, bool echo_heard) {
+  if (!connected) return Held::UNKNOWN;
+  if (seen) return Held::YES;
+  return echo_heard ? Held::NO : Held::UNKNOWN;
+}
+
 // ---------------------------------------------------------------- install it?
 
 static const float MIN_BATTERY_PCT = 25.0f, MIN_BATTERY_V = 3.6f;  // has to be above both

@@ -49,6 +49,8 @@ static const uint32_t RETRY_MS = 1000;
 static const uint32_t CALIBRATION_EVERY_MS = 1000;
 static const uint32_t ECHO_TIMEOUT_MS = 15000;
 static const uint32_t NOTICE_WAIT_MS = 2000;
+// A finished download waits this long for word that the update is still wanted.
+static const uint32_t SETTLE_LIMIT_MS = 30000;
 // How long after the deadline the RTC watchdog resets the chip: going back
 // first checks the other image and writes to flash, a second or two.
 static const uint32_t BACKSTOP_MS = box2::SELF_TEST_LIMIT_MS + 30000;
@@ -348,23 +350,46 @@ void Box2Ota::end_trial_(box2::Reason reason) {
 
 void Box2Ota::connected() {
   // A retained notice comes again with every connection; one that doesn't is
-  // gone. A download goes on meanwhile: a lost connection doesn't withdraw it.
+  // gone. A download goes on meanwhile, until the echo tells (check_held_()).
   if (!this->download_.active()) this->notice(nullptr, 0);
+  this->notice_seen_ = false;
   // On trial nothing sleeps or installs, and the echo is the self-test's.
   if (box2::on_trial()) return;
+  this->ask_for_echo_();
+  this->notice_waiting_ = true;
+}
+
+void Box2Ota::ask_for_echo_() {
   char token[box2::Echo::TOKEN_LEN + 1];
   s_echo.begin(box2::mqtt_link().id(), esp_random(), millis(), NOTICE_WAIT_MS, token);
-  this->notice_waiting_ = true;
   if (box2::echo_sender()) box2::echo_sender()(token);
 }
 
+/** For a download under way: is its notice still there? Asks again until it knows; drops the download if not. */
+box2::Held Box2Ota::check_held_() {
+  const uint32_t link = box2::mqtt_link().id();
+  const box2::Echo::Result echo = s_echo.poll(link, millis());
+  const box2::Held held = box2::still_held(link != 0, this->notice_seen_, echo == box2::Echo::Result::HEARD);
+  if (held == box2::Held::NO) {
+    this->notice(nullptr, 0);
+  } else if (held == box2::Held::UNKNOWN && link != 0 && echo == box2::Echo::Result::FAILED) {
+    this->ask_for_echo_();
+  }
+  return held;
+}
+
 bool Box2Ota::notice_settled() {
-  if (this->notice_waiting_ && s_echo.poll(box2::mqtt_link().id(), millis()) != box2::Echo::Result::WAITING)
-    this->notice_waiting_ = false;
-  return !this->notice_waiting_;
+  if (!this->notice_waiting_) return true;
+  const box2::Echo::Result echo = s_echo.poll(box2::mqtt_link().id(), millis());
+  if (echo == box2::Echo::Result::WAITING) return false;
+  this->notice_waiting_ = false;
+  // One kept for a download that has failed since.
+  if (echo == box2::Echo::Result::HEARD && !this->notice_seen_) this->notice(nullptr, 0);
+  return true;
 }
 
 void Box2Ota::notice(const char *data, size_t len) {
+  this->notice_seen_ = true;
   box2::Notice n;
   if (len != 0) {
     json::parse_json(reinterpret_cast<const uint8_t *>(data), len, [&n](JsonObject root) {
@@ -420,8 +445,20 @@ bool Box2Ota::collect(const box2::BoxState &box, bool may_start) {
     if (box.visit_open || !box.near_empty) {
       ESP_LOGI(TAG, "Something is on the scale: leaving the download for the next wake");
       this->drop_download_();
-    } else if (this->download_.complete()) {
-      this->install_();  // returns only if that failed
+    } else {
+      const box2::Held held = this->check_held_();
+      if (held == box2::Held::YES && this->download_.complete()) {
+        this->install_();  // returns only if that failed
+      } else if (held == box2::Held::UNKNOWN && this->download_.complete()) {
+        if (this->unsettled_since_ms_ == 0) {
+          this->unsettled_since_ms_ = millis() | 1;
+        } else if (millis() - this->unsettled_since_ms_ >= SETTLE_LIMIT_MS) {
+          ESP_LOGW(TAG, "Can't tell if the update is still wanted: leaving it for the next wake");
+          this->drop_download_();
+        }
+      } else {
+        this->unsettled_since_ms_ = 0;
+      }
     }
   } else if (!this->notice_settled()) {
     return false;
@@ -451,6 +488,7 @@ void Box2Ota::start_download_() {
   std::string url = this->app_url_;
   url += "/api/firmware/";
   url += this->notice_.code;
+  this->unsettled_since_ms_ = 0;
   this->download_.start(this->http_, std::move(url), this->notice_.size);
   this->enable_loop();
 }

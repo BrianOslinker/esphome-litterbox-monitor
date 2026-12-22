@@ -639,6 +639,21 @@ static void test_decide() {
 
 // On trial the box never sleeps: not from an idle check, and may_sleep(), which
 // box2_sleep asks whatever it was called for, says no.
+// Is the notice a download began with still on the broker?
+static void test_still_held() {
+  using namespace box2;
+  // still_held(connected, came again on this connection, echo heard)
+  assert(still_held(true, true, false) == Held::YES && still_held(true, true, true) == Held::YES);
+  // The echo came and the notice didn't: withdrawn while the box was away.
+  assert(still_held(true, false, true) == Held::NO);
+  // No echo yet, or none at all, proves nothing.
+  assert(still_held(true, false, false) == Held::UNKNOWN);
+  // Nor does anything heard before the connection went.
+  for (bool seen : {false, true})
+    for (bool heard : {false, true}) assert(still_held(false, seen, heard) == Held::UNKNOWN);
+  printf("still held ok\n");
+}
+
 static void test_no_sleep_on_trial() {
   sleep_from_firmware(5010);
   assert(box2::may_sleep());
@@ -738,6 +753,7 @@ int main() {
   test_ota_record();
   test_notice();
   test_decide();
+  test_still_held();
   test_no_sleep_on_trial();
   printf("ALL OK\n");
 }
