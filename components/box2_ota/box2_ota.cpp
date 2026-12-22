@@ -102,10 +102,7 @@ void Box2Ota::start() {
   this->store_(r);
   if (!trial) return;
 
-  // An upload would overwrite the image we may have to go back to, and ESPHome
-  // accepts the running one, tested or not, when it starts. Its uploads all
-  // take this lock first and are refused as "busy" until the trial is over.
-  if (!this->update_lock_.try_acquire()) ESP_LOGE(TAG, "Could not block uploads during the trial");
+  this->update_lock_.try_acquire();  // see block_uploads_()
   ESP_LOGW(TAG, "New firmware %s on trial: Wi-Fi, broker and scale have to work within %" PRIu32 " s",
            box2::running_build(), box2::SELF_TEST_LIMIT_MS / 1000);
   if (state == ESP_OTA_IMG_NEW)
@@ -182,10 +179,12 @@ void Box2Ota::note_calibration_() {
 
 void Box2Ota::loop() {
   if (this->announce_.exchange(false)) {
+    this->update_lock_.release();
     this->accepted_trigger_.trigger();
     this->disable_loop();
     return;
   }
+  if (!this->decided_) this->block_uploads_();
   const uint32_t now = millis();
   if (this->decided_ || now - this->last_test_ms_ < TEST_EVERY_MS) return;
   this->last_test_ms_ = now;
@@ -205,6 +204,21 @@ void Box2Ota::loop() {
   }
   ESP_LOGI(TAG, "New firmware %s accepted after %.1f s", box2::running_build(), since_start_ms() / 1000.0f);
   this->end_trial_(box2::Reason::NONE);
+}
+
+/**
+ * An upload would overwrite the image we may have to go back to, and ESPHome
+ * accepts the running one, tested or not, when it starts. Its uploads all take
+ * this lock first and are refused as "busy" while we hold it. Not while the
+ * fallback hotspot is up: ESPHome then stops trying the Wi-Fi network for as
+ * long as the lock is held, so the test could never pass.
+ */
+void Box2Ota::block_uploads_() {
+  if (wifi::global_wifi_component->is_ap_active()) {
+    this->update_lock_.release();
+  } else {
+    this->update_lock_.try_acquire();
+  }
 }
 
 void Box2Ota::test_wifi_() {
@@ -272,6 +286,14 @@ void Box2Ota::deadline_task(void *self) {
 
 /** Restarts into the previous image. Returns only if this one has to stay. */
 void Box2Ota::go_back_(box2::Reason reason) {
+  if (image_state() == ESP_OTA_IMG_VALID) {
+    // Somebody is uploading over the hotspot: ESPHome has accepted this image,
+    // and the one we would go back to is being overwritten.
+    ESP_LOGE(TAG, "New firmware %s failed (%s), but an upload is replacing the old one: staying",
+             box2::running_build(), box2::reason_str(reason));
+    this->end_trial_(reason);
+    return;
+  }
   ESP_LOGE(TAG, "New firmware %s failed (%s): going back", box2::running_build(), box2::reason_str(reason));
   box2::OtaRecord r = this->record_;
   r.reason = reason;
@@ -294,7 +316,6 @@ void Box2Ota::end_trial_(box2::Reason reason) {
   this->store_(box2::accepted(this->record_, reason));
   set_rtc_watchdog(0);
   s_rtc_on_trial = false;
-  this->update_lock_.release();
   this->announce_ = true;
   box2::on_trial() = false;
 }

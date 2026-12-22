@@ -58,6 +58,7 @@ class Box2Ota : public Component {
   void load_();
   bool store_(const box2::OtaRecord &record);
   void note_calibration_();
+  void block_uploads_();
   void test_wifi_();
   void test_broker_();
   void test_scale_();
@@ -75,7 +76,7 @@ class Box2Ota : public Component {
   box2::RecordBlob stored_;  // as it is in flash
   bool loaded_{false};
 
-  ota::UpdateLock update_lock_;  // held during the trial: no uploads
+  ota::UpdateLock update_lock_;  // held on trial: no uploads; main loop only
 
   // Set by the main loop, read by the deadline task.
   std::atomic<bool> wifi_ok_{false}, broker_ok_{false}, scale_ok_{false};

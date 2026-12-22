@@ -15,6 +15,8 @@ DEPENDENCIES = ["esp32", "mqtt", "ota", "wifi"]
 #   accepting a new image at once, and safe_mode is the only thing that accepts
 #   one later (besides ota_backend_esp_idf.cpp, when an upload starts: its
 #   begin() has to try the UpdateLock, which we hold on trial, before that)
+# - wifi_component.h, ota_hold_(): holding that lock stops Wi-Fi from
+#   reconnecting while the hotspot is up, and does nothing else
 # - esp32/__init__.py: turns undo off without safe mode, but leaves the
 #   sdkconfig option and the define to us; its name in the ESP-IDF it uses
 # - esp32/hal.cpp and __init__.py: the task watchdog watches the main loop and
