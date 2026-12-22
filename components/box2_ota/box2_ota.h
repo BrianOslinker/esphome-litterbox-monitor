@@ -107,6 +107,8 @@ class Box2Ota : public Component {
   void end_trial_(box2::Reason reason);
   static void deadline_task(void *self);
   box2::Decision decide_(box2::BoxState box) const;
+  void ask_for_echo_();
+  box2::Held check_held_();
   void start_download_();
   void drop_download_();
   void try_failed_(box2::Reason reason);
@@ -146,6 +148,8 @@ class Box2Ota : public Component {
   char tried_send_[9]{};  // the send that had its try on this wake ...
   box2::Reason tried_{box2::Reason::NONE};  // ... and what came of it
   bool notice_waiting_{false};
+  bool notice_seen_{false};         // on this connection
+  uint32_t unsettled_since_ms_{0};  // downloaded, but the notice may be gone; 0 = not so
 };
 
 }  // namespace esphome::box2_ota
