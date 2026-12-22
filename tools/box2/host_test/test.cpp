@@ -3,6 +3,7 @@ int64_t g_now_us; float g_weight_counts; int g_sck, g_bit;
 float g_seq[8]; int g_seq_n, g_seq_i; bool g_dead;
 int g_cause; jmp_buf g_sleep_jmp; uint64_t g_sleep_us;
 int g_state; uint32_t g_cdata[4]; int g_late_n;
+uint32_t g_cal = 7; uint64_t g_rtc_us, g_rtc_ticks;
 #include "box2_power.h"
 #include <cassert>
 #include <cfloat>
@@ -872,6 +873,96 @@ static void test_rest() {
   printf("rest ok\n");
 }
 
+static void test_clock() {
+  // A month in, the next boot measures the slow clock differently: only what
+  // passes from then on may count at the new rate.
+  const int64_t back = g_now_us;
+  g_now_us += 30LL * 86400 * 1000000;
+  const uint32_t before = box2::now_ms();
+  recalibrate(8);
+  assert(box2::now_ms() - before < 10);
+  g_now_us += 7000000;
+  const uint32_t passed = box2::now_ms() - before;
+  assert(passed >= 7990 && passed <= 8010);
+  recalibrate(7);
+  g_now_us = back;
+  g_rtc_ticks = rtc_time_get();
+  printf("clock ok\n");
+}
+static void test_last_look() {
+  using box2::StayUp;
+  // forced, visit open then / now, usable reading, level then / now
+  auto look = [](bool forced, bool was_open, bool open, bool answers, float from_g, float now_g) {
+    return box2::last_look({forced, was_open, open, answers, from_g, now_g}, 50);
+  };
+  assert(look(false, false, false, true, 5000, 5012) == StayUp::NO);
+  // A cat stepped on, or something was taken off, since it decided to sleep.
+  assert(look(false, false, false, true, 5000, 8200) == StayUp::MOVED);
+  assert(look(false, false, false, true, 5000, 4900) == StayUp::MOVED);
+  assert(look(false, false, true, true, 5000, 5012) == StayUp::VISIT);
+  // Dead cells must not keep it up, nor an unknown level.
+  assert(look(false, false, false, false, 5000, 400000) == StayUp::NO);
+  assert(look(false, false, false, true, NAN, 5000) == StayUp::NO);
+  // Sleep Now with a visit open: it was open already.
+  assert(look(false, true, true, true, 9000, 9010) == StayUp::NO);
+  // The battery guard is final: a restless cat would hold it off for ever.
+  assert(look(true, true, true, true, 9000, 9300) == StayUp::NO);
+  // What it stores is the level it decided on, so the first check sees the cat.
+  sleep_from_firmware(5000);
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  assert(run_boot(8200) == box2::Mode::VISIT);
+  printf("last look ok\n");
+}
+static void test_awake_limit() {
+  const uint32_t MIN = 60000, idle = 30 * MIN, visit = 120 * MIN;
+  assert(!box2::awake_too_long(30 * MIN, false, true, idle, visit));
+  assert(box2::awake_too_long(30 * MIN + 1, false, true, idle, visit));
+  // Not in the middle of a visit, nor before it has had its time to be sent.
+  assert(!box2::awake_too_long(31 * MIN, true, false, idle, visit));
+  assert(!box2::awake_too_long(31 * MIN, true, true, idle, visit));
+  assert(!box2::awake_too_long(31 * MIN, false, false, idle, visit));
+  // Something left on the scale must not empty the battery.
+  assert(box2::awake_too_long(120 * MIN + 1, true, false, idle, visit));
+  printf("awake limit ok\n");
+}
+static void test_trace_limit() {
+  auto &t = box2::trace();
+  auto start = [&] {
+    t = box2::Trace{};
+    box2::boot() = box2::Boot{};
+    box2::boot().mode = box2::Mode::WARMUP_TRACE;
+    box2::boot().powerup_us = g_now_us;
+  };
+  // A cell stops answering after 40 s: no more readings, so nothing ends it.
+  start();
+  const int64_t t0 = g_now_us;
+  int gave_up_at = 0;
+  for (int i = 1; i <= 300 && !gave_up_at; i++) {
+    g_now_us = t0 + i * 1000000LL;
+    if (i < 40) assert(!box2::trace_sample(5000, 120));
+    if (box2::trace_gave_up(120)) gave_up_at = i;
+  }
+  assert(gave_up_at > 120 && gave_up_at <= 160);
+  assert(strlen(t.report) > 0);
+  assert(!box2::trace_gave_up(120) && !box2::trace_sample(5000, 120));  // said once, and over
+  // One that works ends by itself.
+  start();
+  const int64_t t1 = g_now_us;
+  bool done = false;
+  for (int i = 1; i <= 300; i++) {
+    g_now_us = t1 + i * 1000000LL;
+    done |= box2::trace_sample(5000, 120);
+    assert(!box2::trace_gave_up(120));
+  }
+  assert(done);
+  // Not on any other wake.
+  start();
+  box2::boot().mode = box2::Mode::HEARTBEAT;
+  g_now_us += 300 * 1000000LL;
+  assert(!box2::trace_gave_up(120));
+  box2::boot() = box2::Boot{};
+  printf("trace limit ok\n");
+}
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -963,5 +1054,9 @@ int main() {
   test_scale_fault();
   test_learning_disturbed();
   test_rest();
+  test_clock();
+  test_last_look();
+  test_awake_limit();
+  test_trace_limit();
   printf("ALL OK\n");
 }
