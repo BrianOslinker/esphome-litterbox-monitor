@@ -190,6 +190,36 @@ once('''  # Why the monitor last booted: power on, brownout, software, watchdog,
 once("millis() - id(low_hold_ms) <", "box2::now_ms() - id(low_hold_ms) <")
 once("id(low_hold_ms) = millis() | 1;", "id(low_hold_ms) = box2::now_ms() | 1;")
 
+# --- Calibrate Scale pressed twice without the weight: keep the old calibration
+once('''                float new_coefficient = measured_raw / known_weight_kg;
+
+                id(calibration_tare) =''', '''                float new_coefficient = measured_raw / known_weight_kg;
+                if (!box2::plausible_coef(new_coefficient)) {
+                  ESP_LOGE("calibration", "No weight seen (%.0f counts): calibration unchanged", measured_raw);
+                  id(calibration_tare_temp) = 0;
+                  id(calibration_step).publish_state("No weight seen – press to re-tare");
+                  return;
+                }
+
+                id(calibration_tare) =''')
+once('''new_coefficient);
+            - text_sensor.template.publish:
+                id: calibration_step
+                state: "Calibrated"
+''', '''new_coefficient);
+                id(calibration_step).publish_state("Calibrated");
+''')
+
+# --- cells that failed before the first reading of this wake: keep the tare
+once('''            id(tare_value) = id(hx711_raw_value).state - zero_kg;
+            id(auto_tare_value) = 0;
+''', '''            // Box 2: no reading yet on this wake (a cell failed): keep the tare.
+            if (!std::isnan(id(hx711_raw_value).state)) {
+              id(tare_value) = id(hx711_raw_value).state - zero_kg;
+              id(auto_tare_value) = 0;
+            }
+''')
+
 # --- a wake from deep sleep is not a power cut
 once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
 ''', '''                // Box 2: a wake from deep sleep is the normal cycle, and

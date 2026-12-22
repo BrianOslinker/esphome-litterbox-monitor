@@ -621,6 +621,10 @@ static void test_decide() {
     if (i == 3) b.updating = true;
     assert(look(n, b, blank) == not_yet(Reason::BUSY));
   }
+  // On probation: trying another would forget the count of its crashes.
+  const OtaRecord fresh = accepted(installing(blank, SEND, OLD), Reason::NONE);
+  assert(look(again, ok, fresh) == not_yet(Reason::BUSY));
+  assert(look(again, ok, proven(fresh)) == install);
   // Battery: above 25 % and above 3.6 V, with a working gauge.
   for (auto [pct, v] : {std::pair{25.0f, 3.9f}, {80.0f, 3.60f}, {NAN, 3.9f}, {80.0f, NAN}, {NAN, NAN}, {0.0f, 0.0f}}) {
     BoxState b = ok;
@@ -850,6 +854,16 @@ static void test_rest() {
   // It already stood like this when it went to sleep: nothing new.
   assert(at(-3000, 2000, false) == Rest::KNOWN && at(-3000, 2040, true) == Rest::KNOWN);
   assert(at(-3000, 2060, false) == Rest::MOVED);
+  // Off the scale, and something light lies there or was taken off: judging that
+  // keeps the old tare too, so once is enough, and not again at every heartbeat.
+  auto bare = [&](float off, float slept_at, bool judged) {
+    return rest_of({true, false, false, judged, off, 100 + off, slept_at, true}, NEAR);
+  };
+  for (float off : {80.0f, 300.0f, -400.0f}) {
+    assert(bare(off, 100, false) == Rest::MOVED && bare(off, NAN, false) == Rest::MOVED);
+    assert(bare(off, 100, true) == Rest::AWAY && bare(off, NAN, true) == Rest::AWAY);
+    assert(bare(off, 100 + off, false) == Rest::KNOWN);
+  }
   // Anything going on, or a cat on it.
   assert(rest_of({true, true, false, false, 0, TARE, TARE}, NEAR) == Rest::BUSY);
   assert(rest_of({true, false, true, false, 0, TARE, TARE}, NEAR) == Rest::BUSY);
@@ -977,6 +991,13 @@ static void test_sleep_guard() {
   assert(run_boot(5010) == Mode::CHECK && g_guard_ms == 0);
   printf("sleep guard ok\n");
 }
+static void test_plausible_coef() {
+  using box2::plausible_coef;
+  assert(plausible_coef(-52830) && plausible_coef(20000));
+  assert(!plausible_coef(10) && !plausible_coef(-300) && !plausible_coef(0) && !plausible_coef(1));
+  assert(!plausible_coef(NAN) && !plausible_coef(INFINITY));
+  printf("plausible calibration ok\n");
+}
 int main() {
   using box2::Mode;
   // power-on: maintenance
@@ -1072,5 +1093,6 @@ int main() {
   test_last_look();
   test_trace_limit();
   test_sleep_guard();
+  test_plausible_coef();
   printf("ALL OK\n");
 }
