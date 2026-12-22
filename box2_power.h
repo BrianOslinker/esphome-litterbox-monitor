@@ -688,8 +688,9 @@ class MqttLink {
 };
 
 /**
- * One wait for one echo; never blocks. One waiter at a time: a second one needs
- * its own instance, fed by the same messages.
+ * One wait for one echo; never blocks. Waiters that may overlap need an
+ * instance each. All of them are fed every message on the echo topic, and each
+ * takes only its own token.
  */
 class Echo {
  public:
@@ -698,14 +699,16 @@ class Echo {
 
   /**
    * Start waiting, and write the token to publish. `link` is the connection
-   * that carried what the echo is to confirm (MqttLink::id()).
+   * that carried what the echo is to confirm (MqttLink::id()). heard() knows the
+   * token once this returns, so publish it only then.
    */
   void begin(uint32_t link, uint32_t random, uint32_t now_ms, uint32_t timeout_ms, char (&token)[TOKEN_LEN + 1]) {
     link_ = link;
     start_ms_ = now_ms;
     timeout_ms_ = timeout_ms;
-    want_ = random | 1;  // never 0, which heard_ starts as
-    snprintf(token, sizeof(token), "%08x", static_cast<unsigned>(want_));
+    const uint32_t want = random | 1;  // never 0, which means heard
+    snprintf(token, sizeof(token), "%08x", static_cast<unsigned>(want));
+    want_.store(want);  // also ends the last wait: its token no longer matches
   }
 
   /** A message on the echo topic; from any task. */
@@ -714,19 +717,20 @@ class Echo {
     char text[TOKEN_LEN + 1];
     memcpy(text, data, TOKEN_LEN);
     text[TOKEN_LEN] = '\0';
-    heard_.store(static_cast<uint32_t>(strtoul(text, nullptr, 16)));
+    // In one step, so that a begin() on another task can't be marked as heard.
+    uint32_t token = static_cast<uint32_t>(strtoul(text, nullptr, 16));
+    want_.compare_exchange_strong(token, 0);
   }
 
   /** Where the wait stands. `link_now` is MqttLink::id() now. */
   Result poll(uint32_t link_now, uint32_t now_ms) const {
     if (link_ == 0 || link_now != link_) return Result::FAILED;
-    if (heard_.load() == want_) return Result::HEARD;
+    if (want_.load() == 0) return Result::HEARD;
     return now_ms - start_ms_ >= timeout_ms_ ? Result::FAILED : Result::WAITING;
   }
 
  private:
-  std::atomic<uint32_t> heard_{0};  // the only field another task writes
-  uint32_t want_ = 0;
+  std::atomic<uint32_t> want_{0};  // the token; 0 once heard. The only field another task touches
   uint32_t link_ = 0;
   uint32_t start_ms_ = 0;
   uint32_t timeout_ms_ = 0;

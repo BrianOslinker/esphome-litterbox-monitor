@@ -170,6 +170,29 @@ static void test_echo() {
   uint32_t second = link.id();
   link.up();  // reconnected without a disconnect seen
   assert(link.id() != second && link.id() != 0);
+  // Two waiters at once: the visit store's, and the firmware's for its self-test
+  // or the app's notice (one object, never both). Each hears both tokens, in
+  // either order, before it gets to look.
+  const uint32_t now = link.id();
+  for (bool store_first : {true, false}) {
+    box2::Echo store, firmware;
+    char a[box2::Echo::TOKEN_LEN + 1], b[box2::Echo::TOKEN_LEN + 1];
+    store.begin(now, 0x1111, 5000, 15000, a);
+    firmware.begin(now, 0x2222, 5001, 2000, b);
+    for (const char *t : {store_first ? a : b, store_first ? b : a}) {
+      store.heard(t, 8);
+      firmware.heard(t, 8);
+    }
+    assert(store.poll(now, 5010) == R::HEARD && firmware.poll(now, 5010) == R::HEARD);
+    // Heard once is not heard for the next token, nor does the last one count again.
+    store.begin(now, 0x3333, 6000, 15000, tok);
+    assert(store.poll(now, 6000) == R::WAITING);
+    store.heard(a, 8);
+    assert(store.poll(now, 6010) == R::WAITING);
+    store.heard(tok, 8);
+    store.heard(b, 8);
+    assert(store.poll(now, 6020) == R::HEARD);
+  }
   // no connection at all
   e.begin(0, 1, 0, 15000, tok);
   e.heard(tok, 8);
