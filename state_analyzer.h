@@ -689,6 +689,8 @@ class StateAnalyzer {
   static constexpr float PRE_STILL_G = 2.0f;
   static constexpr int PRE_HOLD = 3 * HZ;
   static constexpr float PRE_MAX_G = 600.0f;
+  /** Further off than that it is fresh litter, once still for longer than any cat (11 s at most). */
+  static constexpr int PRE_LITTER_HOLD = 12 * HZ;
 
   AnalyzerState state_ = AnalyzerState::EMPTY;
   float known_g_[SA_MAX_CATS] = {};
@@ -788,7 +790,8 @@ class StateAnalyzer {
       return;
     }
     float m = pre_win_.mean();
-    if (++pre_still_ >= PRE_HOLD && std::abs(m) <= PRE_MAX_G) pre_entry_g_ = m;
+    pre_still_++;
+    if (pre_still_ >= (std::abs(m) <= PRE_MAX_G ? PRE_HOLD : PRE_LITTER_HOLD)) pre_entry_g_ = m;
   }
 
   /** among cats within tolerance, smallest absolute diff wins. */
@@ -1042,7 +1045,7 @@ class StateAnalyzer {
 // judged on where it started and ended.
 // ---------------------------------------------------------------------------
 
-static const int BM_MAX_PLATEAUS = 32;
+static const int BM_MAX_PLATEAUS = 128;  // a long cleaning reached 24; 32 filled up in a made-up one
 
 enum class BoxState : uint8_t { NORMAL, LIFTED, OFF, EMPTY };
 
