@@ -63,6 +63,7 @@ struct BlobEnd {
   bool continued;
   bool low_end = false;    // ended well below its start with nothing to explain it: not counted
   float recovered_g = 0.0f;  // came back up this much to where it stood before a low end: not waste
+  bool silent = false;     // the scale stopped answering during it: how it ended wasn't seen
   const StateResult *visit;  // null when not long enough
   const BoxEvent *box;
   const char *project;
@@ -173,9 +174,9 @@ class VisitRecorder {
 
   void trailer_(Cursor &w, const WeightBuffer &buf, const BlobEnd &e, const BlobConfig &c) const {
     w.printf("{\"id\":%lld,\"ended\":%lld,\"clock_valid\":%s,\"duration\":%d,"
-             "\"samples\":%d,\"stored\":%d,\"long_enough\":%s,\"continued\":%s,",
+             "\"samples\":%d,\"stored\":%d,\"long_enough\":%s,\"continued\":%s,\"silent\":%s,",
              static_cast<long long>(e.id), static_cast<long long>(e.ended), b(e.clock_valid),
-             e.duration_s, e.samples, buf.count(), b(e.long_enough), b(e.continued));
+             e.duration_s, e.samples, buf.count(), b(e.long_enough), b(e.continued), b(e.silent));
 
     w.printf("\"drops\":[");
     for (int i = 0; i < drop_count_; i++)

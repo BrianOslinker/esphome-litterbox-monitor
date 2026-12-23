@@ -616,6 +616,12 @@ class StateAnalyzer {
     return result_;
   }
 
+  /** After finalize: part of the visit wasn't seen, so "nothing" can't be told from "missed". */
+  void doubt_no_elimination() {
+    if (result_.elimination_type == EliminationType::NO_ELIMINATION)
+      result_.elimination_type = EliminationType::UNKNOWN;
+  }
+
   void reset() {
     state_ = AnalyzerState::EMPTY;
     state_start_ = 0;
@@ -1091,6 +1097,7 @@ struct BoxEvent {
   bool lid_off;          // the lid is off at the end (level_g counts it anyway)
   float lid_delta_g;     // what the lid did to the weight: +lid_g put back, -lid_g taken off
   bool lid_healed;       // it was taken for off, but the box was back at its lid-on level
+  bool handled;          // the lid moved, or the box was off the board: someone was at it
 };
 
 class BoxMonitor {
@@ -1377,6 +1384,7 @@ class BoxMonitor {
     r.longest_still_s = inert_max_ / static_cast<float>(HZ);
     r.lid_off = lid_off_;
     r.lid_healed = lid_healed_;
+    r.handled = lid_opened_ || saw_off_ || saw_lifted_ || began_absent_;
     r.lid_delta_g = ev_lid_off_ == lid_off_ ? 0.0f : lid_off_ ? -cfg_.lid_g : lid_on_step_g_;
     float base = ev_base();
     float delta = r.level_g - base;
