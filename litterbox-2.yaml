@@ -165,7 +165,9 @@ substitutions:
   i2c_scl_pin: "6"      # D5
 
   # First values of the settings on the web page; they live in flash after.
-  check_interval_s: "5"
+  # 1 s for the bench and the first weeks; 5 s changed no pee or poop to
+  # "nothing" in 203 recorded visits, and saves about two thirds of the power.
+  check_interval_s: "1"
   wake_threshold_g: "100"
   heartbeat_min: "60"
   maintenance_min: "10"
@@ -187,8 +189,9 @@ substitutions:
   echo_timeout_s: "15"
   # An update is decided on a battery reading no older than this.
   battery_fresh_s: "60"
-  # Warm-up Trace: idle checks first (10 min at 5 s), then log this long.
-  warmup_trace_checks: "120"
+  # Warm-up Trace: idle checks for this long first, then log this long. Box 1's
+  # offset once grew for 40 min after power-down. Check-ins wait meanwhile.
+  warmup_trace_wait_min: "50"
   warmup_trace_s: "120"
   # Corner calibration: readings averaged per Corner Snapshot (5 s at 10 SPS).
   snapshot_samples: "50"
@@ -592,6 +595,9 @@ wifi:
   enable_on_boot: false
   # Straight to the configured network, no scan first.
   fast_connect: true
+  # No Wi-Fi is no reason to restart: that would lose the wake figures and the
+  # learned offset, and start maintenance again. Every full wake tries anew.
+  reboot_timeout: 0s
   ap:
     ssid: "Litterbox 2 Fallback Hotspot"
     password: !secret litterbox_ap_password
@@ -1358,7 +1364,7 @@ number:
     unit_of_measurement: s
     entity_category: config
     optimistic: true
-    min_value: 2
+    min_value: 1
     max_value: 30
     step: 1
     mode: box
@@ -1691,7 +1697,7 @@ button:
     entity_category: config
     on_press:
       - script.execute: box2_enter_maintenance
-  # Bench: warm_up_trace_checks idle checks, then a wake that logs how the
+  # Bench: warmup_trace_wait_min of idle checks, then a wake that logs how the
   # reading settles after power-up. Leave the box untouched throughout.
   - platform: template
     name: "Warm-up Trace"
@@ -1699,8 +1705,9 @@ button:
     entity_category: config
     on_press:
       - lambda: |-
-          box2::state().trace_after_checks = ${warmup_trace_checks};
-          ESP_LOGI("box2", "Warm-up trace after %d checks", ${warmup_trace_checks});
+          box2::state().since_warm_ms = 0;
+          box2::state().trace_after_ms = ${warmup_trace_wait_min} * 60000UL;
+          ESP_LOGI("box2", "Warm-up trace in %d min", ${warmup_trace_wait_min});
       - script.execute:
           id: box2_sleep
           reason: "warm-up trace"
@@ -2631,8 +2638,10 @@ script:
           id(suppress_visit) = false;
           id(low_hold_ms) = 0;
           id(cat_detected).publish_state(false);
-          id(tare_value) = id(hx711_raw_value).state;
-          id(auto_tare_value) = 0;
+          if (!std::isnan(id(hx711_raw_value).state)) {  // none yet since the start
+            id(tare_value) = id(hx711_raw_value).state;
+            id(auto_tare_value) = 0;
+          }
           id(event_start) = 0;
   # Begin a countdown for event timeout
   - id: event_timeout

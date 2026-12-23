@@ -807,12 +807,55 @@ static void test_scale_fault() {
   assert(run_boot(5010) == Mode::CHECK && g_sleep_us == 5000000);
   g_dead = false;
   // A dead cell must not start the warm-up trace, which has no end without readings.
-  s.trace_after_checks = 1;
+  s.trace_after_ms = 1;
   g_dead = true;
   assert(run_boot(5010) == Mode::CHECK);
   g_dead = false;
-  s.trace_after_checks = 0;
+  s.trace_after_ms = 0;
   printf("scale fault ok\n");
+}
+
+// Everything that runs on time does so whatever the check interval is.
+static void test_short_interval() {
+  using box2::Mode;
+  auto &s = box2::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  for (uint32_t ms : {1000u, 5000u, 30000u}) {
+    // The hourly check-in counts the time awake too: at 1 s that is a good part of it.
+    sleep_from_firmware(5000);
+    s.set.interval_ms = ms;
+    s.since_hb_ms = 0;
+    s.fault_told = false;
+    uint32_t awake0 = s.st.sum_awake_us / 1000, n = 0;
+    while (run_boot(5000) == Mode::CHECK) assert(++n < 5000);
+    assert(box2::boot().mode == Mode::HEARTBEAT);
+    double min = (n * double(ms) + (s.st.sum_awake_us / 1000 - awake0)) / 60000.0;
+    assert(s.st.sum_awake_us / 1000 > awake0);
+    assert(min > 59 && min < 61);
+
+    // The warm-up trace waits 50 min, and no check-in warms the cells meanwhile.
+    sleep_from_firmware(5000);
+    s.set.interval_ms = ms;
+    s.since_hb_ms = 3000000;
+    s.trace_after_ms = 3000000;
+    const uint32_t hb = s.st.heartbeats;
+    awake0 = s.st.sum_awake_us / 1000, n = 0;
+    while (run_boot(5000) == Mode::CHECK) assert(++n < 5000);
+    assert(box2::boot().mode == Mode::WARMUP_TRACE && s.trace_after_ms == 0 && s.st.heartbeats == hb);
+    min = (n * double(ms) + (s.st.sum_awake_us / 1000 - awake0)) / 60000.0;
+    assert(min > 49 && min < 51);
+  }
+  // Disturbed on the way: the wait starts again once it is back asleep.
+  sleep_from_firmware(5000);
+  s.since_hb_ms = 0;
+  s.trace_after_ms = 3000000;
+  for (int i = 0; i < 300; i++) assert(run_boot(5000) == Mode::CHECK);
+  assert(run_boot(5000 + 5800) == Mode::VISIT);
+  sleep_from_firmware(5000);
+  for (int i = 0; i < 400; i++) assert(run_boot(5000) == Mode::CHECK);
+  s.trace_after_ms = 0;
+  s.since_hb_ms = 0;
+  printf("short interval ok\n");
 }
 
 // The cold offset is learned from an undisturbed box only.
@@ -1055,8 +1098,10 @@ int main() {
   sleep_from_firmware(4550);
   int hb = 0;
   for (int i = 0; i < 800 && !hb; i++) { if (run_boot(4550 + 15) == Mode::HEARTBEAT) hb = i + 1; }
-  printf("heartbeat after %d checks (%.0f min)\n", hb, hb * 5 / 60.0);
-  assert(hb > 640 && hb < 670);  // 64 checks before this stretch: 720 in all = 60 min
+  // 64 checks came before this stretch. The time awake counts too.
+  const double cycle_s = 5 + s.st.sum_awake_us / 1e6 / s.st.slept, hb_min = (64 + hb) * cycle_s / 60;
+  printf("heartbeat after %d checks (%.1f min)\n", 64 + hb, hb_min);
+  assert(hb && hb_min > 59 && hb_min < 61);
   char buf[256]; box2::summary(buf, sizeof buf); printf("%s\n", buf);
   test_stats_json();
   box2::log_ring(3);
@@ -1087,6 +1132,7 @@ int main() {
   test_report_due();
   test_no_sleep_on_trial();
   test_scale_fault();
+  test_short_interval();
   test_learning_disturbed();
   test_rest();
   test_clock();
