@@ -1239,7 +1239,7 @@ static void test_first_check_off() {
   assert(std::fabs(s.cold_off_g - 40) < 0.1);
   printf("first check off ok\n");
 }
-// sleep21: a repaired cell is no longer named.
+// sleep21: a repaired cell is no longer named, once it has been.
 static void test_mended_cell() {
   using box2::Mode;
   auto &s = box2::state();
@@ -1250,6 +1250,10 @@ static void test_mended_cell() {
   sleep_from_firmware(NAN);
   assert(run_boot(5015) == Mode::CHECK && s.missing_mask == 0xF);
   g_dead = false;
+  // It works again, for now. The next check-in still names it: the app tells a
+  // loose wire by the number of misses, and which cell by this.
+  assert(run_boot(5015) == Mode::CHECK && s.missing_mask == 0xF);
+  sleep_from_firmware(5000);
   assert(run_boot(5015) == Mode::CHECK && s.missing_mask == 0);
   printf("mended cell ok\n");
 }

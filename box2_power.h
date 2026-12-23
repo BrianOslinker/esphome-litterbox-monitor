@@ -412,8 +412,8 @@ static const float DRIFT_MAX_G = 50.0f;
 // lasted this many checks: until it is judged, the next visit is measured from
 // the wrong level.
 static const int STEP_CHECKS = 6;
-// ... at most this often between two check-ins, which judge it as well. A full
-// wake takes minutes, and a scale that never settles would empty the battery.
+// ... at most this often between two check-ins. A full wake takes minutes, and a
+// scale that never settles would empty the battery.
 static const int STEP_WAKES = 2;
 // A scale that gives no reading this many checks in a row is checked less
 // often: waiting for the cells takes 0.6 s, against some 50 ms normally.
@@ -576,7 +576,6 @@ inline Mode early_check(const Pins &p) {
     }
     if (!ok) g = NAN;
   }
-  if (ok) s.missing_mask = 0;  // or a mended cell would be named for good
   s.faults_in_row = ok ? 0 : s.faults_in_row < UINT8_MAX ? s.faults_in_row + 1 : UINT8_MAX;
 #if BOX2_ULP
   if (ok) ulp::compare(s.last_check_g, g);
@@ -728,6 +727,7 @@ inline void before_sleep(const Settings &set, float warm_g) {
     if (b.step_from_start) s.cold_off_g = NAN;
   }
   s.step_n = 0;
+  s.missing_mask = 0;  // this wake has told; a cell still missing is found again
   if (b.mode != Mode::VISIT) s.step_wakes = 0;
   if (b.mode == Mode::HEARTBEAT) s.since_hb_ms = 0;
   s.st.full_wakes++;

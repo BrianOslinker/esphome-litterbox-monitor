@@ -764,6 +764,20 @@ static void test_step() {
   const int64_t t0 = g.ns;
   assert(run_until_up() == Mode::HEARTBEAT && g.ns > t0 + 3590 * SEC);
   assert(s.st.visit_wakes == 0 && s.ulp.wrong == 0 && s.ulp.failed == 0);
+  // A ULP that reads a little off all the time gets no more than that either.
+  for (double bias : {40.0, -60.0, 90.0}) {
+    reset_world(false, true);
+    fall_asleep(5000, settings());
+    g.counts = [=, from = g.ns + 600 * SEC](int, int) { return g_to_counts(5000 + (g.ns >= from && ulp_reads() ? bias : 0)); };
+    int starts = 0;
+    assert(run_until_up(&starts) == Mode::HEARTBEAT && s.st.visit_wakes == 0);
+    assert(starts <= box2::STEP_WAKES + 1);
+  }
+  // A cat that steps on just then is a visit, and no mistake of the ULP's.
+  reset_world(false, true);
+  fall_asleep(5000, settings());
+  g.counts = [from = g.ns + 600 * SEC](int, int) { return g_to_counts(g.ns < from ? 5000 : ulp_reads() ? 5060 : 9200); };
+  assert(run_until_up() == Mode::VISIT && !box2::boot().step && s.ulp.failed == 0 && s.ulp.wrong == 0);
   // No more than so many between check-ins, though the scale never settles.
   reset_world(false, true);
   g.counts = [](int, int) { return g_to_counts(5000 + (g.ns / (100 * SEC) & 1 ? 60 : 0)); };
