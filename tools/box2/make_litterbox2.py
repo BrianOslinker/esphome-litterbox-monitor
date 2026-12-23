@@ -72,8 +72,8 @@ once('''  name: litterbox
     - visit_blob.h
     - visit_store.h
 ''', '''  name: litterbox-2
-  friendly_name: Litterbox 2
-  comment: Battery litterbox (box 2), deep-sleep polling
+  friendly_name: Battery Litter Box
+  comment: Battery litter box, deep-sleep polling
   includes:
     - state_analyzer.h
     - visit_blob.h
