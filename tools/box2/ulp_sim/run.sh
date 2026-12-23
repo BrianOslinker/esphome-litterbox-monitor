@@ -35,5 +35,5 @@ bash $SIM/build_ulp.sh $SIM/calibrate "$OUT/calibrate.elf"
 job calibrate "$OUT/calibrate" "$OUT/calibrate.elf"
 job mutants python3 $SIM/mutants.py "$OUT/sim_test" "$ELF"
 finish
-[ $FAILED = 0 ] && echo "EVERYTHING OK (findings are printed, not failures)"
+[ $FAILED = 0 ] && echo "EVERYTHING OK"
 exit $FAILED

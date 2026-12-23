@@ -531,6 +531,31 @@ static void test_trouble() {
   fall_asleep(5000, settings());
   g.counts = [n = g.powerups](int up, int) { return g_to_counts(up > n + 5 ? 9000 : 5000); };
   assert(run_until_up() == Mode::VISIT && g_lose_wakes == 0 && s.st.checks == 6 && s.st.visit_wakes == 1);
+  // It never hears any: the main CPU makes the checks after the first missed cat,
+  // though quiet sleeps with good checks came before and would come after it.
+  reset_world(false, true);
+  g_lose_wakes = 1 << 30;
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::HEARTBEAT && s.ulp.failed == 0);  // nothing to report yet
+  box2::boot().mode = Mode::HEARTBEAT;
+  fall_asleep(5000, settings());
+  int64_t from = g.ns + 600 * 1000000000LL;
+  g.counts = [&from](int, int) { return g_to_counts(g.ns >= from && g.ns < from + 180 * 1000000000LL ? 9000 : 5000); };
+  assert(run_until_up() == Mode::VISIT && g.ns > from + 180 * 1000000000LL);  // missed: found at the heartbeat
+  assert(s.ulp.failed >= box2::ulp::GIVE_UP_AFTER && s.ulp.silent == 1);
+  from = g.ns + 600 * 1000000000LL;
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::VISIT && g.ns < from + 10 * 1000000000LL && !g.ulp_timer);
+  // The heartbeat comes just after the call, or the call is heard late: no failure.
+  reset_world(false, true);
+  fall_asleep(5000, settings());
+  g.timer_us = 15000000;
+  s.sleep_target_tick = rtc_time_get() + rtc_time_us_to_slowclk(g.timer_us, CAL);
+  g.counts = [n = g.powerups](int up, int) { return g_to_counts(up > n + 3 ? 9000 : 5000); };
+  assert(run_until_up() == Mode::VISIT && s.ulp.failed == 0 && s.ulp.silent == 0);
+  g_lose_wakes = 8;
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::VISIT && g_lose_wakes == 0 && s.ulp.failed == 0);
   // A firmware that doesn't know about the ULP: the program ends by itself, and leaves the pins alone.
   reset_world(false, true);
   fall_asleep(5000, settings());

@@ -27,6 +27,7 @@ MUTANTS = [  # what, file, from, to
     ('wake not asked for', LOGIC, 'if (next->wake != BOX2U_NO_WAKE) box2u_hal_wake_main();', ''),
     ('wake asked for every check', LOGIC, 'if (next->wake != BOX2U_NO_WAKE) box2u_hal_wake_main();', 'box2u_hal_wake_main();'),
     ('main CPU taken for awake', HW, 'return (st & RTC_CNTL_RDY_FOR_WAKEUP) != 0 ||', 'return (st & RTC_CNTL_RDY_FOR_WAKEUP) == 0 &&'),
+    ('no wake if the ready bit stays 0', HW, 'if (!box2u_hal_main_asleep()) return;', 'return;'),
     ('stack overflow', LOGIC, 'uint32_t in[24];', 'volatile uint32_t big[400]; big[0] = 0;\n  uint32_t in[24];'),
     ('uninitialised variable', LOGIC, 'uint32_t in[24];\n  for (int bit = 0; bit < 24; bit++) {\n    box2u_hal_sck(1);', 'uint32_t in[24];\n  for (int bit = 0; bit < 24; bit++) {\n    if (bit == 7) continue;\n    box2u_hal_sck(1);'),
     ('a register not modelled', HW, 'READ_PERI_REG(RTC_CNTL_TIME1_REG)', 'READ_PERI_REG(RTC_CNTL_TIME1_REG + 8)'),

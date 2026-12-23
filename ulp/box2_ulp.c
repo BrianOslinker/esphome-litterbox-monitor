@@ -50,11 +50,15 @@ static bool box2u_hal_main_asleep(void) {
 }
 
 static void box2u_hal_wake_main(void) {
-  // Asking before the RTC controller is ready does nothing. If it never is, the
-  // next run asks again.
+  // Asking before the RTC controller is ready may do nothing: wait for it. If the
+  // bit still isn't there, ask all the same, as Espressif's RISC-V examples always
+  // do, unless the main CPU is up. The next run asks again if it wasn't heard.
   const uint32_t start = ulp_riscv_get_cpu_cycles();
   while (!(READ_PERI_REG(RTC_CNTL_LOW_POWER_ST_REG) & RTC_CNTL_RDY_FOR_WAKEUP))
-    if (ulp_riscv_is_timeout_elapsed(start, 5 * ULP_RISCV_CYCLES_PER_MS)) return;
+    if (ulp_riscv_is_timeout_elapsed(start, 5 * ULP_RISCV_CYCLES_PER_MS)) {
+      if (!box2u_hal_main_asleep()) return;
+      break;
+    }
   ulp_riscv_wakeup_main_processor();
 }
 
