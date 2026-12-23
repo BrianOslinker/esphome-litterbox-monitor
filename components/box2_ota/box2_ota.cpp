@@ -115,6 +115,11 @@ static bool crashed() {
 static uint32_t since_start_ms() { return static_cast<uint32_t>(esp_timer_get_time() / 1000); }
 
 void Box2Ota::start() {
+#if BOX2_ULP
+  // Before anything here can go back to the other firmware, which may not know
+  // about the ULP and uses the same memory for something else.
+  box2::ulp::stop();
+#endif
   const bool woke = esp_reset_reason() == ESP_RST_DEEPSLEEP;
   if (woke && !s_rtc_on_trial) {
     set_rtc_watchdog(0);

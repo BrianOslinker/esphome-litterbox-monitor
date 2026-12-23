@@ -1,0 +1,30 @@
+# Box 2 with the idle check on the ULP: litterbox-2.yaml, which stays as it is,
+# plus the ULP program. EXPERIMENTAL, never run on hardware. The main CPU sleeps
+# through the checks and wakes for a change, a new scale fault, the check-in and
+# the BOOT button. See box2_ulp.h.
+#
+# Same node and build folder as litterbox-2.yaml: whichever was compiled last is
+# what `upload` sends.
+#
+# Compiling this makes ESPHome download the RISC-V compiler the first time
+# (about 390 MB, riscv32-esp-elf from Espressif's GitHub releases).
+
+packages:
+  box2: !include litterbox-2.yaml
+
+esphome:
+  includes:
+    - box2_ulp_logic.h
+    - box2_ulp.h
+
+esp32_ulp:
+  sources:
+    - ulp/box2_ulp.c
+    - box2_ulp_logic.h
+  # box2_ulp.h loads and starts the program before each sleep, and sets the
+  # period to Check Interval. This component only builds it.
+  run_on_boot: false
+  wakeup_from_sleep: false
+  wakeup_period: 2s
+  # Of the 8 KB of RTC slow memory. box2::State and the rest get what is left.
+  reserve_memory: 4096

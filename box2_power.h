@@ -46,6 +46,14 @@
 // may_sleep(): no sleep while a new image is on trial.
 #include "box2_ota_logic.h"
 
+// With ESPHome's esp32_ulp in the configuration (litterbox-2-ulp.yaml), the ULP
+// makes the idle checks and the main CPU sleeps through them: see box2_ulp.h.
+#ifdef CONFIG_ULP_COPROC_TYPE_RISCV
+#define BOX2_ULP 1
+#else
+#define BOX2_ULP 0
+#endif
+
 namespace box2 {
 
 static const char *const TAG = "box2";
@@ -99,7 +107,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52006;  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52006 + (BOX2_ULP ? 0x01000000 : 0);  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -112,6 +120,17 @@ struct Settings {
   bool warmup_correction;
   float trim[quadhx::CH];  // per-cell multipliers (the sensor's trims)
 };
+
+#if BOX2_ULP
+struct UlpState {
+  uint64_t asleep_us;    // esp_clk_rtc_time() when the main CPU last went to sleep
+  uint32_t traps;        // the ULP hit an illegal instruction or access
+  uint32_t silent;       // slept for some intervals, and it made no check
+  uint32_t timed_wakes;  // wakes in Stats::sum_wake_us
+  uint8_t failed;        // sleeps in a row with either of these
+  bool armed;            // it was started for this sleep
+};
+#endif
 
 struct State {
   uint32_t magic;
@@ -139,6 +158,9 @@ struct State {
   uint8_t missing_mask;  // cells that didn't answer on the last timeout (bit 0 = cell 1); 0 = total out of range
   uint8_t faults_in_row;  // checks without a usable reading, up to now
   bool fault_told;        // a wake has reported that; the next ones wait for the heartbeat
+#if BOX2_ULP
+  UlpState ulp;
+#endif
 };
 
 inline State &state() {
@@ -157,6 +179,9 @@ struct Boot {
   gpio_num_t sck = GPIO_NUM_NC, rate = GPIO_NUM_NC, button = GPIO_NUM_NC;
   float wake_reading_g = NAN;
   float est_warm_g = NAN;  // drift-corrected warm level at wake, NAN if unknown
+#if BOX2_ULP
+  uint32_t powered_before_us = 0;  // the ULP had the HX711s on this long before powerup_us
+#endif
 };
 
 inline Boot &boot() {
@@ -239,11 +264,20 @@ inline SleepWatchdog &sleep_watchdog() {
 /** Past the time to wake: the bootloader sets the watchdog anew within milliseconds of that. */
 static const uint32_t SLEEP_WATCHDOG_SLACK_MS = 60000;
 
+#if BOX2_ULP
+namespace ulp {
+inline void sleep();  // box2_ulp.h
+}
+#endif
+
 /**
  * Hold the HX711 off and sleep for `ms`. BOOT button (active low) wakes too.
  * Never returns.
  */
 [[noreturn]] inline void enter_sleep(uint32_t ms) {
+#if BOX2_ULP
+  ulp::sleep();  // comes back only if the ULP can't check
+#endif
   Boot &b = boot();
   State &s = state();
   // PD_SCK high and held: the HX711 and the bridge excitation stay off while
@@ -284,13 +318,22 @@ inline void log_ring(int n) {
   }
 }
 
+/** How many wakes Stats::sum_wake_us adds up. Without the ULP every check is one. */
+inline uint32_t timed_wakes(const State &s) {
+#if BOX2_ULP
+  return s.ulp.timed_wakes;
+#else
+  return s.st.checks;
+#endif
+}
+
 /** One-line summary since the counters were last cleared (≤ 255 chars for a text sensor). */
 inline void summary(char *buf, size_t len) {
   State &s = state();
   const Stats &st = s.st;
   uint32_t idle = st.slept;
   float avg_awake = idle ? st.sum_awake_us / 1000.0f / idle : NAN;
-  float avg_wake = st.checks ? st.sum_wake_us / 1000.0f / st.checks : NAN;
+  float avg_wake = timed_wakes(s) ? st.sum_wake_us / 1000.0f / timed_wakes(s) : NAN;
   float avg_ready = st.checks ? st.sum_ready_us / 1000.0f / st.checks : NAN;
   snprintf(buf, len,
            "%u checks: awake %.1f ms avg (%.1f-%.1f), boot %.1f, settle %.1f; %u wakes, %u false, %u timeouts "
@@ -307,6 +350,9 @@ inline void clear_stats() {
   s.st.min_awake_us = UINT32_MAX;
   s.ring_count = 0;
   s.ring_head = 0;
+#if BOX2_ULP
+  s.ulp.traps = s.ulp.silent = s.ulp.timed_wakes = 0;
+#endif
 }
 
 // ---------------------------------------------------------------- warm-up
@@ -331,7 +377,11 @@ inline float warmup_correction_g() {
   Boot &b = boot();
   if (!s.set.warmup_correction || std::isnan(s.cold_off_g) || b.powerup_us < 0) return 0.0f;
   if (b.mode == Mode::WARMUP_TRACE) return 0.0f;
-  return s.cold_off_g * warmup_share((esp_timer_get_time() - b.powerup_us) / 1e6f);
+  int64_t on_us = esp_timer_get_time() - b.powerup_us;
+#if BOX2_ULP
+  on_us += b.powered_before_us;
+#endif
+  return s.cold_off_g * warmup_share(on_us / 1e6f);
 }
 
 // ---------------------------------------------------------------- the check
@@ -349,7 +399,7 @@ static const uint32_t LEARN_AFTER_MS = 90000;
 static const uint16_t LEARN_N = 8;
 // Idle checks within this of the baseline move it (slow temperature drift).
 static const float TRACK_G = 30.0f;
-static const float TRACK_ALPHA = 0.2f;
+static constexpr float TRACK_ALPHA = 0.2f;
 // The drift-corrected warm level is trusted this far from the last warm one.
 static const float DRIFT_MAX_G = 50.0f;
 // A scale that gives no reading this many checks in a row is checked less
@@ -365,6 +415,25 @@ static const uint32_t FAULT_INTERVAL_MS = 60000;
 inline bool plausible_coef(float coef) { return std::isfinite(coef) && fabsf(coef) > 1000.0f; }
 
 inline bool in_scale_range(float g) { return g >= SCALE_MIN_KG * 1000.0f && g <= SCALE_MAX_KG * 1000.0f; }
+
+/**
+ * Where the box would read now if it were warm: the last warm level, moved by
+ * the drift the idle checks have seen since. NAN if unknown.
+ */
+inline float drift_corrected_warm_g(const State &s) {
+  if (std::isnan(s.warm_g)) return NAN;
+  if (s.learn_n >= LEARN_N && !std::isnan(s.cold_off_g) && !std::isnan(s.base_g)) {
+    float est = s.base_g - s.cold_off_g;
+    if (fabsf(est - s.warm_g) < DRIFT_MAX_G) return est;
+  }
+  return s.warm_g;
+}
+
+#if BOX2_ULP
+}  // namespace box2
+#include "box2_ulp.h"
+namespace box2 {
+#endif
 
 /**
  * Called first thing at boot. Decides the mode; on an idle check it goes
@@ -383,15 +452,38 @@ inline Mode early_check(const Pins &p) {
   b.cause = esp_sleep_get_wakeup_cause();
   bool valid = s.magic == MAGIC;
   bool timer_wake = b.cause == ESP_SLEEP_WAKEUP_TIMER;
+  int sck_level = 1;
+
+#if BOX2_ULP
+  // The ULP first, before anything touches its pins. It may have been cut off in
+  // the middle of a reading, with PD_SCK at either level: held while the pin
+  // changes hands. After a wake by the ULP the HX711s are on, and stay on.
+  ulp::stop();
+  const bool by_ulp = valid && s.ulp.armed && b.cause != ESP_SLEEP_WAKEUP_UNDEFINED;
+  ulp::Woke woke = ulp::Woke::NOTHING;
+  if (by_ulp) {
+    timer_wake = b.cause != ESP_SLEEP_WAKEUP_EXT1;
+    if (b.cause == ESP_SLEEP_WAKEUP_TIMER && tick_now >= s.sleep_target_tick)
+      b.wake_us = ticks_to_us(tick_now - s.sleep_target_tick);
+    woke = ulp::collect(tick_now);
+    s.sleep_target_tick = 0;  // b.wake_us is known
+    if (woke != ulp::Woke::NOTHING) sck_level = 0;
+  }
+  gpio_hold_en(b.sck);
+#endif
 
   // Let go of the pins held through sleep, at the levels they had.
   gpio_config_t out = {};
   out.pin_bit_mask = (1ULL << b.sck) | (b.rate != GPIO_NUM_NC ? 1ULL << b.rate : 0);
   out.mode = GPIO_MODE_OUTPUT;
-  gpio_set_level(b.sck, 1);
+  gpio_set_level(b.sck, sck_level);
   gpio_config(&out);
   gpio_hold_dis(b.sck);
   if (b.rate != GPIO_NUM_NC) gpio_hold_dis(b.rate);
+#if BOX2_ULP
+  // Off for long enough to start afresh: the ULP may have been in the middle of a reading.
+  if (sck_level == 1) esp_rom_delay_us(100);
+#endif
   gpio_config_t in = {};
   for (int c = 0; c < quadhx::CH; c++) in.pin_bit_mask |= 1ULL << b.hx.dout[c];
   in.mode = GPIO_MODE_INPUT;
@@ -416,6 +508,20 @@ inline Mode early_check(const Pins &p) {
     s.last_mode = static_cast<uint8_t>(b.mode);
     return b.mode;
   }
+
+#if BOX2_ULP
+  s.ulp.timed_wakes++;
+  if (woke != ulp::Woke::NOTHING) {
+    // The ULP has made the check, and confirmed it. The HX711s have been on since.
+    s.st.sum_wake_us += b.wake_us;
+    b.powerup_us = b.entry_us;
+    b.est_warm_g = drift_corrected_warm_g(s);
+    if (woke == ulp::Woke::VISIT) s.st.visit_wakes++;
+    b.mode = woke == ulp::Woke::VISIT ? Mode::VISIT : Mode::HEARTBEAT;
+    s.last_mode = static_cast<uint8_t>(b.mode);
+    return b.mode;
+  }
+#endif
 
   Timing t = {};
   t.wake_us = b.wake_us;
@@ -493,13 +599,7 @@ inline Mode early_check(const Pins &p) {
   }
 
   // Drift-corrected warm level, for the visit's tare.
-  if (!std::isnan(s.warm_g)) {
-    b.est_warm_g = s.warm_g;
-    if (s.learn_n >= LEARN_N && !std::isnan(s.cold_off_g) && !std::isnan(s.base_g)) {
-      float est = s.base_g - s.cold_off_g;
-      if (fabsf(est - s.warm_g) < DRIFT_MAX_G) b.est_warm_g = est;
-    }
-  }
+  b.est_warm_g = drift_corrected_warm_g(s);
 
   const bool trace_waits = ok && s.trace_after_ms > 0;
   if (next == Mode::CHECK && trace_waits && s.since_warm_ms >= s.trace_after_ms) {
@@ -518,7 +618,11 @@ inline Mode early_check(const Pins &p) {
   t.check_us = static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
   if (next == Mode::CHECK) {
     hx_power_down();
+#if BOX2_ULP
+    if (ok && !by_ulp) {  // those figures are the ULP's
+#else
     if (ok) {  // a timeout says nothing about how long a check takes
+#endif
       uint32_t awake = t.wake_us + static_cast<uint32_t>(esp_timer_get_time() - b.entry_us);
       s.st.slept++;
       s.st.sum_awake_us += awake;
@@ -799,7 +903,7 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "check_awake_avg_ms", idle ? st.sum_awake_us / 1000.0 / idle : NAN, 2);
   jnum(p, end, "check_awake_max_ms", idle ? st.max_awake_us / 1000.0 : NAN, 2);
   jnum(p, end, "check_awake_min_ms", idle ? st.min_awake_us / 1000.0 : NAN, 2);
-  jnum(p, end, "boot_avg_ms", st.checks ? st.sum_wake_us / 1000.0 / st.checks : NAN, 2);
+  jnum(p, end, "boot_avg_ms", timed_wakes(s) ? st.sum_wake_us / 1000.0 / timed_wakes(s) : NAN, 2);
   jnum(p, end, "settle_avg_ms", st.checks ? st.sum_ready_us / 1000.0 / st.checks : NAN, 2);
   jnum(p, end, "full_wakes", st.full_wakes, 0);
   jnum(p, end, "full_awake_s", st.full_awake_ms / 1000.0, 0);
@@ -808,6 +912,11 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "battery_v", batt_v, 3);
   jnum(p, end, "battery_pct", batt_pct, 1);
   jnum(p, end, "rssi", rssi, 0);
+#if BOX2_ULP
+  jstr(p, end, "checker", s.ulp.failed >= ulp::GIVE_UP_AFTER ? "main" : "ulp");
+  jnum(p, end, "ulp_traps", s.ulp.traps, 0);
+  jnum(p, end, "ulp_silent", s.ulp.silent, 0);
+#endif
   if (p > buf && p[-1] == ',') p--;
   *p++ = '}';
   *p = '\0';
