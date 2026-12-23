@@ -48,15 +48,16 @@ a{color:var(--go)}
 /*MATH*/
 // The same QUADCAL measurements tools/quad_cal_fit.py reads. x, y: place on the
 // plate seen from above, front at the bottom. cell: the one that should carry most.
-// Once round the plate, then the centre, with an empty reading after every third spot.
+// The corners, the edges, then the centre, with an empty reading between groups. Corners first:
+// only they show a cell that is dead or in the wrong place.
 // Cells as this box is wired: 1 front right, 2 front left, 3 back right, 4 back left.
 const STEPS=[
  {k:'empty',n:'Empty plate'},
- {n:'Front left corner',x:0,y:1,cell:1},{n:'Front middle',x:.5,y:1},{n:'Front right corner',x:1,y:1,cell:0},
+ {n:'Front left corner',x:0,y:1,cell:1},{n:'Front right corner',x:1,y:1,cell:0},{n:'Back right corner',x:1,y:0,cell:2},{n:'Back left corner',x:0,y:0,cell:3},
  {k:'empty',n:'Empty again'},
- {n:'Right middle',x:1,y:.5},{n:'Back right corner',x:1,y:0,cell:2},{n:'Back middle',x:.5,y:0},
+ {n:'Front middle',x:.5,y:1},{n:'Right middle',x:1,y:.5},{n:'Back middle',x:.5,y:0},{n:'Left middle',x:0,y:.5},
  {k:'empty',n:'Empty again'},
- {n:'Back left corner',x:0,y:0,cell:3},{n:'Left middle',x:0,y:.5},{n:'Centre',x:.5,y:.5},
+ {n:'Centre',x:.5,y:.5},
  {k:'empty',n:'Empty, last time'}];
 const CELL=['front right','front left','back right','back left'];
 const sumAbs=a=>a.reduce((s,v)=>s+Math.abs(v),0);

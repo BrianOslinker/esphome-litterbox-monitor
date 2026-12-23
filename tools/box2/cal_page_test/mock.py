@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 PAGE = Path(__file__).resolve().parents[3] / "components/cal_page/index.html"
-SPOTS = [None, (.08, .92), (.5, .92), (.92, .92), None, (.92, .5), (.92, .08), (.5, .08), None, (.08, .08), (.08, .5), (.5, .5), None]
+SPOTS = [None, (.08, .92), (.92, .92), (.92, .08), (.08, .08), None, (.5, .92), (.92, .5), (.5, .08), (.08, .5), None, (.5, .5), None]
 G = [.0102, .0094, -.0099, .0105]  # g per count; cell 3's signal wires swapped
 Z = [81000., -12000., 50000., 23000.]
 stiff, swap = "--stiff" in sys.argv, "--swap" in sys.argv
