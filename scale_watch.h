@@ -27,11 +27,13 @@ class ScaleWatch {
       last_ms_ = now_ms;
     }
     // Latched, so the 49-day wrap of millis() can't end a long silence.
-    if (now_ms - last_ms_ >= limit_ms_) silent_ = true;
+    if (now_ms - last_ms_ >= limit_ms_) silent_ = was_silent_ = true;
     return silent_;
   }
   /** As of the last check(). */
   bool silent() const { return silent_; }
+  /** It has gone silent at some point since the start. */
+  bool was_silent() const { return was_silent_; }
 
  private:
   uint32_t limit_ms_ = 10000;
@@ -39,6 +41,7 @@ class ScaleWatch {
   float last_counts_ = NAN;
   bool started_ = false;
   bool silent_ = false;
+  bool was_silent_ = false;
 };
 
 inline ScaleWatch &get_scale_watch() {

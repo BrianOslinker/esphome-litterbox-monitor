@@ -199,9 +199,10 @@ globals:
     initial_value: "false"
     restore_value: False
 
-  # This event was opened when readings came back after a silence. Whatever
-  # moved the level meanwhile wasn't seen, so on its own it is no scoop.
-  - id: after_silence
+  # This event was opened with something already going on: readings back after
+  # a silence, or a start with the box in use. What came before wasn't seen, so
+  # a lower level is no scoop by itself, and "no elimination" isn't certain.
+  - id: partly_seen
     type: bool
     initial_value: "false"
     restore_value: False
@@ -314,6 +315,7 @@ esphome:
       # unpublished until the first visit ended. With no event open it is
       # empty by definition, so say so rather than leaving it unknown.
       - lambda: 'id(state_machine_state).publish_state("empty");'
+      - script.execute: catch_early_cat
       - script.execute: restore_totals
       # The kept values (Litter Added, last visit, ...) come back from flash:
       # publish them once now. They update themselves after that, so no
@@ -378,9 +380,10 @@ api:
               return;
             }
             // Negative would make every reading match the cat; grams would
-            // make none. 0 clears the slot.
-            if (!(weight >= 0.0f && weight <= 20.0f)) {
-              ESP_LOGE("CAT", "Invalid weight %.2f. Must be 0-20 kg (0 clears).", weight);
+            // make none; a tiny one makes the waste itself weigh like a cat
+            // that never left. 0 clears the slot.
+            if (!(weight == 0.0f || (weight >= 1.0f && weight <= 20.0f))) {
+              ESP_LOGE("CAT", "Invalid weight %.2f. Must be 1-20 kg (0 clears).", weight);
               return;
             }
             id(cat_weights)[cat - 1] = weight;
@@ -391,11 +394,11 @@ api:
       variables:
         known_weight_kg: float
       then:
-        # The button path can't get here without a tare, and its weight
-        # can't be 0; a service call can do both and wreck the calibration.
+        # The button path can't get here without a tare, and its weight is
+        # 1-40 kg; a service call could pass grams, or next to nothing.
         - if:
             condition:
-              lambda: 'return id(calibration_tare_temp) != 0.0f && known_weight_kg > 0.0f;'
+              lambda: 'return id(calibration_tare_temp) != 0.0f && known_weight_kg >= 0.5f && known_weight_kg <= 40.0f;'
             then:
               - script.execute:
                   id: calibrate_weight
@@ -404,7 +407,7 @@ api:
               - logger.log:
                   level: ERROR
                   tag: calibration
-                  format: "Ignored: run calibration_tare first, and pass a known weight above 0 kg"
+                  format: "Ignored: run calibration_tare first, and pass a known weight of 0.5-40 kg"
 
 # Carries only the visit record (see visit_blob.h). A null topic prefix
 # keeps every entity off MQTT — including the 10 Hz raw sensor — and turns
@@ -1247,7 +1250,8 @@ binary_sensor:
     name: "Scale Problem"
     device_class: problem
     entity_category: diagnostic
-    lambda: 'return get_scale_watch().check(millis());'
+    # Not before the first calibration: every reading is out of range then.
+    lambda: 'return id(calibration_coefficient) != 1.0f && get_scale_watch().check(millis());'
     on_press:
       - script.execute: scale_lost
     on_release:
@@ -1364,11 +1368,25 @@ button:
     name: "Reset Clean"
     icon: mdi:reload
     on_press:
-      - script.execute: reset_event
-      - lambda: !lambda |-
-          id(waste_weight).publish_state(0);
-          id(visits).publish_state(0);
-          id(litter_weight).publish_state(id(hx711_raw_value).state - (id(litterbox_weight).state/1000.0));
+      # What it reads now becomes the new zero, so not while it moves.
+      - wait_until:
+          condition:
+            binary_sensor.is_off: vibration_detected
+          timeout: 10s
+      - if:
+          condition:
+            lambda: 'return id(vibration_detected).state || get_scale_watch().silent();'
+          then:
+            - logger.log:
+                level: WARN
+                tag: clean
+                format: "Reset Clean ignored: the reading isn't steady. Try again with nothing moving."
+          else:
+            - script.execute: reset_event
+            - lambda: !lambda |-
+                id(waste_weight).publish_state(0);
+                id(visits).publish_state(0);
+                id(litter_weight).publish_state(id(hx711_raw_value).state - (id(litterbox_weight).state/1000.0));
   # Leave the box untouched for 5 minutes: measures how still this board
   # reads (see Scale Noise and Minimum Still Limit).
   - platform: template
@@ -1446,6 +1464,7 @@ script:
                 if (!get_box_monitor().ready() || id(vibration_detected).state || std::isnan(raw_kg)) {
                   ESP_LOGW("totals", "No steady reading after power-up; totals stay unknown");
                   id(forget_totals).execute();
+                  if (id(activity_detected).state) id(begin_partly_seen).execute();
                   return;
                 }
                 const float floor_g = -(${min_clean_event_weight});
@@ -1455,9 +1474,12 @@ script:
                   float w = id(cat_weights)[i];
                   if (w > 0.0f && (min_cat_kg == 0.0f || w < min_cat_kg)) min_cat_kg = w;
                 }
-                const PowerUp what = judge_power_up(delta_g, get_box_monitor().absent(), floor_g,
+                PowerUp what = judge_power_up(delta_g, get_box_monitor().absent(), floor_g,
                                                     get_box_monitor().config().lid_g, ${lid_tolerance},
                                                     min_cat_kg * 1000.0f);
+                // Quiet for a while since the start: a lower reading may be the
+                // same loose wire.
+                if (what == PowerUp::SCOOPED && get_scale_watch().was_silent()) what = PowerUp::HEAVIER;
                 switch (what) {
                   case PowerUp::UNCHANGED:
                     ESP_LOGI("totals", "Box unchanged while off (%+.0f g): totals restored", delta_g);
@@ -1480,10 +1502,9 @@ script:
                     ESP_LOGI("totals", "%s at power-up: totals unknown until the next clean, tare held",
                              what == PowerUp::BOX_AWAY ? "Box away" : "Something heavy on the box");
                     id(forget_totals).execute();
-                    // Activity that was already on when the box started opens
-                    // no event by itself. This one ends when the cat has left
-                    // or the box is back, judged against the old tare.
-                    if (id(activity_detected).state) id(begin_event).execute();
+                    // Ends when the cat has left or the box is back, judged
+                    // against the old tare.
+                    if (id(activity_detected).state) id(begin_partly_seen).execute();
                     return;
                 }
                 // An open event tares when it ends.
@@ -1525,9 +1546,26 @@ script:
     then:
       - lambda: !lambda |-
           ESP_LOGW("SCALE", "Readings are back");
+          id(begin_partly_seen).execute();
+
+  - id: begin_partly_seen
+    then:
+      - lambda: !lambda |-
           if (id(event_open)) return;
           id(begin_event).execute();
-          id(after_silence) = id(event_open);
+          id(partly_seen) = id(event_open);
+
+  # Activity that is already on when the monitor starts opens no event (a first
+  # state sets off no trigger). A cat in the box then, or one that gets in
+  # during the first seconds, would leave no record and a stale tare.
+  - id: catch_early_cat
+    then:
+      - wait_until:
+          condition:
+            lambda: 'return id(occupancy_detected).state && id(activity_detected).state;'
+          timeout: 15s
+      - lambda: !lambda |-
+          if (id(occupancy_detected).state && id(activity_detected).state) id(begin_partly_seen).execute();
 
   # Zero the daily counters once the date has moved on. Runs at midnight and
   # on every clock sync, so a midnight spent powered off still gets its reset.
@@ -1579,7 +1617,7 @@ script:
       - lambda: !lambda |-
           if (id(event_open) || get_scale_watch().silent()) return;
           id(event_open) = true;
-          id(after_silence) = false;
+          id(partly_seen) = false;
           id(event_start) = millis();
           get_analyzer().init(id(cat_weights), 5);
           get_analyzer().set_duration_rule(${duration_rule_cat}, ${duration_rule_pee_max},
@@ -1663,7 +1701,7 @@ script:
             visit = &get_analyzer().finalize(
                 get_weight_buf(), id(cat_weights), 5,
                 id(elimination_std_dev_threshold).state);
-            if (silent || id(after_silence)) get_analyzer().doubt_no_elimination();
+            if (silent || id(partly_seen)) get_analyzer().doubt_no_elimination();
             ESP_LOGI("SA", "Event: cat=%.0fg avg=%.0fg (%s) waste=%.0fg type=%s cat_idx=%d periods=%d dur=%ds",
                      visit->cat_weight, visit->cat_weight_avg, weight_method_str(visit->weight_method),
                      visit->waste_weight,
@@ -1685,8 +1723,8 @@ script:
           if (silent) box.kind = BoxEventKind::NONE;
           // The scale can come back reading low (a loose wire does that), so
           // only hands seen on the box make it a scoop.
-          if (id(after_silence) && box.kind == BoxEventKind::SCOOP && !box.handled) {
-            ESP_LOGW("BOX", "Lighter after the silence, but nobody was seen at the box: not a scoop");
+          if (id(partly_seen) && box.kind == BoxEventKind::SCOOP && !box.handled) {
+            ESP_LOGW("BOX", "Lighter, but nobody was seen at the box: not a scoop");
             box.kind = BoxEventKind::NONE;
           }
           // The lid going back on is not waste (nor a cat still inside), and
@@ -1900,7 +1938,8 @@ script:
           } else if (silent) {
             // The lid's coming or going was seen: the tare follows it.
             id(tare_value) += box.lid_delta_g / 1000.0f - zero_kg;
-            id(suppress_visit) = false;
+            // suppress_visit stays: a cat the timeout already counted is still
+            // the same visit when the readings return.
           } else if (cat_inside) {
             id(suppress_visit) = true;
           } else {
@@ -1943,7 +1982,7 @@ script:
           blob_end.continued = continued;
           // Marked as not to be trusted: the hub keeps it without a verdict.
           blob_end.low_end = low_end || silent ||
-                             (id(after_silence) && !cat_event && kind == BoxEventKind::NONE);
+                             (id(partly_seen) && !cat_event && kind == BoxEventKind::NONE);
           blob_end.silent = silent;
           blob_end.recovered_g = recovered ? hold_off_kg * 1000.0f : 0.0f;
           blob_end.visit = visit;
@@ -1967,6 +2006,7 @@ script:
             ESP_LOGW("BLOB", "Visit %lld not recorded: no journal entry", (long long) blob_end.id);
           }
           id(event_start) = 0;
+          id(save_soon).execute();
       # Closed by the timeout or by settled litter: the scale is still busy.
       - if:
           condition:
@@ -1989,13 +2029,21 @@ script:
           get_visit_store().discard();
           id(suppress_visit) = false;
           id(low_hold_ms) = 0;
-          id(after_silence) = false;
+          id(partly_seen) = false;
           id(cat_detected).publish_state(false);
           if (!std::isnan(id(hx711_raw_value).state)) {  // none yet since the start
             id(tare_value) = id(hx711_raw_value).state;
             id(auto_tare_value) = 0;
           }
           id(event_start) = 0;
+  # Settings are written to flash once a minute; pulling the plug sooner would
+  # lose the visit just counted and its tare. The globals hand their values
+  # over once a second, hence the wait.
+  - id: save_soon
+    mode: restart
+    then:
+      - delay: 2s
+      - lambda: 'global_preferences->sync();'
   # Begin a countdown for event timeout
   - id: event_timeout
     mode: restart
@@ -2082,6 +2130,14 @@ script:
                   id(calibration_step).publish_state("No weight seen – press to re-tare");
                   return;
                 }
+
+                // The box's own tare, in the new units: the same counts.
+                float tare_counts = (id(tare_value) + id(auto_tare_value)) * id(calibration_coefficient) +
+                                    id(calibration_tare);
+                id(tare_value) = (tare_counts - id(calibration_tare_temp)) / new_coefficient;
+                id(auto_tare_value) = 0;
+                id(low_hold_ms) = 0;
+                get_box_monitor().recalibrated(id(tare_value) * 1000.0f);
 
                 id(calibration_tare) = id(calibration_tare_temp);
                 id(calibration_coefficient) = new_coefficient;
