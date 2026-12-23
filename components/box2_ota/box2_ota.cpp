@@ -10,11 +10,8 @@
 #include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
-#include <hal/rwdt_ll.h>
-#include <hal/wdt_hal.h>
 #include <nvs.h>
 #include <sdkconfig.h>
-#include <soc/rtc.h>
 
 #include "esphome/components/json/json_util.h"
 #include "esphome/components/wifi/wifi_component.h"
@@ -22,6 +19,7 @@
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
 
+#include "sleep_watchdog.h"
 #include "box2_power.h"  // the broker echo, running_build()
 
 #ifndef USE_OTA_ROLLBACK
@@ -66,19 +64,6 @@ RTC_DATA_ATTR static bool s_rtc_on_probation = false;
 // Our own waiter: box2::echo() belongs to the visit store's task. Used for the
 // self-test on trial, and for the notice otherwise.
 static box2::Echo s_echo;
-
-/** The RTC watchdog resets the whole chip after `ms`; 0 turns it off. It stops during sleep unless `in_sleep`. */
-static void set_rtc_watchdog(uint32_t ms, bool in_sleep = false) {
-  wdt_hal_context_t wdt;
-  wdt_hal_init(&wdt, WDT_RWDT, 0, false);  // also stops the bootloader's
-  if (ms == 0) return;
-  uint32_t ticks = static_cast<uint32_t>(static_cast<uint64_t>(ms) * rtc_clk_slow_freq_get_hz() / 1000);
-  wdt_hal_write_protect_disable(&wdt);
-  wdt_hal_config_stage(&wdt, WDT_STAGE0, ticks, WDT_STAGE_ACTION_RESET_RTC);
-  if (in_sleep) rwdt_ll_set_pause_in_sleep_en(wdt.rwdt_dev, false);
-  wdt_hal_enable(&wdt);
-  wdt_hal_write_protect_enable(&wdt);
-}
 
 /** From here on, sleep under the watchdog or not (box2::enter_sleep()). */
 static void guard_sleep(bool on) {

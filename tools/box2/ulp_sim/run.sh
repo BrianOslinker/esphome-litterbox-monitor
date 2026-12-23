@@ -25,7 +25,7 @@ finish() {
   done
   JOBS=()
 }
-for s in idle cat threshold drift broken late same cut awkward not_now wrong_status wraps long_run speed no_skip; do
+for s in idle cat step threshold drift broken late same cut awkward not_now wrong_status wraps long_run speed no_skip; do
   job $s "$OUT/sim_test" "$ELF" $s
 done
 job host_suite "$OUT/suite" "$ELF"

@@ -12,6 +12,18 @@ c++ -std=c++17 -Wall -Wno-unused-variable -Itools/box2/host_test/stub -I. tools/
 ```
 Ends with `ALL OK`.
 
+`event_test.cpp` covers the first event of a wake: a box that comes back after a
+long time off the scale, a brief bump, a cat that was there from the start. It
+uses the real box tracker (`state_analyzer.h`). `watchdog_test.cpp` covers the
+watchdog that guards the sleeps of a new firmware, against a model of its
+registers and of what ESP-IDF 6.1.1 does before sleeping. That the chip does the
+same needs a bench test.
+
+```bash
+for t in event_test watchdog_test; do c++ -std=c++17 -Wall -Itools/box2/host_test/stub -I. tools/box2/host_test/$t.cpp -o /tmp/$t && /tmp/$t; done
+```
+Each ends with `ALL OK`.
+
 ## The ULP version
 
 `ulp_test.cpp` covers the idle check on the ULP (`box2_ulp_logic.h`, the same

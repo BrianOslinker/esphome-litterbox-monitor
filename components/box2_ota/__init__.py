@@ -35,6 +35,9 @@ AUTO_LOAD = ["json", "watchdog"]
 #   logger in litterbox-2.yaml keeps that quiet)
 # - ota_backend_esp_idf.cpp: begin() clears the other slot's entry in otadata,
 #   nothing but end() switches the boot slot, and it checks the MD5 first
+# - ESP-IDF's rtc_sleep.c and sleep_modes.c (esp32s3): rtc_sleep_init() is the
+#   last to say whether the RTC watchdog pauses in sleep, by cfg.rtc_wdt_en, and
+#   one that is already on is left as it is (sleep_watchdog.cpp)
 CHECKED_VERSIONS = ("2026.12.2",)
 
 CONF_SCALE_ID = "scale_id"
@@ -127,3 +130,7 @@ async def to_code(config):
     # The bootloader's 9 s watchdog keeps running until Box2Ota::start(), so a
     # hang before ESPHome's own watchdog starts ends in a reset as well.
     add_idf_sdkconfig_option("CONFIG_BOOTLOADER_WDT_DISABLE_IN_USER_CODE", True)
+    # Our own watchdog has to run on while a new firmware sleeps, or one that
+    # never wakes is never undone: see sleep_watchdog.cpp. Without this flag it
+    # doesn't link.
+    cg.add_build_flag("-Wl,--wrap=rtc_sleep_init")

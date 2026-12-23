@@ -184,7 +184,7 @@ struct Rig {
 #define SAME(f) CHECK(l.f == m.f, "%s: ULP %lld, native %lld in run %u", #f, (long long) l.f, (long long) m.f, sh().runs)
       SAME(base); SAME(learn_sum); SAME(last); SAME(last_confirm); SAME(checks); SAME(timeouts); SAME(late_reads);
       SAME(false_wakes); SAME(slept); SAME(skip); SAME(has_base); SAME(has_last); SAME(has_confirm); SAME(learn_n);
-      SAME(faults_in_row); SAME(fault_told); SAME(missing); SAME(wake);
+      SAME(faults_in_row); SAME(fault_told); SAME(missing); SAME(wake); SAME(step_n);
 #undef SAME
       CHECK(l.checks == 0 || (a.delta == b.delta && a.outcome == b.outcome), "log: %d/%d %u/%u", a.delta, b.delta, a.outcome, b.outcome);
       CHECK(sh().cur == nat.cur && sh().runs == nat.runs && sh().awake_runs == nat.awake_runs && w.stopped == n.stopped, "run counts");
@@ -262,6 +262,42 @@ static void cat() {
     CHECK(r.live().false_wakes == 1 && r.w.wakes.empty(), "%u false", r.live().false_wakes);
   }
   printf("  woke in the same check, or the next if it came after the reading\n");
+}
+
+/** A change of 30-99 g: a wake once it has lasted, if the main CPU allows that. */
+static void step() {
+  auto rig = [](Rig &r, int checks) { r.config([=](box2u_shared_t &s) { s.cfg.step_checks = checks, s.cfg.has_offset = 1; }); };
+  for (double g : {-60.0, 45.0, 0.0}) {
+    Rig r;
+    rig(r, BOX2U_STEP_CHECKS);
+    r.grams = [=](int n, int) { return n > 20 ? 5000 + g : 5000; };
+    int run = 0;
+    while (!r.live().wake && run < 60) { r.run(); r.next(); run++; }
+    CHECK(run == (g ? 20 + BOX2U_STEP_CHECKS : 60) && r.live().wake == (g ? BOX2U_WAKE_STEP : 0), "%.0f g: woke at check %d", g, run);
+  }
+  {  // Back in between, or to the other side: it starts again.
+    Rig r;
+    rig(r, BOX2U_STEP_CHECKS);
+    r.grams = [](int n, int) { return n % 6 ? 5060 : n % 12 ? 5000 : 4940; };
+    r.runs(100);
+    CHECK(r.w.wakes.empty(), "woke");
+  }
+  {  // Not allowed.
+    Rig r;
+    rig(r, 0);
+    r.grams = [](int n, int) { return n > 20 ? 4940 : 5000; };
+    r.runs(100);
+    CHECK(r.w.wakes.empty() && r.live().step_n == -BOX2U_STEP_CHECKS, "woke, or %d", r.live().step_n);
+  }
+  for (bool known : {true, false}) {  // from the first check on: no baseline, unless the offset isn't known
+    Rig r(false, 5000, false);
+    rig(r, 0);
+    r.config([=](box2u_shared_t &s) { s.cfg.has_offset = known; });
+    r.grams = [](int, int) { return 4940; };
+    r.runs(3);
+    CHECK(r.live().has_base == !known, "baseline %d", r.live().has_base);
+  }
+  printf("  woke at the %dth check in a row, not before, and not if it isn't allowed\n", BOX2U_STEP_CHECKS);
 }
 
 static void threshold() {
@@ -427,7 +463,7 @@ static void late() {
 static void same() {
   std::mt19937 rng(20261223);
   std::uniform_real_distribution<double> u(0, 1);
-  int checks = 0, visits = 0, faults = 0, falses = 0, lates = 0;
+  int checks = 0, visits = 0, steps = 0, faults = 0, falses = 0, lates = 0;
   for (int s = 0; s < 1200; s++) {
     Rig r(s & 1, 3000 + 4000 * u(rng), s % 3);
     const double noise = 3 * u(rng) * u(rng) * 10, base = 3000 + 4000 * u(rng), d = u(rng) - 0.5;
@@ -436,6 +472,8 @@ static void same() {
     r.config([&](box2u_shared_t &c) {
       c.cfg.wake = q_of((0.03 + 0.2 * u(rng)) * COEF) * 0 + q_of((0.03 + 0.001 * (seed % 200)) * COEF);
       c.cfg.has_warm = s % 5 != 0;
+      c.cfg.has_offset = s % 2;
+      c.cfg.step_checks = s % 4 ? BOX2U_STEP_CHECKS : 0;
       c.cfg.has_first_ref = s % 7 != 0;
       c.cfg.learn_tick = (seed >> 8) % 10000000;
       c.cfg.warm = c.cfg.first_ref = q_of(counts_of(base));
@@ -445,6 +483,7 @@ static void same() {
     r.grams = [=](int n, int k) {
       double g = base + d * n;
       const uint32_t h = hash32(n, 77, seed), e = hash32(n, k, seed);
+      if (n / 40 % 2) g += (int) (seed % 160) - 80;      // scooped or topped up a little
       if (h % 40 == 0) g += (int) (h >> 8) % 400;       // a nudge, for one check
       if (h % 97 == 0) g += 4000;                       // a cat
       if (e % 60 == 0) g += (int32_t) e / 100000.0;     // a wild reading
@@ -460,6 +499,7 @@ static void same() {
       r.both([&](World &x) { for (int c = 0; c < 4; c++) x.hx.stuck[c] = h % 30 == 0 && h >> (8 + c) & 1 ? (h & 4096 ? Hx::HIGH : Hx::LOW) : Hx::FINE; });
       r.run();
       if (r.live().wake) {
+        steps += r.live().wake == BOX2U_WAKE_STEP;
         visits += r.live().wake == BOX2U_WAKE_VISIT, faults += r.live().wake == BOX2U_WAKE_FAULT;
         r.heard();
         if (h & 1) r.config([](box2u_shared_t &c) { c.live[c.cur & 1].fault_told = 0; });
@@ -470,9 +510,9 @@ static void same() {
     checks += r.live().checks, falses += r.live().false_wakes, lates += r.live().late_reads;
     if (g_scenario_fails > 3) break;
   }
-  printf("  %d random checks, every result equal to the native C code's to the last bit: %d visits, %d faults, %d false, %d late\n",
-         checks, visits, faults, falses, lates);
-  CHECK(checks > 100000 && visits > 500 && faults > 500 && falses > 500 && lates > 1000, "too little happened");
+  printf("  %d random checks, every result equal to the native C code's to the last bit: %d visits, %d steps, %d faults, %d false, %d late\n",
+         checks, visits, steps, faults, falses, lates);
+  CHECK(checks > 100000 && visits > 500 && steps > 500 && faults > 500 && falses > 500 && lates > 1000, "too little happened");
 }
 
 enum Kind { IDLE_CHECK, CAT_CHECK, FAULT_CHECK, SKIP_RUN, KINDS };
@@ -750,7 +790,7 @@ int main(int argc, char **argv) {
   if (argc < 2) { printf("usage: sim_test ulp_main.elf [scenario ...]\n"); return 2; }
   g_elf = argv[1];
   struct { const char *name; void (*f)(); } all[] = {
-      {"idle", idle}, {"cat", cat}, {"threshold", threshold}, {"drift", drift}, {"broken", broken}, {"late", late},
+      {"idle", idle}, {"cat", cat}, {"step", step}, {"threshold", threshold}, {"drift", drift}, {"broken", broken}, {"late", late},
       {"same", same}, {"cut", cut}, {"awkward", awkward}, {"not_now", not_now}, {"wrong_status", wrong_status}, {"wraps", wraps},
       {"long_run", long_run}, {"speed", speed}, {"no_skip", no_skip}};
   int done = 0;

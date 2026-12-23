@@ -9,6 +9,7 @@ uint32_t g_cal = 7; uint64_t g_rtc_us, g_rtc_ticks;
 #include <cfloat>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <map>
 #include <string>
 // scale: 0 kg = 100000 counts, 20000 counts/kg -> 1 g = 20 counts
@@ -983,7 +984,8 @@ static void test_learning_disturbed() {
     for (int i = 1; i <= 40; i++) assert(run_boot(5000 + cold(i)) == Mode::CHECK);
     assert(std::fabs(s.cold_off_g - 15) < 0.5);
     sleep_from_firmware(5000);
-    for (int i = 1; i <= 60; i++) assert(run_boot(5000 + cold(i) + (i > 20 ? step : 0)) == Mode::CHECK);
+    for (int i = 1; i < 20 + box2::STEP_CHECKS; i++)
+      assert(run_boot(5000 + cold(i) + (i > 20 ? step : 0)) == Mode::CHECK);
     assert(std::fabs(s.cold_off_g - 15) < 0.5);
     assert(std::fabs(box2::boot().est_warm_g - 5000) < 1);  // where it stood; the step is for the firmware to judge
   }
@@ -1153,8 +1155,116 @@ static void test_plausible_coef() {
   assert(!plausible_coef(NAN) && !plausible_coef(INFINITY));
   printf("plausible calibration ok\n");
 }
+/** 40 quiet checks: warm at 5000 g, a cold offset of 15 g learned. */
+static void quiet_night() {
+  box2::state().step_wakes = 0;
+  sleep_from_firmware(5000);
+  box2::state().fault_told = false;
+  box2::state().since_hb_ms = 0;
+  for (int i = 0; i < 40; i++) assert(run_boot(5015) == box2::Mode::CHECK);
+  assert(std::fabs(box2::state().cold_off_g - 15) < 0.1);
+}
+// Scooped or topped up by less than the Wake Threshold while asleep: judged now,
+// not at the next check-in, or a visit before that is measured from the wrong level.
+static void test_step_asleep() {
+  using box2::Mode;
+  auto &s = box2::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  for (float step : {-32.0f, 45.0f, -60.0f, 99.0f}) {
+    quiet_night();
+    const uint32_t wakes = s.st.visit_wakes;
+    for (int i = 1; i < box2::STEP_CHECKS; i++) assert(run_boot(5015 + step) == Mode::CHECK);
+    assert(run_boot(5015 + step) == Mode::VISIT && box2::boot().step && s.st.visit_wakes == wakes + 1);
+    assert(std::fabs(box2::boot().wake_reading_g - (5015 + step)) < 0.1);
+    assert(std::fabs(box2::boot().est_warm_g - 5000) < 0.5);  // judged from where it stood
+  }
+  // It has to last: back in between, or to the other side, and the count starts again.
+  quiet_night();
+  for (int round = 0; round < 5; round++) {
+    for (int i = 1; i < box2::STEP_CHECKS; i++) assert(run_boot(5015 - 60) == Mode::CHECK);
+    assert(run_boot(round & 1 ? 5015 : 5015 + 60) == Mode::CHECK);
+  }
+  // Nor does drift, however far it goes in the end.
+  quiet_night();
+  for (int i = 1; i <= 400; i++) assert(run_boot(5015 - i * 0.5f) == Mode::CHECK);
+  // A cat is a cat, not a step.
+  quiet_night();
+  assert(run_boot(5015 - 60) == Mode::CHECK);
+  assert(run_boot(5015 + 5400) == Mode::VISIT && !box2::boot().step);
+  // At most so many between two check-ins, whatever the scale does.
+  quiet_night();
+  int woke = 0;
+  float level = 5015;
+  for (int i = 0; i < 500; i++) {
+    if (i % 20 == 0) level += i % 40 ? 60 : -60;
+    if (run_boot(level) == Mode::VISIT) {
+      woke++;
+      sleep_from_firmware(level - 15);
+    }
+  }
+  assert(woke == box2::STEP_WAKES);
+  s.since_hb_ms = 3600000;
+  assert(run_boot(level) == Mode::HEARTBEAT);
+  sleep_from_firmware(level - 15);
+  assert(s.step_wakes == 0);
+  // Not while the warm-up trace waits: a full wake would warm the cells.
+  quiet_night();
+  s.trace_after_ms = 100000000;
+  for (int i = 0; i < 30; i++) assert(run_boot(5015 - 60) == Mode::CHECK);
+  s.trace_after_ms = 0;
+  printf("step while asleep ok\n");
+}
+// weighing6: a change before the first check after falling asleep.
+static void test_first_check_off() {
+  using box2::Mode;
+  auto &s = box2::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  quiet_night();
+  sleep_from_firmware(5000);
+  for (int i = 1; i < box2::STEP_CHECKS; i++) {
+    assert(run_boot(4940 + 10) == Mode::CHECK);
+    assert(std::isnan(s.base_g));  // no baseline from a box that isn't where it was left
+  }
+  assert(run_boot(4950) == Mode::VISIT && box2::boot().step);
+  assert(std::fabs(box2::boot().est_warm_g - 5000) < 0.1);
+  // If the learned offset is what's wrong, it can't stay: it is learned afresh.
+  sleep_from_firmware(5000);
+  assert(std::isnan(s.cold_off_g));
+  for (int i = 0; i < 40; i++) assert(run_boot(4950) == Mode::CHECK);
+  assert(std::fabs(s.cold_off_g + 50) < 0.1);
+  // Never learned yet: a large offset is no change.
+  sleep_from_firmware(5000);
+  s.cold_off_g = NAN;
+  for (int i = 0; i < 40; i++) assert(run_boot(5040) == Mode::CHECK);
+  assert(std::fabs(s.cold_off_g - 40) < 0.1);
+  printf("first check off ok\n");
+}
+// sleep21: a repaired cell is no longer named.
+static void test_mended_cell() {
+  using box2::Mode;
+  auto &s = box2::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  quiet_night();
+  g_dead = true;
+  assert(run_boot(5015) == Mode::HEARTBEAT && s.missing_mask == 0xF);
+  sleep_from_firmware(NAN);
+  assert(run_boot(5015) == Mode::CHECK && s.missing_mask == 0xF);
+  g_dead = false;
+  assert(run_boot(5015) == Mode::CHECK && s.missing_mask == 0);
+  printf("mended cell ok\n");
+}
+
 int main() {
   using box2::Mode;
+  // BOX2_TEST=<name>: only that one, of those that need nothing from the rest.
+  if (const char *only = getenv("BOX2_TEST")) {
+    g_cause = 0;
+    run_boot(5000);
+    if (!strcmp(only, "step_asleep")) return test_step_asleep(), 0;
+    if (!strcmp(only, "first_check_off")) return test_first_check_off(), 0;
+    if (!strcmp(only, "mended_cell")) return test_mended_cell(), 0;
+    return 2;
+  }
   // power-on: maintenance
   g_cause = 0;
   assert(run_boot(5000) == Mode::MAINTENANCE);
@@ -1253,6 +1363,9 @@ int main() {
   test_last_look();
   test_trace_limit();
   test_sleep_guard();
+  test_step_asleep();
+  test_first_check_off();
+  test_mended_cell();
   test_plausible_coef();
   printf("ALL OK\n");
 }
