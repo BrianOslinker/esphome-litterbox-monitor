@@ -12,7 +12,7 @@
 # reading). Then this firmware runs exactly as box 1 does (10 SPS, the same
 # state machine, journal and visit record), with Wi-Fi and MQTT instead of
 # the native API, and sleeps again once the event is closed and the scale is
-# back near its tare. See ~/smart-litterbox/docs/BOX2-FIRMWARE.md.
+# back near its tare. See ~/smart-litterbox/docs/BATTERY-FIRMWARE.md.
 #
 # Wake modes: a power-on, reset or BOOT-button press stays up for
 # Maintenance Time (web page, calibration, OTA, USB flashing); a heartbeat
@@ -227,6 +227,12 @@ globals:
     type: uint32_t
     initial_value: "0"
 
+  # Debug Mode: minutes it has been on. Saved, so restarts don't extend it.
+  - id: debug_minutes
+    type: int
+    restore_value: True
+    initial_value: "0"
+
   ## General state
 
   # Known cat weights
@@ -388,8 +394,8 @@ globals:
 
 esphome:
   name: litterbox-2
-  friendly_name: Litterbox 2
-  comment: Battery litterbox (box 2), deep-sleep polling
+  friendly_name: Battery Litter Box
+  comment: Battery litter box, deep-sleep polling
   includes:
     - state_analyzer.h
     - visit_blob.h
@@ -599,7 +605,7 @@ wifi:
   # learned offset, and start maintenance again. Every full wake tries anew.
   reboot_timeout: 0s
   ap:
-    ssid: "Litterbox 2 Fallback Hotspot"
+    ssid: "Battery Litter Box Hotspot"
     password: !secret litterbox_ap_password
     # Away from home Wi-Fi (the bench): the hotspot comes up this soon.
     ap_timeout: 20s
@@ -1300,6 +1306,14 @@ text_sensor:
     entity_category: diagnostic
     update_interval: never
 
+  # Why it is awake, or that it would sleep but for Debug Mode.
+  - platform: template
+    id: sleep_status
+    name: "Sleep Status"
+    icon: "mdi:sleep"
+    entity_category: diagnostic
+    update_interval: never
+
   - platform: template
     id: elimination_type_sensor
     lambda: |-
@@ -1688,6 +1702,7 @@ button:
     icon: mdi:sleep
     entity_category: config
     on_press:
+      - switch.turn_off: debug_mode
       - script.execute:
           id: box2_sleep
           reason: "Sleep Now"
@@ -1704,6 +1719,7 @@ button:
     icon: mdi:thermometer-lines
     entity_category: config
     on_press:
+      - switch.turn_off: debug_mode
       - lambda: |-
           box2::state().since_warm_ms = 0;
           box2::state().trace_after_ms = ${warmup_trace_wait_min} * 60000UL;
@@ -1919,7 +1935,45 @@ interval:
             default:
               break;
           }
-          if (why != nullptr) id(box2_sleep).execute(why);
+          bool debug = id(debug_mode).state;
+          box2::SleepFacts facts{};
+          facts.debug = debug;
+          facts.would_sleep = why;
+          facts.mode = mode;
+          facts.uploading = ota::UpdateLock::any_held();
+          facts.calibrated = calibrated;
+          facts.held = id(maintenance_hold);
+          facts.cal_page = id(calibration_page).in_use();
+          float left_min = id(maintenance_minutes).state - (now - id(maint_start_ms)) / 60000.0f;
+          facts.maint_left_min = left_min > 0.0f ? static_cast<int>(ceilf(left_min)) : 0;
+          facts.rest = rest;
+          facts.rest_long = idle_long;
+          facts.visit_open = visit_open;
+          facts.active = active;
+          facts.off_g = tared * 1000.0f;
+          facts.missing_mask = cells->missing_mask();
+          facts.wifi = wifi::global_wifi_component->is_connected();
+          facts.broker = id(mqtt_client).is_connected();
+          facts.visits_waiting = get_visit_store().pending();
+          facts.network_done = network_done;
+          char line[160];
+          box2::sleep_status(line, sizeof(line), facts);
+          if (id(sleep_status).state != line) id(sleep_status).publish_state(line);
+          if (why != nullptr && !debug) id(box2_sleep).execute(why);
+  # Debug Mode keeps the radio and the scale on: some four days of battery.
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            switch.is_on: debug_mode
+          then:
+            - script.execute: box2_read_battery
+            - lambda: !lambda |-
+                id(debug_minutes) += 1;
+                if (box2::debug_over(id(debug_minutes), id(battery_voltage).state)) {
+                  ESP_LOGW("box2", "Debug mode turns itself off: 12 h are over, or the battery is low");
+                  id(debug_mode).turn_off();
+                }
 
   - interval: 20ms
     then:
@@ -2832,6 +2886,27 @@ switch:
     entity_category: config
     optimistic: true
     restore_mode: RESTORE_DEFAULT_ON
+  # Bench: stays awake whatever the sleep rules say, also after a restart. The
+  # rules keep running, and Sleep Status says when they would have slept. Off by
+  # itself after 12 h or below 3.5 V; Sleep Now and Warm-up Trace turn it off.
+  - platform: template
+    name: "Debug Mode"
+    id: debug_mode
+    icon: "mdi:bug"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    # Both also run at every boot, when the saved state is restored.
+    on_turn_on:
+      - lambda: |-
+          ESP_LOGW("box2", "Debug mode on: no sleep until it is off (%d min used)", id(debug_minutes));
+          global_preferences->sync();  // now, or pulling the power would lose it
+    on_turn_off:
+      - lambda: |-
+          id(debug_minutes) = 0;
+          // In maintenance its time counts from here: the web page doesn't vanish at once.
+          id(maint_start_ms) = millis();
+          if (millis() > 10000) global_preferences->sync();
   # Box 2: take the learned cold offset off readings in the first minute
   # after power-up (box 1's decay curve until box 2's own is measured).
   - platform: template

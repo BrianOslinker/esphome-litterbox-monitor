@@ -795,6 +795,62 @@ inline StayUp last_look(const LastLook &l, float near_g) {
   return StayUp::NO;
 }
 
+// ---------------------------------------------------------------- why is it awake?
+
+/** Debug mode turns itself off after this long, restarts included, or on a low battery. */
+static const int DEBUG_MAX_MIN = 12 * 60;
+static const float DEBUG_MIN_V = 3.5f;
+static const float NO_BATTERY_V = 2.5f;  // below what a protected cell can show: the gauge has none
+
+/** `minutes`: how long it has been on. `battery_v`: NAN = unknown (on USB, or no gauge). */
+inline bool debug_over(int minutes, float battery_v) {
+  return minutes >= DEBUG_MAX_MIN || (battery_v > NO_BATTERY_V && battery_v < DEBUG_MIN_V);
+}
+
+/** What the sleep rules know, for the Sleep Status line. It decides nothing. */
+struct SleepFacts {
+  bool debug;
+  const char *would_sleep;  // the reason it may sleep now; null = it may not
+  Mode mode;
+  bool uploading, calibrated, held, cal_page;
+  int maint_left_min;       // of Maintenance Time; 0 = over
+  Rest rest;
+  bool rest_long;           // at rest for long enough
+  bool visit_open, active;
+  float off_g;
+  uint8_t missing_mask;
+  bool wifi, broker;
+  int visits_waiting;
+  bool network_done;        // all sent, or given up on
+};
+
+/** One line: why it is awake, the first thing in the way of sleep first. */
+inline void sleep_status(char *buf, size_t len, const SleepFacts &f) {
+  const char *pre = f.debug ? "Debug on. Without it, awake: " : "Awake: ";
+  if (f.uploading) snprintf(buf, len, "%sfirmware is being uploaded", pre);
+  else if (!may_sleep()) snprintf(buf, len, "%snew firmware on trial", pre);
+  else if (f.mode == Mode::WARMUP_TRACE) snprintf(buf, len, "%swarm-up trace running", pre);
+  else if (f.would_sleep != nullptr)
+    snprintf(buf, len, f.debug ? "Debug on. Would sleep now (%s)" : "Going to sleep (%s)", f.would_sleep);
+  else if (!f.calibrated) snprintf(buf, len, "%sscale not calibrated", pre);
+  else if (f.held) snprintf(buf, len, "%sheld by cmd/maintenance", pre);
+  else if (f.mode == Mode::MAINTENANCE && f.cal_page) snprintf(buf, len, "%scalibration page open", pre);
+  else if (f.mode == Mode::MAINTENANCE && f.maint_left_min > 0)
+    snprintf(buf, len, "%smaintenance, %d min left", pre, f.maint_left_min);
+  else if (f.rest == Rest::SILENT && !f.rest_long)
+    snprintf(buf, len, "%sno usable reading (cells 0x%X)", pre, (unsigned) f.missing_mask);
+  else if (f.visit_open) snprintf(buf, len, "%svisit open", pre);
+  else if (f.active) snprintf(buf, len, "%smovement on the scale", pre);
+  else if (f.rest == Rest::AWAY && !f.rest_long) snprintf(buf, len, "%sbox off the scale", pre);
+  // To 10 g, or the line would change with the noise.
+  else if (f.rest == Rest::MOVED) snprintf(buf, len, "%sscale %+.0f g off empty", pre, roundf(f.off_g / 10.0f) * 10.0f);
+  else if (!f.rest_long) snprintf(buf, len, "%sscale settling", pre);
+  else if (!f.network_done && !f.wifi) snprintf(buf, len, "%sno Wi-Fi, %d visits to send", pre, f.visits_waiting);
+  else if (!f.network_done && !f.broker) snprintf(buf, len, "%sno broker, %d visits to send", pre, f.visits_waiting);
+  else if (!f.network_done) snprintf(buf, len, "%ssending, %d visits waiting", pre, f.visits_waiting);
+  else snprintf(buf, len, "%snothing in the way", pre);
+}
+
 // ---------------------------------------------------------------- MQTT stats
 
 /** The configured check-in interval: the Heartbeat Interval setting, or its default until that is sane. */
