@@ -1,7 +1,7 @@
 // tools/box2/host_test/ulp_test.cpp as it is, but with the compiled ULP program
 // (in the emulator) in the place of box2u_run(): the main CPU's real code in
 // box2_ulp.h and box2_power.h fills and reads the emulated RTC memory. Then
-// three tests of its own, for what sim_test found.
+// tests of its own, for faults that sim_test once found.
 #define BOX2U_WITH_CHECK
 #include "box2_power.h"
 #include "ulp_bus.h"
@@ -101,12 +101,13 @@ static void test_log_of_a_cut_check() {
   box2::State &s = box2::state();
   assert(s.st.checks == 12);
   const box2::Timing &t = s.ring[(s.ring_head + box2::RING - 8) % box2::RING];
-  printf("stopped in the 13th check: the log says of the 5th: change %.0f g, outcome %u (it was about 1 g, outcome 0)%s\n",
-         t.delta_g, t.outcome, std::fabs(t.delta_g) > 100 ? " <- FINDING 2" : "");
+  printf("stopped in the 13th check: the log says of the 5th: change %.0f g, outcome %u (it was about 1 g, outcome 0)\n",
+         t.delta_g, t.outcome);
+  assert(std::fabs(t.delta_g) < 100 && t.outcome == 0);
 }
 
 /** The status bits read something else in deep sleep than the program expects. */
-static void test_wrong_status(int64_t status, bool deaf, const char *what) {
+static void test_wrong_status(int64_t status, bool deaf, int at_least, const char *what) {
   reset_world(false, true);
   box2::State &s = box2::state();
   g_status = status, g_deaf = deaf;
@@ -132,6 +133,7 @@ static void test_wrong_status(int64_t status, bool deaf, const char *what) {
   printf("%s: %d of 24 cats seen in time in 12 h; ulp.failed %d, silent %u, the main CPU has taken over: %s\n", what, seen,
          s.ulp.failed, s.ulp.silent, s.ulp.failed >= box2::ulp::GIVE_UP_AFTER ? "yes" : "NO");
   g_status = -1, g_deaf = false;
+  assert(seen >= at_least);
 }
 
 int main(int argc, char **argv) {
@@ -143,9 +145,10 @@ int main(int argc, char **argv) {
     return 0;
   }
   test_log_of_a_cut_check();
-  test_wrong_status(-1, false, "status as intended");
-  test_wrong_status(ST_UP, false, "always \"awake\"");
-  test_wrong_status(0, false, "ready bit always 0, but a wake would work");
-  test_wrong_status(0, true, "ready bit always 0, and a wake does nothing");
+  test_wrong_status(-1, false, 24, "status as intended");
+  test_wrong_status(ST_UP, false, 18, "always \"awake\"");
+  test_wrong_status(0, false, 24, "ready bit always 0, but a wake would work");
+  // Two cats an hour: both are missed until the first heartbeat, none after it.
+  test_wrong_status(0, true, 22, "ready bit always 0, and a wake does nothing");
   return 0;
 }

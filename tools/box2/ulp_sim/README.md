@@ -7,7 +7,7 @@ sleep current or status bits.
 ```bash
 tools/box2/ulp_sim/run.sh /Users/oz/smart-litterbox/builds/battery-ulp-29d1fb9/ulp_main.elf
 ```
-One to two minutes; ends with `EVERYTHING OK`. Lines with `FINDING` are faults of the firmware that it shows on purpose.
+One to two minutes; ends with `EVERYTHING OK`.
 Needs ESP-IDF 6.1.1 and the RISC-V compiler that ESPHome installed.
 
 | File | |
@@ -15,8 +15,8 @@ Needs ESP-IDF 6.1.1 and the RISC-V compiler that ESPHome installed.
 | `ulp_emu.h` | The processor, RTC memory and registers. Anything it doesn't model stops the run |
 | `hx711.h` | Four HX711s from the datasheet, on one PD_SCK |
 | `sim_test.cpp` | The scenarios, each run beside the same C code compiled for the Mac |
-| `suite_on_emu.cpp`, `suite_emu.cpp` | `ulp_test.cpp` unchanged, with the compiled program in place of the C code; `findings` shows the faults with the main processor's real code |
-| `build_ulp.sh`, `mutants.py` | Builds the program from source (byte for byte the same), then 18 broken versions that must be caught |
+| `suite_on_emu.cpp`, `suite_emu.cpp` | `ulp_test.cpp` unchanged, with the compiled program in place of the C code; `findings` checks the two faults fixed on 23 Dec 2026 with the main processor's real code |
+| `build_ulp.sh`, `mutants.py` | Builds the program from source (byte for byte the same), then 19 broken versions that must be caught |
 | `calibrate/` | Which speed fits the delays Espressif tuned on real chips |
 
 Sources are cited at the top of `ulp_emu.h` and `hx711.h`.

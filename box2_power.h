@@ -125,9 +125,9 @@ struct Settings {
 struct UlpState {
   uint64_t asleep_us;    // esp_clk_rtc_time() when the main CPU last went to sleep
   uint32_t traps;        // the ULP hit an illegal instruction or access
-  uint32_t silent;       // slept for some intervals, and it made no check
+  uint32_t silent;       // slept for some intervals, and it made no check or wasn't heard
   uint32_t timed_wakes;  // wakes in Stats::sum_wake_us
-  uint8_t failed;        // sleeps in a row with either of these
+  uint8_t failed;        // sleeps in a row with either of these; GIVE_UP_AFTER at once if not heard
   bool armed;            // it was started for this sleep
 };
 #endif

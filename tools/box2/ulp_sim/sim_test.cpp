@@ -534,9 +534,8 @@ static void cut() {
   }
   CHECK(torn7 == 0, "the last 7 log entries: torn in %d", torn7);
   printf("  stopped before each of %d instructions (idle, cat, fault, left out): results always whole\n", stops);
-  printf("  %s: collect() reads the last 8 log entries, and in %d of these stops the oldest is half overwritten\n"
-         "    (idle check at 80 SPS: from %.1f to %.1f ms after its start); reading 7 is right in all of them\n",
-         torn8 ? "FINDING 2" : "finding 2 is gone", torn8, ms(from), ms(until));
+  printf("  the last 7 log entries, which collect() reads, are whole in all of them; an 8th would be half overwritten in %d\n"
+         "    (idle check at 80 SPS: from %.1f to %.1f ms after its start)\n", torn8, ms(from), ms(until));
 }
 
 /** The main CPU wakes by itself at any moment, and the program carries on until it is stopped. */
@@ -587,7 +586,8 @@ static void awkward() {
     CHECK(r.w.wakes.size() == (delay < 5), "ready after %.1f ms: %zu", delay, r.w.wakes.size());
     r.next();
     r.run();
-    CHECK(r.w.wakes.size() == (delay < 5) + 1u && r.w.lost == 0, "the next run");
+    // Not ready within 5 ms: asked all the same, here in vain, and again by the next run.
+    CHECK(r.w.wakes.size() == (delay < 5) + 1u && r.w.lost == (delay > 5), "the next run");
   }
   printf("  %d moments: same results; a request only while it can be heard, else kept for the main CPU to find; at most %.2f ms longer\n"
          "  (in %d of them the main CPU woke between the look and the request, which then does nothing)\n", moments, most, crossed);
@@ -625,11 +625,10 @@ static void wrong_status() {
     for (; i < 100 && !r.w.stopped; i++) { r.run(); r.next(); }
     const box2u_live_t l = r.live();
     printf("  %-30s %3u checks in %3d runs, cat %s, %zu requests to wake%s\n", c.what, l.checks, i,
-           l.wake ? "seen" : "not seen", r.w.wakes.size(), r.w.stopped ? ", stopped itself" : "");
+           l.wake ? "seen" : "not seen", r.w.wakes.size() + r.w.lost, r.w.stopped ? ", stopped itself" : "");
     if (c.st & RDY) CHECK(l.wake == BOX2U_WAKE_VISIT && r.w.wakes.size() == 95, "%zu", r.w.wakes.size());
     if (c.st == UP) CHECK(l.checks == 0 && i == 3 && r.w.hx.powerups == 0, "%u checks", l.checks);
-    if (c.st == 0 && l.wake && r.w.wakes.empty() && r.w.lost == 0)
-      printf("  FINDING 1: if the ready bit stays 0 in deep sleep, a cat is seen but the wake is never even asked for\n");
+    if (c.st == 0) CHECK(l.wake == BOX2U_WAKE_VISIT && r.w.lost == 95, "asked %d times", r.w.lost);
   }
 }
 

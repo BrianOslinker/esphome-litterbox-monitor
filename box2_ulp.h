@@ -208,9 +208,14 @@ inline Woke collect(uint64_t tick_now) {
   const bool trap = b.cause == ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG;
   const uint64_t first_due_ms = (s.faults_in_row >= FAULTS_SLOW ? FAULT_INTERVAL_MS : 0) + 3ULL * set.interval_ms + 2000;
   const bool silent = !sane || (l.checks == 0 && asleep_ms > first_due_ms);
+  // It called at every run for at least three intervals, and something else woke
+  // us. Cats are too rare to wait for three of these in a row: give up at once.
+  const bool unheard = sane && l.wake != BOX2U_NO_WAKE && b.cause != ESP_SLEEP_WAKEUP_ULP &&
+                       tick_now - l.wake_tick > us_to_ticks((3ULL * set.interval_ms + 2000) * 1000);
   if (trap) s.ulp.traps++;
-  if (silent) s.ulp.silent++;
-  if (trap || silent) s.ulp.failed++;
+  if (silent || unheard) s.ulp.silent++;
+  if (unheard) s.ulp.failed = GIVE_UP_AFTER;
+  else if (trap || silent) s.ulp.failed++;
   else if (l.checks > 0) s.ulp.failed = 0;
 
   if (sane) {
@@ -240,7 +245,8 @@ inline Woke collect(uint64_t tick_now) {
       if (lo < st.min_awake_us) st.min_awake_us = lo;
       if (hi > st.max_awake_us) st.max_awake_us = hi;
     }
-    const uint32_t kept = l.checks < BOX2U_RING ? l.checks : BOX2U_RING;
+    // Not the oldest: a check that was cut off may have begun to overwrite it.
+    const uint32_t kept = l.checks < BOX2U_RING - 1 ? l.checks : BOX2U_RING - 1;
     for (uint32_t i = l.checks - kept; i != l.checks; i++) {
       const box2u_timing_t &u = g_box2u.ring[i % BOX2U_RING];
       Timing t = {};
