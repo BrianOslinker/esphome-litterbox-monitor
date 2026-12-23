@@ -1,0 +1,272 @@
+#pragma once
+// Box 2 with the idle check on the ULP-RISC-V: the main CPU's side. Included by
+// box2_power.h, and only in a build with the ULP (litterbox-2-ulp.yaml).
+//
+// Every sleep loads the program afresh, hands it the pins, the calibration and
+// what the checks know so far, and starts it. It wakes the main CPU for a
+// confirmed change and for a new scale fault. The main CPU's own timer wakes it
+// for the heartbeat and the end of the warm-up trace's wait; then, and whenever
+// anything is not as expected, it makes one check itself, the same way as
+// without the ULP. If the ULP keeps failing, it goes on like that.
+//
+// Every start of the main CPU stops the program first, whatever the reason
+// (stop(), also called by box2_ota before it can go back to another firmware).
+
+#include <ulp_common.h>
+#include <ulp_riscv.h>
+#include <soc/rtc_io_reg.h>
+
+#include "box2_ulp_logic.h"
+
+// The program, embedded by ESPHome's esp32_ulp, and its variables. (ulp_main.h
+// declares those too, as plain integers.)
+extern const uint8_t BOX2_ULP_BIN[] asm("_binary_ulp_main_bin_start");
+extern const size_t BOX2_ULP_BIN_LEN asm("ulp_main_bin_length");
+extern box2u_shared_t g_box2u asm("ulp_box2u");
+extern uint32_t g_box2u_sck asm("ulp_box2u_sck");
+
+namespace box2::ulp {
+
+static_assert(LEARN_N == BOX2U_LEARN_N && FAULTS_SLOW == BOX2U_FAULTS_SLOW && quadhx::CH == BOX2U_CELLS);
+static_assert(TRACK_ALPHA == 0.2f);  // box2u_check() divides by 5
+static_assert(int(OUT_IDLE) == BOX2U_IDLE && int(OUT_WAKE) == BOX2U_WAKE && int(OUT_FALSE) == BOX2U_FALSE &&
+              int(OUT_TIMEOUT) == BOX2U_TIMEOUT);
+
+/** Sleeps in a row in which the ULP failed, after which the main CPU makes the checks. */
+static const uint8_t GIVE_UP_AFTER = 3;
+/** On probation the main CPU has to show now and then that it still wakes. */
+static const uint32_t PROBATION_SLEEP_MS = 600000;
+
+// ---------------------------------------------------------------- units
+
+inline box2u_q counts_to_q(double c) { return static_cast<box2u_q>(llround(c * (1 << BOX2U_Q_BITS))); }
+/** An absolute weight. */
+inline box2u_q g_to_q(const Settings &s, double g) { return counts_to_q(s.cal_tare + g / 1000.0 * s.cal_coef); }
+/** A difference between two weights. */
+inline box2u_q diff_to_q(const Settings &s, double g) { return counts_to_q(g / 1000.0 * s.cal_coef); }
+inline float q_to_g(const Settings &s, box2u_q q) {
+  return static_cast<float>((static_cast<double>(q) / (1 << BOX2U_Q_BITS) - s.cal_tare) / s.cal_coef * 1000.0);
+}
+inline float q_to_diff_g(const Settings &s, box2u_q q) {
+  return static_cast<float>(static_cast<double>(q) / (1 << BOX2U_Q_BITS) / s.cal_coef * 1000.0);
+}
+inline uint64_t us_to_ticks(uint64_t us) { return rtc_time_us_to_slowclk(us, esp_clk_slowclk_cal_get()); }
+
+/** Can the check be done in the ULP's numbers? Any real calibration can. */
+inline bool fits(const Settings &s) {
+  if (!plausible_coef(s.cal_coef) || fabsf(s.cal_coef) > 1e8f) return false;  // 30 g in 32 bits
+  if (!std::isfinite(s.cal_tare) || fabsf(s.cal_tare) > 1e10f || !std::isfinite(s.wake_g)) return false;
+  for (float t : s.trim)
+    if (!std::isfinite(t) || fabsf(t) > 100.0f) return false;
+  return s.interval_ms >= 100 && s.interval_ms <= 60000;  // the ULP timer has 24 bits, about 120 s
+}
+
+// ---------------------------------------------------------------- before sleeping
+
+inline void fill(box2u_shared_t &sh, const State &s, const quadhx::Pins &hx, uint64_t now_tick) {
+  const Settings &set = s.set;
+  box2u_cfg_t c = {};
+  // The ULP's first run comes one interval from now, by a timer of its own.
+  c.start_tick = now_tick + us_to_ticks(set.interval_ms * 750ULL);
+  c.learn_tick = now_tick;
+  if (s.since_warm_ms < LEARN_AFTER_MS) c.learn_tick += us_to_ticks((LEARN_AFTER_MS - s.since_warm_ms) * 1000ULL);
+  const box2u_q a = g_to_q(set, SCALE_MIN_KG * 1000.0), b = g_to_q(set, SCALE_MAX_KG * 1000.0);
+  c.lo = a < b ? a : b;
+  c.hi = a < b ? b : a;
+  c.wake = box2u_abs(diff_to_q(set, set.wake_g));
+  c.track = box2u_abs(diff_to_q(set, TRACK_G));
+  c.has_warm = !std::isnan(s.warm_g);
+  if (c.has_warm) c.warm = g_to_q(set, s.warm_g);
+  c.has_first_ref = c.has_warm;
+  if (c.has_first_ref)
+    c.first_ref = g_to_q(set, static_cast<double>(s.warm_g) + (std::isnan(s.cold_off_g) ? 0.0 : s.cold_off_g));
+  for (int i = 0; i < quadhx::CH; i++) {
+    c.trim[i] = static_cast<int32_t>(lround(static_cast<double>(set.trim[i]) * (1 << BOX2U_TRIM_BITS)));
+    c.dout[i] = static_cast<uint8_t>(hx.dout[i]);
+  }
+  c.ready_ticks = static_cast<uint32_t>(us_to_ticks(READY_TIMEOUT_US));
+  // The ULP keeps its pace on a fault and leaves runs out instead.
+  c.fault_skip = set.interval_ms < FAULT_INTERVAL_MS ? FAULT_INTERVAL_MS / set.interval_ms - 1 : 0;
+
+  box2u_live_t l = {};
+  l.has_base = !std::isnan(s.base_g);
+  if (l.has_base) l.base = g_to_q(set, s.base_g);
+  l.learn_n = static_cast<uint8_t>(s.learn_n);
+  l.learn_sum = diff_to_q(set, s.learn_sum);
+  l.faults_in_row = s.faults_in_row;
+  l.fault_told = s.fault_told;
+  l.missing = s.missing_mask;
+  l.min_check_ticks = UINT32_MAX;
+  if (s.faults_in_row >= FAULTS_SLOW) l.skip = c.fault_skip;
+
+  sh.cfg = c;
+  sh.live[0] = l;
+  sh.live[1] = l;
+  sh.cur = 0;
+  sh.runs = sh.awake_runs = 0;
+  sh.layout = BOX2U_LAYOUT;
+}
+
+/**
+ * How long the main CPU sleeps unless the ULP wakes it: until the next thing
+ * that depends on time alone. Early is harmless, it then checks once and sleeps on.
+ */
+inline uint32_t main_sleep_ms(const State &s, bool on_probation) {
+  const uint32_t hb = s.set.heartbeat_s * 1000u;
+  uint32_t ms = UINT32_MAX;
+  if (s.since_hb_ms < hb) ms = hb - s.since_hb_ms;
+  if (s.trace_after_ms > s.since_warm_ms && s.trace_after_ms - s.since_warm_ms < ms)
+    ms = s.trace_after_ms - s.since_warm_ms;
+  if (ms == UINT32_MAX) return s.set.interval_ms;  // overdue
+  if (on_probation && ms > PROBATION_SLEEP_MS) ms = PROBATION_SLEEP_MS;
+  return ms > s.set.interval_ms ? ms : s.set.interval_ms;
+}
+
+/**
+ * PD_SCK and the DOUTs from the main CPU's GPIO to the RTC GPIO the ULP uses.
+ * PD_SCK is high and held, so nothing shows on the wire until the hold ends, and
+ * then it is still high: the HX711s stay off.
+ */
+inline void give_pins(const quadhx::Pins &hx) {
+  for (gpio_num_t p : hx.dout) {
+    rtc_gpio_set_direction(p, RTC_GPIO_MODE_INPUT_ONLY);
+    rtc_gpio_pullup_dis(p);
+    rtc_gpio_pulldown_dis(p);
+    rtc_gpio_init(p);
+  }
+  rtc_gpio_set_level(hx.sck, 1);
+  rtc_gpio_set_direction(hx.sck, RTC_GPIO_MODE_OUTPUT_ONLY);
+  rtc_gpio_init(hx.sck);
+  gpio_hold_dis(hx.sck);
+}
+
+/** No program from before may run: not beside this one, nor while the main CPU has the pins. */
+inline void stop() {
+  ulp_riscv_timer_stop();
+  ulp_riscv_halt();
+  esp_rom_delay_us(20);  // as ulp_riscv_config_and_run(): a cycle of the slow clock
+}
+
+/**
+ * Sleep with the ULP checking. Returns, with nothing changed, if the main CPU
+ * has to go on checking itself. (It returns to enter_sleep(), which then does.)
+ */
+inline void sleep() {
+  Boot &b = boot();
+  State &s = state();
+  if (s.ulp.failed >= GIVE_UP_AFTER || !fits(s.set)) return;
+  stop();
+  if (ulp_riscv_load_binary(BOX2_ULP_BIN, BOX2_ULP_BIN_LEN) != ESP_OK) return;
+  if (ulp_set_wakeup_period(0, s.set.interval_ms * 1000u) != ESP_OK) return;
+  gpio_set_level(b.sck, 1);
+  gpio_hold_en(b.sck);
+  if (b.rate != GPIO_NUM_NC) {  // at the check's rate all through the sleep: the ULP leaves it alone
+    gpio_set_level(b.rate, s.set.sps80 ? 1 : 0);
+    gpio_hold_en(b.rate);
+  }
+  esp_sleep_pd_config(ESP_PD_DOMAIN_RTC_PERIPH, ESP_PD_OPTION_ON);  // the ULP and its pins
+  give_pins(b.hx);
+  if (b.button != GPIO_NUM_NC) {
+    rtc_gpio_pullup_en(b.button);
+    rtc_gpio_pulldown_dis(b.button);
+    esp_sleep_enable_ext1_wakeup_io(1ULL << b.button, ESP_EXT1_WAKEUP_ANY_LOW);
+  }
+  const uint32_t ms = main_sleep_ms(s, sleep_watchdog() != nullptr);
+  esp_sleep_enable_timer_wakeup(static_cast<uint64_t>(ms) * 1000ULL);
+  esp_sleep_enable_ulp_wakeup();
+  const uint64_t now = rtc_time_get();
+  s.slept_at_tick = now;
+  s.sleep_target_tick = now + us_to_ticks(static_cast<uint64_t>(ms) * 1000ULL);
+  s.ulp.asleep_us = esp_clk_rtc_time();
+  s.ulp.armed = true;
+  g_box2u_sck = 1u << (b.sck + RTC_GPIO_OUT_DATA_W1TS_S);
+  fill(g_box2u, s, b.hx, now);
+  if (sleep_watchdog() != nullptr) sleep_watchdog()(ms + ms / 4 + SLEEP_WATCHDOG_SLACK_MS);
+  if (ulp_riscv_run() != ESP_OK) s.ulp.failed = GIVE_UP_AFTER;  // the timer still wakes us
+  esp_deep_sleep_start();
+}
+
+// ---------------------------------------------------------------- after waking
+
+/** What the ULP woke the main CPU for. */
+enum class Woke : uint8_t { NOTHING, VISIT, FAULT };
+
+/**
+ * What the ULP has seen, into the state the main CPU's own check uses. `wake_us`
+ * of this boot has to be known, except after a wake by the ULP: that gives it.
+ */
+inline Woke collect(uint64_t tick_now) {
+  Boot &b = boot();
+  State &s = state();
+  const Settings &set = s.set;
+  s.ulp.armed = false;
+  const bool sane = g_box2u.layout == BOX2U_LAYOUT;
+  const box2u_live_t l = g_box2u.live[g_box2u.cur & 1u];
+  g_box2u.layout = 0;
+  const uint32_t asleep_ms = static_cast<uint32_t>((esp_clk_rtc_time() - s.ulp.asleep_us) / 1000);
+
+  const bool trap = b.cause == ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG;
+  const uint64_t first_due_ms = (s.faults_in_row >= FAULTS_SLOW ? FAULT_INTERVAL_MS : 0) + 3ULL * set.interval_ms + 2000;
+  const bool silent = !sane || (l.checks == 0 && asleep_ms > first_due_ms);
+  if (trap) s.ulp.traps++;
+  if (silent) s.ulp.silent++;
+  if (trap || silent) s.ulp.failed++;
+  else if (l.checks > 0) s.ulp.failed = 0;
+
+  if (sane) {
+    const uint32_t learned = s.learn_n;
+    s.base_g = l.has_base ? q_to_g(set, l.base) : NAN;
+    s.learn_n = l.learn_n;
+    s.learn_sum = q_to_diff_g(set, l.learn_sum);
+    if (learned < LEARN_N && s.learn_n >= LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
+    s.faults_in_row = l.faults_in_row;
+    s.fault_told = l.fault_told;
+    s.missing_mask = l.missing;
+    if (l.checks > 0) s.last_check_g = l.has_last ? q_to_g(set, l.last) : NAN;
+    if (l.false_wakes > 0 || l.wake == BOX2U_WAKE_VISIT)
+      s.last_confirm_g = l.has_confirm ? q_to_g(set, l.last_confirm) : NAN;
+
+    Stats &st = s.st;
+    const uint32_t cal = esp_clk_slowclk_cal_get();
+    st.checks += l.checks;
+    st.timeouts += l.timeouts;
+    st.late_reads += l.late_reads;
+    st.false_wakes += l.false_wakes;
+    st.slept += l.slept;
+    st.sum_awake_us += rtc_time_slowclk_to_us(l.sum_check_ticks, cal);
+    st.sum_ready_us += rtc_time_slowclk_to_us(l.sum_ready_ticks, cal);
+    if (l.slept > 0) {
+      const uint32_t lo = ticks_to_us(l.min_check_ticks), hi = ticks_to_us(l.max_check_ticks);
+      if (lo < st.min_awake_us) st.min_awake_us = lo;
+      if (hi > st.max_awake_us) st.max_awake_us = hi;
+    }
+    const uint32_t kept = l.checks < BOX2U_RING ? l.checks : BOX2U_RING;
+    for (uint32_t i = l.checks - kept; i != l.checks; i++) {
+      const box2u_timing_t &u = g_box2u.ring[i % BOX2U_RING];
+      Timing t = {};
+      t.ready_us = ticks_to_us(u.ready_ticks);
+      t.check_us = ticks_to_us(u.check_ticks);
+      t.delta_g = q_to_diff_g(set, u.delta);
+      t.outcome = static_cast<uint8_t>(u.outcome);
+      push_timing(t);
+    }
+  }
+
+  const Woke woke = !sane || trap                    ? Woke::NOTHING
+                    : l.wake == BOX2U_WAKE_VISIT ? Woke::VISIT
+                    : l.wake == BOX2U_WAKE_FAULT ? Woke::FAULT
+                                                 : Woke::NOTHING;
+  if (woke != Woke::NOTHING) {
+    b.wake_us = ticks_to_us(tick_now - l.wake_tick);
+    b.powered_before_us = ticks_to_us(tick_now - l.power_tick);
+    if (woke == Woke::VISIT) b.wake_reading_g = s.last_confirm_g;
+  }
+  // The check that follows counts the time since the timer went off itself.
+  const uint32_t boot_ms = b.wake_us / 1000;
+  const uint32_t add = asleep_ms > boot_ms ? asleep_ms - boot_ms : 0;
+  s.since_warm_ms += add;
+  s.since_hb_ms += add;
+  return woke;
+}
+
+}  // namespace box2::ulp
