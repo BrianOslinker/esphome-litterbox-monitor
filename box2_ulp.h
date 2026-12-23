@@ -332,8 +332,11 @@ inline bool second_look(Woke woke) {
   } else if (woke == Woke::STEP) {
     const float ref = idle_ref_g(s), ulp_g = b.wake_reading_g;
     const bool agreed = fabsf(g - ulp_g) < s.set.wake_g;  // as compare(): so small a change may just have ended
-    judge(agreed);
+    if (agreed || fabsf(g - ref) < s.set.wake_g) judge(agreed);  // else something has just stepped on
     if (agreed && fabsf(g - ref) >= TRACK_G && (g > ref) == (ulp_g > ref)) return true;
+    // Too small a difference to blame the ULP for, so nothing else would stop
+    // one that is off by this much from calling every few checks.
+    s.step_wakes++;
     b.wake_reading_g = NAN;
     b.ulp_checked = false;  // counted
     return false;

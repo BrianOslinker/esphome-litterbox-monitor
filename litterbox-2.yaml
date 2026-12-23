@@ -2389,6 +2389,7 @@ script:
                 float raw_kg = id(hx711_raw_value).state;
                 if (!get_box_monitor().ready() || id(vibration_detected).state || std::isnan(raw_kg)) {
                   ESP_LOGW("totals", "No steady reading after power-up; totals stay unknown");
+                  id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
                   return;
                 }
                 const float floor_g = -(${min_clean_event_weight});

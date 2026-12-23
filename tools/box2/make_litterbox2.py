@@ -245,6 +245,10 @@ once('''totals unknown until the next clean", delta_g);
 ''', '''totals unknown until the next clean", delta_g);
                   id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
 ''')
+once('''"No steady reading after power-up; totals stay unknown");
+''', '''"No steady reading after power-up; totals stay unknown");
+                  id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
+''')
 
 # --- a wake from deep sleep is not a power cut
 once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:

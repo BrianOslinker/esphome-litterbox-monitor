@@ -205,7 +205,7 @@ static void box2u_check(const box2u_cfg_t *cfg, box2u_live_t *l, box2u_timing_t 
       if (!ok) l->missing = 0;
     }
   }
-  if (ok) l->faults_in_row = l->missing = 0;
+  if (ok) l->faults_in_row = 0;
   else if (l->faults_in_row < UINT8_MAX) l->faults_in_row++;
   l->has_last = ok;
   if (ok) l->last = g;
