@@ -858,6 +858,58 @@ static void test_short_interval() {
   printf("short interval ok\n");
 }
 
+// The Sleep Status line names what really is in the way, and debug mode ends by itself.
+static void test_sleep_status() {
+  using box2::Mode;
+  using box2::Rest;
+  auto line = [](const box2::SleepFacts &f) {
+    char b[160];
+    box2::sleep_status(b, sizeof b, f);
+    return std::string(b);
+  };
+  box2::SleepFacts ok{};
+  ok.mode = Mode::VISIT;
+  ok.calibrated = ok.rest_long = ok.wifi = ok.broker = ok.network_done = true;
+  ok.rest = Rest::EMPTY;
+  auto f = ok;
+  f.would_sleep = "idle";
+  assert(line(f) == "Going to sleep (idle)");
+  f.debug = true;
+  assert(line(f) == "Debug on. Would sleep now (idle)");
+  f.uploading = true;
+  assert(line(f).find("uploaded") != std::string::npos);
+  f = ok, f.calibrated = false;
+  assert(line(f) == "Awake: scale not calibrated");
+  f = ok, f.mode = Mode::MAINTENANCE, f.maint_left_min = 7;
+  assert(line(f) == "Awake: maintenance, 7 min left");
+  f.debug = true;
+  assert(line(f) == "Debug on. Without it, awake: maintenance, 7 min left");
+  f = ok, f.held = true;
+  assert(line(f) == "Awake: held by cmd/maintenance");
+  f = ok, f.rest = Rest::BUSY, f.rest_long = false, f.visit_open = true, f.active = true;
+  assert(line(f) == "Awake: visit open");
+  f.visit_open = false;
+  assert(line(f) == "Awake: movement on the scale");
+  f = ok, f.rest = Rest::MOVED, f.off_g = 62;
+  assert(line(f) == "Awake: scale +60 g off empty");
+  f = ok, f.rest = Rest::SILENT, f.rest_long = false, f.missing_mask = 4;
+  assert(line(f) == "Awake: no usable reading (cells 0x4)");
+  f = ok, f.rest_long = false;
+  assert(line(f) == "Awake: scale settling");
+  f = ok, f.network_done = false, f.visits_waiting = 2;
+  assert(line(f) == "Awake: sending, 2 visits waiting");
+  f.broker = false;
+  assert(line(f) == "Awake: no broker, 2 visits to send");
+  f.wifi = false;
+  assert(line(f) == "Awake: no Wi-Fi, 2 visits to send");
+  char tiny[8];
+  box2::sleep_status(tiny, sizeof tiny, f);
+  assert(strlen(tiny) == 7);
+  assert(!box2::debug_over(0, NAN) && !box2::debug_over(0, 0.0f) && !box2::debug_over(719, 3.9f));
+  assert(box2::debug_over(720, NAN) && box2::debug_over(1, 3.4f));
+  printf("sleep status ok\n");
+}
+
 // The cold offset is learned from an undisturbed box only.
 static void test_learning_disturbed() {
   using box2::Mode;
@@ -1133,6 +1185,7 @@ int main() {
   test_no_sleep_on_trial();
   test_scale_fault();
   test_short_interval();
+  test_sleep_status();
   test_learning_disturbed();
   test_rest();
   test_clock();
