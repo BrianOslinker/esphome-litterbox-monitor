@@ -13,7 +13,7 @@
 # reading). Then this firmware runs exactly as box 1 does (10 SPS, the same
 # state machine, journal and visit record), with Wi-Fi and MQTT instead of
 # the native API, and sleeps again once the event is closed and the scale is
-# back near its tare. See ~/smart-litterbox/docs/BOX2-FIRMWARE.md.
+# back near its tare. See ~/smart-litterbox/docs/BATTERY-FIRMWARE.md.
 #
 # Wake modes: a power-on, reset or BOOT-button press stays up for
 # Maintenance Time (web page, calibration, OTA, USB flashing); a heartbeat
@@ -265,7 +265,7 @@ wifi:
   # learned offset, and start maintenance again. Every full wake tries anew.
   reboot_timeout: 0s
   ap:
-    ssid: "Litterbox 2 Fallback Hotspot"
+    ssid: "Battery Litter Box Hotspot"
     password: !secret litterbox_ap_password
     # Away from home Wi-Fi (the bench): the hotspot comes up this soon.
     ap_timeout: 20s
