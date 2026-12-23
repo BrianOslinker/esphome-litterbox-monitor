@@ -910,6 +910,42 @@ static void test_sleep_status() {
   printf("sleep status ok\n");
 }
 
+// What /status shows: never a number where there is none.
+static void test_status_page() {
+  using box2::Rest;
+  assert(!strcmp(box2::charging_str(2.1f, 4.0f), "yes") && !strcmp(box2::charging_str(-1.0f, 4.0f), "no"));
+  assert(!strcmp(box2::charging_str(0.2f, 4.0f), "unsure") && !strcmp(box2::charging_str(NAN, 4.0f), "unknown"));
+  assert(!strcmp(box2::charging_str(2.0f, NAN), "unknown") && !strcmp(box2::charging_str(2.0f, 0.0f), "unknown"));
+  auto json = [](const box2::StatusFacts &f) {
+    char b[box2::STATUS_LEN];
+    box2::status_json(b, sizeof b, f);
+    return std::string(b);
+  };
+  auto has = [](const std::string &s, const char *part) { return s.find(part) != std::string::npos; };
+  box2::StatusFacts f{};
+  f.kg = 4.321f, f.battery_pct = 85.2f, f.battery_v = 4.051f, f.rate = -0.8f, f.battery_age_s = 40, f.left_min = 6;
+  f.sleep = "Awake: maintenance, 6 min left";
+  f.why.calibrated = f.why.wifi = true;
+  f.why.rest = Rest::EMPTY;
+  assert(json(f) == "{\"kg\":4.321,\"scale\":\"Empty, steady\",\"pct\":85,\"v\":4.05,\"rate\":-0.8,\"charging\":\"no\","
+                    "\"age\":40,\"sleep\":\"Awake: maintenance, 6 min left\",\"left\":6,\"pending\":0,\"wifi\":true}");
+  auto g = f;
+  g.battery_v = g.battery_pct = g.rate = NAN, g.battery_age_s = -1;
+  assert(has(json(g), "\"pct\":null,\"v\":null,\"rate\":null,\"charging\":\"unknown\",\"age\":null"));
+  g = f, g.why.calibrated = false;
+  assert(has(json(g), "\"kg\":null,\"scale\":\"Not calibrated yet\""));
+  g = f, g.why.rest = Rest::SILENT, g.why.missing_mask = 0xA;
+  assert(has(json(g), "\"kg\":null,\"scale\":\"No usable reading: check cell 2 4\""));
+  g = f, g.kg = NAN, g.why.rest = Rest::BUSY, g.why.visit_open = true;
+  assert(has(json(g), "\"kg\":null,\"scale\":\"Visit in progress\""));
+  // The longest it can get still fits.
+  std::string longest(159, 'x');
+  g = f, g.kg = -99999.999f, g.battery_age_s = 2147483, g.left_min = 9999, g.pending = 99999, g.rate = -6815.7f;
+  g.sleep = longest.c_str(), g.why.wifi = false, g.why.rest = Rest::MOVED;
+  assert(json(g).back() == '}' && json(g).size() < box2::STATUS_LEN - 1);
+  printf("status page ok\n");
+}
+
 // The cold offset is learned from an undisturbed box only.
 static void test_learning_disturbed() {
   using box2::Mode;
@@ -1186,6 +1222,7 @@ int main() {
   test_scale_fault();
   test_short_interval();
   test_sleep_status();
+  test_status_page();
   test_learning_disturbed();
   test_rest();
   test_clock();

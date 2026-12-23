@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Battery Litter Box</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1d2521;--dim:#5d6963;--line:#d5dad6;--go:#176b4d;--goink:#fff;--ok:#1c7a50;--now:#c25a10;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#141816;--card:#1e2421;--ink:#e8ede9;--dim:#9aa8a0;--line:#39423d;--go:#58c496;--goink:#0c1f17;--ok:#58c496;--now:#f29a55;--bad:#ff8a80}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:16px;display:grid;gap:14px}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px}
+h1{font-size:20px;margin:0}
+#link{font-weight:600;font-size:15px;color:var(--ok)}
+.off #link{color:var(--now)}
+.off .val{opacity:.55}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:16px 18px}
+.big{font-size:64px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums;margin:0;white-space:nowrap}
+.big small{font-size:28px;font-weight:600}
+p{margin:0}
+.dim{color:var(--dim);font-size:15px}
+dl{margin:0;display:grid;grid-template-columns:auto 1fr;gap:10px 18px}
+dt{color:var(--dim)}
+dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums}
+dd span{display:block;font-weight:400}
+.low{color:var(--bad)}
+#away{border-left:4px solid var(--now);padding:10px 14px;background:var(--card)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button,.btn{font:inherit;font-weight:600;min-height:52px;padding:12px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;text-align:center;text-decoration:none;width:100%}
+.go{background:var(--go);color:var(--goink);border-color:var(--go)}
+button:disabled{opacity:.6;cursor:default}
+button:focus-visible,a:focus-visible{outline:3px solid var(--now);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Battery Litter Box</h1><span id="link" role="status">Connecting…</span></header>
+<p id="away" hidden></p>
+<section class="card val" aria-label="Scale"><p class="big" id="kg">–</p><p id="scale">&nbsp;</p></section>
+<section class="card val" aria-label="Battery and sleep"><dl>
+<dt>Battery</dt><dd id="batt">–</dd>
+<dt>Charging</dt><dd id="chg">–</dd>
+<dt>Sleep</dt><dd id="sleep">–</dd>
+</dl></section>
+<button id="awake" disabled>Stay awake</button>
+<div class="row"><a class="btn go" href="/calibrate">Calibrate</a><a class="btn" href="/?all=1">All settings</a></div>
+</main>
+<script>
+const $=s=>document.querySelector(s);
+let got=null,at=0,lost=0,said=0;
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+const ago=s=>s<60?s+' s':s<3600?Math.round(s/60)+' min':Math.round(s/3600)+' h';
+async function call(path,post){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);
+  try{const r=await fetch(path,{method:post?'POST':'GET',cache:'no-store',signal:c.signal});if(!r.ok)throw Error(r.status);return post||await r.json()}
+  finally{clearTimeout(t)}
+}
+function put(el,main,sub,cls){
+  el.textContent=main;el.className=cls||'';
+  if(sub){const s=document.createElement('span');s.className='dim';s.textContent=sub;el.append(s)}
+}
+function draw(){
+  const off=lost>2;
+  document.body.className=off?'off':'';
+  $('#link').textContent=off?'Out of reach':got?'Live':'Connecting\u2026';
+  $('#away').hidden=!off;
+  if(off)$('#away').textContent=(got?'Last heard from at '+new Date(at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+', so these are old readings. ':'')+'The box is probably asleep, which is normal. Press BOOT on its board to wake it, and check this phone is on the same Wi-Fi or its hotspot.';
+  $('#awake').disabled=off||!got||Date.now()-said<4000;
+  if(!got||off)return;
+  const g=got,kg=$('#kg');
+  // No -0.00, and grams would flicker.
+  kg.textContent=g.kg==null?'\u2013':(Math.abs(g.kg)<.005?0:g.kg).toFixed(2);
+  if(g.kg!=null){const u=document.createElement('small');u.textContent=' kg';kg.append(u)}
+  $('#scale').textContent=g.scale||'';
+  const old=g.age==null?null:g.age+Math.round((Date.now()-at)/1000);
+  if(g.pct==null)put($('#batt'),g.age==null?'Not read yet':'No reading','');
+  else put($('#batt'),g.pct+'%',g.v.toFixed(2)+' V, read '+ago(old)+' ago',g.pct<=15?'low':'');
+  const r=g.rate==null?'':(g.rate>0?'+':g.rate<0?'\u2212':'')+Math.abs(g.rate).toFixed(1)+'% an hour';
+  put($('#chg'),{yes:'Yes',no:'No',unsure:'Unsure'}[g.charging]||'Unknown',
+    g.charging==='unsure'?'About level: full, or only just keeping up':r?'Estimate: '+r:'');
+  const s=(g.sleep||'').replace(/^Awake: /,'');
+  put($('#sleep'),g.left>0?'Awake for '+g.left+' more min':s?(/^(Debug|Going)/.test(s)?s:'Awake: '+s):'\u2013',
+    g.pending>0?g.pending+(g.pending===1?' visit':' visits')+' waiting to be sent':'');
+}
+$('#awake').onclick=async()=>{
+  said=Date.now();draw();
+  try{await call('/status/awake',true);$('#awake').textContent='Staying awake'}
+  catch(e){$('#awake').textContent='That did not reach the box. Try again.'}
+  setTimeout(()=>{$('#awake').textContent='Stay awake';draw()},4000);
+};
+async function poll(){for(;;){
+  if(!document.hidden){try{got=await call('/status/state');at=Date.now();lost=0}catch(e){lost++}draw()}
+  await wait(document.hidden?1000:2000);
+}}
+draw();poll();
+</script>
+</body>
+</html>
