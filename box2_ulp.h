@@ -9,6 +9,11 @@
 // anything is not as expected, it makes one check itself, the same way as
 // without the ULP. If the ULP keeps failing, it goes on like that.
 //
+// A ULP that runs may still misread the scale. So the main CPU never takes its
+// word: it takes a reading of its own after every wake by the ULP
+// (second_look()), and compares readings at every check of its own (compare()).
+// Only agreement clears the count of failures, never the ULP's say alone.
+//
 // Every start of the main CPU stops the program first, whatever the reason
 // (stop(), also called by box2_ota before it can go back to another firmware).
 
@@ -32,7 +37,7 @@ static_assert(TRACK_ALPHA == 0.2f);  // box2u_check() divides by 5
 static_assert(int(OUT_IDLE) == BOX2U_IDLE && int(OUT_WAKE) == BOX2U_WAKE && int(OUT_FALSE) == BOX2U_FALSE &&
               int(OUT_TIMEOUT) == BOX2U_TIMEOUT);
 
-/** Sleeps in a row in which the ULP failed, after which the main CPU makes the checks. */
+/** Failures without agreement in between, after which the main CPU makes the checks. */
 static const uint8_t GIVE_UP_AFTER = 3;
 /** On probation the main CPU has to show now and then that it still wakes. */
 static const uint32_t PROBATION_SLEEP_MS = 600000;
@@ -222,7 +227,7 @@ inline Woke collect(uint64_t tick_now) {
   if (silent || unheard) s.ulp.silent++;
   if (unheard) s.ulp.failed = GIVE_UP_AFTER;
   else if (trap || silent) s.ulp.failed++;
-  else if (l.checks > 0) s.ulp.failed = 0;
+  b.ulp_checked = sane && !trap && l.checks > 0;
 
   if (sane) {
     const uint32_t learned = s.learn_n;
@@ -279,6 +284,58 @@ inline Woke collect(uint64_t tick_now) {
   s.since_warm_ms += add;
   s.since_hb_ms += add;
   return woke;
+}
+
+/** The main CPU's own reading agreed with the ULP's, or not. Once given up, it stays so. */
+inline void judge(bool agreed) {
+  State &s = state();
+  if (s.ulp.failed >= GIVE_UP_AFTER) return;
+  if (agreed) {
+    s.ulp.failed = 0;
+  } else {
+    s.ulp.failed++;
+    s.ulp.wrong++;
+  }
+}
+
+/**
+ * After a wake by the ULP, with the HX711s still on: does the main CPU see it
+ * too? If not, it goes on to a check of its own as if nobody had called. In
+ * doubt the ULP is believed: a full wake too many beats a missed cat.
+ */
+inline bool second_look(Woke woke) {
+  Boot &b = boot();
+  State &s = state();
+  const uint8_t missing = s.missing_mask;
+  float c;
+  float g = hx_read(&c, READY_TIMEOUT_US) ? counts_to_g(s.set, c) : NAN;
+  if (!in_scale_range(g)) {  // false for NAN: no reading here either
+    s.missing_mask = missing;
+    return true;
+  }
+  if (woke == Woke::VISIT) {
+    const float ref = idle_ref_g(s);
+    if (std::isnan(ref)) return true;
+    if (fabsf(g - ref) >= s.set.wake_g) {
+      // The other way round (someone at work on the box) proves nothing about the ULP.
+      if ((g > ref) == (b.wake_reading_g > ref)) judge(true);
+      return true;
+    }
+    s.st.false_wakes++;
+    b.wake_reading_g = NAN;
+  } else {
+    // The fault is the ULP's, or already over. One of the scale's is still news.
+    s.fault_told = false;
+    s.faults_in_row = 0;
+  }
+  judge(false);
+  b.ulp_checked = false;  // counted
+  return false;
+}
+
+/** At a check by the main CPU: its reading, and the ULP's last one (NAN: it got none). */
+inline void compare(float ulp_g, float g) {
+  if (boot().ulp_checked) judge(fabsf(g - ulp_g) < state().set.wake_g);  // false for NAN
 }
 
 }  // namespace box2::ulp

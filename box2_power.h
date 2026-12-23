@@ -107,7 +107,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52006 + (BOX2_ULP ? 0x01000000 : 0);  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52006 + (BOX2_ULP ? 0x02000000 : 0);  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -127,7 +127,8 @@ struct UlpState {
   uint32_t traps;        // the ULP hit an illegal instruction or access
   uint32_t silent;       // slept for some intervals, and it made no check or wasn't heard
   uint32_t timed_wakes;  // wakes in Stats::sum_wake_us
-  uint8_t failed;        // sleeps in a row with either of these; GIVE_UP_AFTER at once if not heard
+  uint32_t wrong;        // the main CPU's own reading didn't agree with the ULP's
+  uint8_t failed;        // any of these since they last agreed; GIVE_UP_AFTER at once if not heard
   bool armed;            // it was started for this sleep
 };
 #endif
@@ -181,6 +182,7 @@ struct Boot {
   float est_warm_g = NAN;  // drift-corrected warm level at wake, NAN if unknown
 #if BOX2_ULP
   uint32_t powered_before_us = 0;  // the ULP had the HX711s on this long before powerup_us
+  bool ulp_checked = false;        // the ULP made checks in this sleep: State::last_check_g is its last
 #endif
 };
 
@@ -351,7 +353,7 @@ inline void clear_stats() {
   s.ring_count = 0;
   s.ring_head = 0;
 #if BOX2_ULP
-  s.ulp.traps = s.ulp.silent = s.ulp.timed_wakes = 0;
+  s.ulp.traps = s.ulp.silent = s.ulp.wrong = s.ulp.timed_wakes = 0;
 #endif
 }
 
@@ -427,6 +429,12 @@ inline float drift_corrected_warm_g(const State &s) {
     if (fabsf(est - s.warm_g) < DRIFT_MAX_G) return est;
   }
   return s.warm_g;
+}
+
+/** What an idle box should read now. NAN if unknown. */
+inline float idle_ref_g(const State &s) {
+  if (!std::isnan(s.base_g) || std::isnan(s.warm_g)) return s.base_g;
+  return s.warm_g + (std::isnan(s.cold_off_g) ? 0.0f : s.cold_off_g);
 }
 
 #if BOX2_ULP
@@ -511,8 +519,8 @@ inline Mode early_check(const Pins &p) {
 
 #if BOX2_ULP
   s.ulp.timed_wakes++;
-  if (woke != ulp::Woke::NOTHING) {
-    // The ULP has made the check, and confirmed it. The HX711s have been on since.
+  if (woke != ulp::Woke::NOTHING && ulp::second_look(woke)) {
+    // The ULP has made the check and confirmed it, and we see it too. The HX711s have been on since.
     s.st.sum_wake_us += b.wake_us;
     b.powerup_us = b.entry_us;
     b.est_warm_g = drift_corrected_warm_g(s);
@@ -545,14 +553,15 @@ inline Mode early_check(const Pins &p) {
     if (!ok) g = NAN;
   }
   s.faults_in_row = ok ? 0 : s.faults_in_row < UINT8_MAX ? s.faults_in_row + 1 : UINT8_MAX;
+#if BOX2_ULP
+  if (ok) ulp::compare(s.last_check_g, g);
+#endif
   s.last_check_g = g;
   s.st.checks++;
   s.st.sum_wake_us += t.wake_us;
   s.st.sum_ready_us += t.ready_us;
 
-  // What an idle box should read now.
-  float ref = s.base_g;
-  if (std::isnan(ref) && !std::isnan(s.warm_g)) ref = s.warm_g + (std::isnan(s.cold_off_g) ? 0.0f : s.cold_off_g);
+  const float ref = idle_ref_g(s);
   float delta = std::isnan(ref) ? 0.0f : g - ref;
   t.delta_g = delta;
 
@@ -1046,6 +1055,7 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jstr(p, end, "checker", s.ulp.failed >= ulp::GIVE_UP_AFTER ? "main" : "ulp");
   jnum(p, end, "ulp_traps", s.ulp.traps, 0);
   jnum(p, end, "ulp_silent", s.ulp.silent, 0);
+  jnum(p, end, "ulp_wrong", s.ulp.wrong, 0);
 #endif
   if (p > buf && p[-1] == ',') p--;
   *p++ = '}';

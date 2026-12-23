@@ -5,6 +5,7 @@
 #include "box2_power.h"
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <random>
 #include <string>
@@ -158,6 +159,9 @@ static void reset_world(bool sps80, bool ulp) {
 
 // ---------------------------------------------------------------- the same decisions
 
+/** The ULP has the pins: for a scale that only the ULP misreads. */
+static bool ulp_reads() { return g_pad[SCK].rtc_mux; }
+
 struct Seen {
   int outcome;
   double base, delta, learn_sum;
@@ -216,7 +220,13 @@ static std::vector<Seen> play(const Script &sc, bool sps80, bool ulp) {
     return i >= 0 && i < (int) sc.checks.size() ? &sc.checks[i] : nullptr;
   };
   g.counts = [&](int n, int k) { auto *c = at(n); return g_to_counts(c ? c->w[k < 5 ? k : 4] : sc.warm); };
-  g.dead = [&](int n, int cell) { auto *c = at(n); return c && (c->dead >> cell & 1); };
+  // Compared here are the ULP's own decisions: the main CPU's second look finds no
+  // reading, and believes them.
+  g.dead = [&](int n, int cell) {
+    if (ulp && !ulp_reads()) return true;
+    auto *c = at(n);
+    return c && (c->dead >> cell & 1);
+  };
   g.late = [&](int n, int read) { auto *c = at(n); return c && read <= 3 && (c->late >> (read - 1) & 1); };
   box2::Settings set = settings(sc.interval);
   set.wake_g = sc.wake_g;
@@ -562,11 +572,21 @@ static void test_trouble() {
   fall_asleep(5000, settings());
   int64_t from = g.ns + 600 * 1000000000LL;
   g.counts = [&from](int, int) { return g_to_counts(g.ns >= from && g.ns < from + 180 * 1000000000LL ? 9000 : 5000); };
-  assert(run_until_up() == Mode::VISIT && g.ns > from + 180 * 1000000000LL);  // missed: found at the heartbeat
+  // Missed. Found out at the heartbeat; nobody is there by then, so that is no visit.
+  assert(run_until_up() == Mode::HEARTBEAT && g.ns > from + 180 * 1000000000LL);
+  box2::boot().mode = Mode::HEARTBEAT;
   assert(s.ulp.failed >= box2::ulp::GIVE_UP_AFTER && s.ulp.silent == 1);
   from = g.ns + 600 * 1000000000LL;
   fall_asleep(5000, settings());
   assert(run_until_up() == Mode::VISIT && g.ns < from + 10 * 1000000000LL && !g.ulp_timer);
+  // The same with the cat still there at the heartbeat: it is seen, but the ULP stays given up.
+  reset_world(false, true);
+  g_lose_wakes = 1 << 30;
+  fall_asleep(5000, settings());
+  from = g.ns + 3000 * 1000000000LL;
+  g.counts = [&from](int, int) { return g_to_counts(g.ns >= from ? 9000 : 5000); };
+  assert(run_until_up() == Mode::VISIT && s.ulp.failed >= box2::ulp::GIVE_UP_AFTER);
+  g_lose_wakes = 0;
   // The heartbeat comes just after the call, or the call is heard late: no failure.
   reset_world(false, true);
   fall_asleep(5000, settings());
@@ -628,6 +648,100 @@ static void test_late_samples() {
   }
 }
 
+// ---------------------------------------------------------------- a ULP that runs, but misreads the scale
+
+static const int64_t SEC = 1000000000LL;
+
+/** It sees no data at all: the main CPU does, takes over, and no cat is missed. */
+static void test_ulp_blind() {
+  box2::State &s = box2::state();
+  for (int cat_after_s : {0, 1, 5, 60, 600}) {
+    reset_world(false, true);
+    g.dead = [](int, int) { return ulp_reads(); };
+    const int64_t cat = g.ns + cat_after_s * SEC;
+    g.counts = [=](int, int) { return g_to_counts(g.ns >= cat ? 9000 : 5000); };
+    fall_asleep(5000, settings());
+    assert(run_until_up() == Mode::VISIT && g.ns < cat + 6 * SEC);
+    if (cat_after_s >= 60) assert(s.ulp.failed >= box2::ulp::GIVE_UP_AFTER && s.ulp.wrong == 3 && !g.ulp_timer);
+  }
+  printf("ULP blind ok\n");
+}
+
+/** It reads 300 g off: no string of full wakes, and cats are still seen. */
+static void test_ulp_off() {
+  box2::State &s = box2::state();
+  for (double off : {300.0, -300.0, 40000.0}) {  // the last is out of the scale's range
+    reset_world(false, true);
+    g.counts = [=](int, int) { return g_to_counts(5000 + (ulp_reads() ? off : 0)); };
+    fall_asleep(5000, settings());
+    const int64_t t0 = g.ns;
+    assert(run_until_up() == Mode::HEARTBEAT && g.ns > t0 + 3590 * SEC);
+    assert(s.ulp.failed >= box2::ulp::GIVE_UP_AFTER && s.st.visit_wakes == 0 && std::fabs(s.base_g - 5000) < 1);
+    box2::boot().mode = Mode::HEARTBEAT;
+    fall_asleep(5000, settings());
+    const int64_t cat = g.ns + 60 * SEC;
+    g.counts = [=](int, int) { return g_to_counts((g.ns >= cat ? 9000 : 5000) + (ulp_reads() ? off : 0)); };
+    assert(run_until_up() == Mode::VISIT && g.ns < cat + 4 * SEC);
+  }
+  printf("ULP off ok\n");
+}
+
+/** It reads the same whatever is on the scale: found out at the first lasting change. */
+static void test_ulp_frozen() {
+  box2::State &s = box2::state();
+  reset_world(false, true);
+  double level = 5000;
+  g.counts = [&](int, int) { return g_to_counts(ulp_reads() ? 5000 : level); };
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::HEARTBEAT && s.ulp.failed == 0);  // nothing to tell by
+  box2::boot().mode = Mode::HEARTBEAT;
+  level = 4800;  // scooped
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::VISIT && s.ulp.failed == 1);  // at the next check-in
+  s.since_hb_ms = 0;  // which would follow at once
+  fall_asleep(4800, settings());
+  const int64_t cat = g.ns + 60 * SEC;
+  g.counts = [=](int, int) { return g_to_counts(ulp_reads() ? 5000 : g.ns >= cat ? 9000 : 4800); };
+  assert(run_until_up() == Mode::VISIT && g.ns < cat + 4 * SEC && s.ulp.failed >= box2::ulp::GIVE_UP_AFTER);
+  printf("ULP frozen ok\n");
+}
+
+/** A real fault, reported once. Mended, but the ULP stays blind: found out at the check-ins. */
+static void test_ulp_blind_after_fault() {
+  box2::State &s = box2::state();
+  reset_world(false, true);
+  bool broken = true;
+  g.dead = [&](int, int c) { return c == 2 && (broken || ulp_reads()); };
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::HEARTBEAT && s.fault_told && s.ulp.failed == 0);  // both see it
+  broken = false;
+  box2::boot().mode = Mode::HEARTBEAT;
+  fall_asleep(NAN, settings());
+  assert(run_until_up() == Mode::HEARTBEAT && s.ulp.failed == 1);
+  box2::boot().mode = Mode::HEARTBEAT;
+  fall_asleep(5000, settings());
+  const int64_t cat = g.ns + 60 * SEC;
+  g.counts = [=](int, int) { return g_to_counts(g.ns >= cat ? 9000 : 5000); };
+  assert(run_until_up() == Mode::VISIT && g.ns < cat + 4 * SEC && s.ulp.failed >= box2::ulp::GIVE_UP_AFTER);
+  printf("ULP blind after a fault ok\n");
+}
+
+/** A bump gone before the main CPU looks is no reason to give the ULP up. */
+static void test_ulp_bump() {
+  box2::State &s = box2::state();
+  reset_world(false, true);
+  fall_asleep(5000, settings());
+  g.counts = [n = g.powerups](int up, int) { return g_to_counts(up == n + 10 && ulp_reads() ? 5200 : 5000); };
+  const int64_t t0 = g.ns;
+  assert(run_until_up() == Mode::HEARTBEAT && g.ns > t0 + 3590 * SEC);  // no full wake for it
+  assert(s.st.visit_wakes == 0 && s.st.false_wakes == 1);
+  assert(s.ulp.failed == 0 && s.st.checks > 1000);  // the check-in's own reading agreed with the ULP's
+  box2::boot().mode = Mode::HEARTBEAT;
+  fall_asleep(5000, settings());
+  assert(g.ulp_timer);
+  printf("ULP bump ok\n");
+}
+
 static uint32_t g_guard_ms;
 static void test_probation() {
   box2::State &s = box2::state();
@@ -664,12 +778,12 @@ static void test_report() {
   c.at = c.heartbeat_s = c.chip = c.slot = UINT32_MAX;
   static char js[box2::STATS_LEN];
   box2::stats_json(js, sizeof js, 3.9f, 80, -60, c);
-  assert(strstr(js, "\"checker\":\"ulp\",\"ulp_traps\":0,\"ulp_silent\":0}") && strstr(js, "\"boot_avg_ms\":150."));
+  assert(strstr(js, "\"checker\":\"ulp\",\"ulp_traps\":0,\"ulp_silent\":0,\"ulp_wrong\":0}") && strstr(js, "\"boot_avg_ms\":150."));
   const float F = -3.4e38f;
   s.base_g = s.warm_g = s.cold_off_g = box2::boot().wake_reading_g = s.set.wake_g = F;
   memset(&s.st, 0xFF, sizeof s.st);
   s.st.slept = 1;
-  s.ulp.traps = s.ulp.silent = UINT32_MAX;
+  s.ulp.traps = s.ulp.silent = s.ulp.wrong = UINT32_MAX;
   s.ulp.timed_wakes = 1;
   s.set.interval_ms = UINT32_MAX;
   c.waste_g = c.litter_kg = c.visits = c.deep_clean_days = F;
@@ -677,21 +791,36 @@ static void test_report() {
   c.deep_clean_due = UINT32_MAX;
   box2::stats_json(js, sizeof js, F, F, F, c);
   printf("longest stats: %zu of %zu bytes\n", strlen(js), sizeof js);
-  assert(js[strlen(js) - 1] == '}' && strstr(js, "ulp_silent") && strlen(js) < sizeof js - 1);
+  assert(js[strlen(js) - 1] == '}' && strstr(js, "ulp_wrong") && strlen(js) < sizeof js - 1);
 }
 
 int main() {
   printf("shared with the ULP: %zu bytes (settings %zu, two sets of results of %zu, log %zu); State %zu\n",
          sizeof(box2u_shared_t), sizeof(box2u_cfg_t), sizeof(box2u_live_t), sizeof(box2u_timing_t) * BOX2U_RING,
          sizeof(box2::State));
-  test_visit();
-  test_heartbeat_and_trace();
-  test_fault();
-  test_cut_off();
-  test_trouble();
-  test_late_samples();
-  test_probation();
-  test_report();
-  test_same_decisions();
+  // BOX2_TEST=<name>: only that one, to run them side by side.
+  const char *only = getenv("BOX2_TEST");
+  int ran = 0;
+  auto run = [&](const char *name, void (*test)()) {
+    if (only && strcmp(only, name)) return;
+    test();
+    ran++;
+  };
+#define RUN(name) run(#name, test_##name)
+  RUN(visit);
+  RUN(heartbeat_and_trace);
+  RUN(fault);
+  RUN(cut_off);
+  RUN(trouble);
+  RUN(late_samples);
+  RUN(ulp_blind);
+  RUN(ulp_off);
+  RUN(ulp_frozen);
+  RUN(ulp_blind_after_fault);
+  RUN(ulp_bump);
+  RUN(probation);
+  RUN(report);
+  RUN(same_decisions);
+  assert(ran > 0);
   printf("ALL OK\n");
 }
