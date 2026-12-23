@@ -57,9 +57,10 @@
   wake_threshold_g: "100"
   heartbeat_min: "60"
   maintenance_min: "10"
-  # Bench: every Nth check stays up 1.5 s and logs the last N checks over USB
-  # (not counted in the figures). 0 for current measurements and in service.
-  bench_log_every: "6"
+  # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
+  # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
+  # (not counted in the figures).
+  bench_log_every: "0"
 
   # Back to sleep only once the event is closed and the scale has read within
   # this of its tare for 5 s. Not "still for 10 s": cats lie still. Further off
