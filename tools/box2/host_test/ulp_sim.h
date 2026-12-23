@@ -49,6 +49,10 @@ struct Sim {
   bool rtc_periph = false, ulp_wakes = false;
   // The ULP's timer, and when the main CPU's start cuts it off.
   bool ulp_timer = false, ulp_loaded = false, ulp_dead = false;
+  // After a crash it doesn't start again until it is reset.
+  bool ulp_stuck = false;
+  int ulp_resets = 0;
+  int64_t ulp_reset_ns = -1000000;
   uint32_t ulp_period_us = 0;
   int64_t cut_ns = INT64_MAX, main_awake_from = INT64_MAX;
   bool wake_asked = false;
@@ -228,3 +232,10 @@ inline esp_err_t ulp_set_wakeup_period(size_t, uint32_t us) { g.ulp_period_us = 
 inline esp_err_t ulp_riscv_run() { assert(g.ulp_loaded); g.ulp_timer = true; return ESP_OK; }
 inline void ulp_riscv_timer_stop() { g.ulp_timer = false; }
 inline void ulp_riscv_halt() { g.ulp_timer = false; }
+/** Only after a crash, and with the program stopped. */
+inline void ulp_riscv_reset() {
+  assert(g.cause == ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG && !g.ulp_timer);
+  g.ulp_stuck = false;
+  g.ulp_resets++;
+  g.ulp_reset_ns = g.ns;
+}

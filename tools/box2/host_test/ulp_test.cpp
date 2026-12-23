@@ -19,6 +19,7 @@ const size_t BOX2_ULP_BIN_LEN = 4;
 
 esp_err_t ulp_riscv_load_binary(const uint8_t *, size_t) {
   assert(!g.ulp_timer);  // never under a running program
+  assert(g.ns - g.ulp_reset_ns >= 20000);  // as Espressif's test waits after a reset
   memset((void *) &g_box2u, 0, sizeof g_box2u);
   g.ulp_loaded = true;
   return ESP_OK;
@@ -103,7 +104,7 @@ static int sleep_through(int64_t button_ns = INT64_MAX) {
   g.wake_asked = false;
   int64_t next = g.ns + g.ulp_period_us * 1000LL;
   try {
-    while (g.ulp_timer && !g.ulp_dead && next < g.cut_ns) {
+    while (g.ulp_timer && !g.ulp_dead && !g.ulp_stuck && next < g.cut_ns) {
       g.ns = next;
       box2u_run(&g_box2u);
       if (g_after_run) g_after_run();
@@ -520,6 +521,26 @@ static void test_trouble() {
     assert(s.ulp.traps == (uint32_t) i && s.ulp.failed == i);
   }
   assert(!g.ulp_timer && g.timer_us == 2000000);
+  // One crash, and it is stuck: it is reset before it is started again, and sees the next
+  // cat. The same if the main CPU stays up for a heartbeat in between.
+  for (bool heartbeat : {false, true}) {
+    reset_world(false, true);
+    fall_asleep(5000, settings());
+    g.ulp_timer = false;
+    g.ulp_stuck = true;
+    g.ns += 1000000000;
+    if (heartbeat) s.since_hb_ms = 3600000;
+    deep_sleep_pads();
+    assert(start(ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) == (heartbeat ? Mode::HEARTBEAT : Mode::CHECK));
+    if (heartbeat) {
+      box2::boot().mode = Mode::HEARTBEAT;
+      fall_asleep(5000, settings());
+    }
+    const int64_t cat = g.ns + 60 * 1000000000LL;
+    g.counts = [=](int, int) { return g_to_counts(g.ns >= cat && g.ns < cat + 180 * 1000000000LL ? 9000 : 5000); };
+    assert(run_until_up() == Mode::VISIT && g.ns < cat + 10 * 1000000000LL);
+    assert(g.ulp_resets == 1 && s.ulp.traps == 1 && s.ulp.silent == 0 && s.ulp.failed == 0);
+  }
   // Checks in between make it whole again.
   reset_world(false, true);
   s.ulp.failed = 2;
