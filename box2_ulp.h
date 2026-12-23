@@ -156,6 +156,12 @@ inline void sleep() {
   State &s = state();
   if (s.ulp.failed >= GIVE_UP_AFTER || !fits(s.set)) return;
   stop();
+  if (b.cause == ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) {
+    // It crashed: stopping isn't enough to be sure that it starts again. As
+    // ESP-IDF's test "can be reloaded with a good firmware after a crash".
+    ulp_riscv_reset();
+    esp_rom_delay_us(20);
+  }
   if (ulp_riscv_load_binary(BOX2_ULP_BIN, BOX2_ULP_BIN_LEN) != ESP_OK) return;
   if (ulp_set_wakeup_period(0, s.set.interval_ms * 1000u) != ESP_OK) return;
   gpio_set_level(b.sck, 1);
