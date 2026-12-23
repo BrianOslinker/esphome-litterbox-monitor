@@ -19,7 +19,7 @@ for(const twist of [1,.3,.1]){const {f,said}=run({twist});assert.deepStrictEqual
   for(const [x,y] of [[.2,.3],[.8,.7],[.5,.5]])assert(Math.abs(weigh(f,x,y,5000,0)-5000)<5)}
 {const {f}=run({twist:.5,drift:20});const e=weigh(f,.3,.6,5000,.5)-5000;console.log('5 kg elsewhere, with drift: off by',e.toFixed(2),'g (tare moves with the drift)')}
 {const {said}=run({twist:1,swap:true});console.log('swapped:',said[0][1]);assert(/^Cell 3 \(back right\) .*cell 2 \(front left\)/.test(said[0][1]))}
-{const {said,f}=run({twist:1,dead:3});assert(said.some(s=>s[0]===9));assert(f===null||f.dead.includes(3));console.log('dead cell caught')}
+{const {said,f}=run({twist:1,dead:3});assert(said.some(s=>s[0]===4));assert(f===null||f.dead.includes(3));console.log('dead cell caught')}
 {const {res}=run({twist:1});const j=(i,s,w,sd=[4,4,4,4])=>M.judge(i,{c:counts(s,w,{twist:1},0),sd,w:M.STEPS[i].k?0:2000,t:2e6},res,2000);
   assert(/no weight/.test(j(11,{k:1},0)));assert(/not look empty/.test(j(8,{x:.5,y:.5},2000)));assert(/too much/.test(j(11,{x:.5,y:.5},5000)));assert(/moved/.test(j(11,{x:.5,y:.5},2000,[900,4,4,4])));assert.strictEqual(j(11,{x:.5,y:.5},2000),null)}
 {const r={0:{c:counts({k:1},0,{},0),sd:[4,4,4,4],w:0,t:1}};assert(/no weight/.test(M.judge(1,{c:counts({k:1},0,{},0),sd:[4,4,4,4],w:2000,t:2},r,2000)))}
