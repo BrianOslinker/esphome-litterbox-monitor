@@ -73,7 +73,7 @@ once('''  name: litterbox
     - visit_store.h
 ''', '''  name: litterbox-2
   friendly_name: Battery Litter Box
-  comment: Battery litter box, deep-sleep polling
+  comment: "Status: /status. Calibration: /calibrate. Every setting: this page."
   includes:
     - state_analyzer.h
     - visit_blob.h
@@ -252,6 +252,46 @@ once('''interval:
   - interval: 20ms
 ''', "interval:\n" + blocks["interval"] + "  - interval: 20ms\n")
 s = s.rstrip("\n") + "\n\n" + blocks["tail"]
+
+# --- ESPHome's own page (/?all=1): what is used most in groups at the top, the
+# old calibration behind Show All. No names change here: settings are stored
+# under a hash of their name, and a renamed Cell Trim would lose its value.
+once('''  version: 3
+  local: true
+''', '''  version: 3
+  local: true
+  # Box 2: below -1, or they end up under ESPHome's own three groups.
+  sorting_groups:
+    - id: group_now
+      name: "Now"
+      sorting_weight: -30
+    - id: group_setup
+      name: "Set-up (first: calibrate at /calibrate)"
+      sorting_weight: -20
+    - id: group_bench
+      name: "Bench tests"
+      sorting_weight: -10
+''')
+GROUPS = {
+    "group_now": ["Tared Weight", "Box State", "Battery Level", "Battery Voltage", "Battery Charge Rate",
+                  "Sleep Status", "Stay Awake", "Sleep Now", "WiFi Signal"],
+    "group_setup": ["Calibration Last Performed", "Empty Box Weight", "Set Empty Box Weight", "Lid Weight",
+                    "${cats[0]} Known Weight", "${cats[1]} Known Weight", "Full Litter Weight",
+                    "Set Full Litter Weight"],
+    "group_bench": ["Debug Mode", "Check Report", "Clear Check Stats", "Bench Log Every", "Warm-up Trace",
+                    "Warm-up Report", "Snapshot Weight", "Corner Snapshot", "Cell 1 Counts", "Cell 2 Counts",
+                    "Cell 3 Counts", "Cell 4 Counts"],
+}
+for group, names in GROUPS.items():
+    for weight, name in enumerate(names, 1):
+        # Corner Snapshot is a button and its result.
+        s, n = re.subn(rf'^( +)name: "{re.escape(name)}"\n',
+                       lambda m: (f"{m[0]}{m[1]}web_server:\n{m[1]}  sorting_group_id: {group}\n"
+                                  f"{m[1]}  sorting_weight: {weight}\n"), s, flags=re.M)
+        if n != (2 if name == "Corner Snapshot" else 1):
+            sys.exit(f"{name!r}: found {n} times")
+for name in ("Calibrate Scale", "Calibration Known Weight"):
+    once(f'    name: "{name}"\n', f'    name: "{name}"\n    disabled_by_default: true\n')
 
 
 (root / "litterbox-2.yaml").write_text(s)

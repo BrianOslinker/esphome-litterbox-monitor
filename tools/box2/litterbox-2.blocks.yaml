@@ -283,7 +283,7 @@ wifi:
 
 ### sensor
 # Box 2
-  - platform: max17043
+  - platform: max17048
     id: fuel_gauge
     # Read by box2_read_battery: once per full wake, and again when the reading
     # is needed later on. Not on a timer.
@@ -294,6 +294,10 @@ wifi:
     battery_level:
       id: battery_level
       name: "Battery Level"
+    # Its own estimate of the charge rate, %/h; above zero is charging.
+    rate:
+      id: battery_rate
+      name: "Battery Charge Rate"
 
 ### text_sensor
   # Box 2: why it is awake, and the wake-check figures (bench).
@@ -403,6 +407,7 @@ wifi:
   # again (empty, then a known weight) after changing them.
   - platform: template
     name: "Cell 1 Trim"
+    disabled_by_default: true
     id: cell1_trim
     icon: mdi:tune-variant
     entity_category: config
@@ -417,6 +422,7 @@ wifi:
       - lambda: 'id(hx711_analog_value).set_trim(0, x);'
   - platform: template
     name: "Cell 2 Trim"
+    disabled_by_default: true
     id: cell2_trim
     icon: mdi:tune-variant
     entity_category: config
@@ -431,6 +437,7 @@ wifi:
       - lambda: 'id(hx711_analog_value).set_trim(1, x);'
   - platform: template
     name: "Cell 3 Trim"
+    disabled_by_default: true
     id: cell3_trim
     icon: mdi:tune-variant
     entity_category: config
@@ -445,6 +452,7 @@ wifi:
       - lambda: 'id(hx711_analog_value).set_trim(2, x);'
   - platform: template
     name: "Cell 4 Trim"
+    disabled_by_default: true
     id: cell4_trim
     icon: mdi:tune-variant
     entity_category: config
@@ -666,6 +674,19 @@ wifi:
           char line[160];
           box2::sleep_status(line, sizeof(line), facts);
           if (id(sleep_status).state != line) id(sleep_status).publish_state(line);
+          box2::StatusFacts page{};
+          page.kg = tared;
+          page.battery_pct = id(battery_level).state;
+          page.battery_v = id(battery_voltage).state;
+          page.rate = id(battery_rate).state;
+          page.battery_age_s = id(battery_read_ms) != 0 ? static_cast<int>((millis() - id(battery_read_ms)) / 1000) : -1;
+          page.left_min = mode == Mode::MAINTENANCE && !debug && !facts.held && !facts.cal_page ? facts.maint_left_min : 0;
+          page.pending = facts.visits_waiting;
+          page.sleep = line;
+          page.why = facts;
+          char status[box2::STATUS_LEN];
+          box2::status_json(status, sizeof(status), page);
+          id(calibration_page).set_status(status);
           if (why != nullptr && !debug) id(box2_sleep).execute(why);
   # Debug Mode keeps the radio and the scale on: some four days of battery.
   # In maintenance the battery is read again too, so one plugged in after the
@@ -740,8 +761,10 @@ wifi:
           if (id(fuel_gauge).status_has_warning()) {
             id(battery_voltage).publish_state(NAN);
             id(battery_level).publish_state(NAN);
+            id(battery_rate).publish_state(NAN);
           }
-          ESP_LOGI("box2", "Battery: %.3f V, %.1f %%", id(battery_voltage).state, id(battery_level).state);
+          ESP_LOGI("box2", "Battery: %.3f V, %.1f %%, %+.1f %%/h", id(battery_voltage).state, id(battery_level).state,
+                   id(battery_rate).state);
 
   # The scale changed while nobody was watching: asleep, or during an update.
   - id: box2_begin_missed_event
@@ -914,10 +937,11 @@ box2_ota:
   on_report:
     - script.execute: box2_publish_stats
 
-# Box 2: guided calibration at http://192.168.4.1/calibrate on the hotspot, or
-# /calibrate on its address at home. Same login as the main page. It measures
-# the four cells, works out trims and scale together and stores them here; the
-# Corner Snapshot / Calibrate Scale controls still work without it.
+# Box 2: its own pages, at http://192.168.4.1 on the hotspot or on its address
+# at home. / leads to /status; /calibrate is the guided calibration: it measures
+# the four cells, works out trims and scale together and stores them here. The
+# old Calibrate Scale and Cell Trim controls would undo that, so they are hidden
+# on ESPHome's own page (/?all=1, then Show All).
 cal_page:
   id: calibration_page
   scale_id: hx711_analog_value
@@ -925,6 +949,8 @@ cal_page:
   on_active:
     - script.execute: box2_enter_maintenance
     - lambda: 'id(calibration_page).set_calibration(id(calibration_coefficient));'
+  on_awake:
+    - script.execute: box2_enter_maintenance
   on_apply:
     - script.stop: calibration_tare_expiry
     - lambda: |-
@@ -949,7 +975,9 @@ cal_page:
     # Globals reach the preferences within a second; write them to flash now,
     # so unplugging right after a save doesn't lose it.
     - delay: 3s
-    - lambda: 'global_preferences->sync();'
+    - lambda: |-
+        global_preferences->sync();
+        id(calibration_page).saved();
 
 switch:
   # Box 2: drive RATE high for the wake check (80 SPS, 50 ms settle). Off =

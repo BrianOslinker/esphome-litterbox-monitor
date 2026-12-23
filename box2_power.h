@@ -816,6 +816,67 @@ inline void jstr(char *&p, char *end, const char *key, const char *v) {
     jput(p, end, "\"%s\":null,", key);
 }
 
+// ---------------------------------------------------------------- the status page
+
+/**
+ * Whether the battery is charging, going by the gauge's own estimate in %/h. It
+ * takes minutes to follow, and near zero is full, idle or a weak charger that
+ * only covers what the awake box uses: that is "unsure", not "no".
+ */
+inline const char *charging_str(float rate, float battery_v) {
+  if (!std::isfinite(rate) || !(battery_v > NO_BATTERY_V)) return "unknown";
+  return rate >= 0.5f ? "yes" : rate <= -0.5f ? "no" : "unsure";
+}
+
+/** What /status shows (components/cal_page/status.html). */
+struct StatusFacts {
+  float kg;  // on the scale, from the tare
+  float battery_pct, battery_v, rate;
+  int battery_age_s;  // since the gauge was read; negative = not yet
+  int left_min;       // of Maintenance Time, when that is what keeps it awake; else 0
+  int pending;        // visits to send
+  const char *sleep;  // sleep_status()
+  SleepFacts why;
+};
+
+/** One line on the scale itself. */
+inline void scale_line(char *buf, size_t len, const SleepFacts &f) {
+  if (!f.calibrated) snprintf(buf, len, "Not calibrated yet");
+  else if (f.rest == Rest::SILENT) {
+    char *p = buf, *end = buf + len;
+    jput(p, end, "No usable reading");
+    if (f.missing_mask) jput(p, end, ": check cell");
+    for (int c = 0; c < 4; c++)
+      if (f.missing_mask >> c & 1) jput(p, end, " %d", c + 1);
+  } else if (f.visit_open) snprintf(buf, len, "Visit in progress");
+  else if (f.active) snprintf(buf, len, "Something is moving");
+  else if (f.rest == Rest::EMPTY) snprintf(buf, len, "Empty, steady");
+  else if (f.rest == Rest::MOVED) snprintf(buf, len, "Not at its empty weight");
+  else if (f.rest == Rest::AWAY || f.rest == Rest::KNOWN) snprintf(buf, len, "Box is off the scale");
+  else snprintf(buf, len, "Settling");
+}
+
+static const size_t STATUS_LEN = 512;
+
+inline void status_json(char *buf, size_t len, const StatusFacts &f) {
+  char scale[64];
+  scale_line(scale, sizeof(scale), f.why);
+  char *p = buf, *end = buf + len - 1;  // room for the closing brace
+  jput(p, end, "{");
+  jnum(p, end, "kg", f.why.calibrated && f.why.rest != Rest::SILENT ? f.kg : NAN, 3);
+  jstr(p, end, "scale", scale);
+  bool battery = f.battery_v > NO_BATTERY_V;
+  jnum(p, end, "pct", battery ? f.battery_pct : NAN, 0);
+  jnum(p, end, "v", battery ? f.battery_v : NAN, 2);
+  jnum(p, end, "rate", battery ? f.rate : NAN, 1);
+  jstr(p, end, "charging", charging_str(f.rate, f.battery_v));
+  jnum(p, end, "age", f.battery_age_s >= 0 ? f.battery_age_s : NAN, 0);
+  jstr(p, end, "sleep", f.sleep);
+  jnum(p, end, "left", f.left_min, 0);
+  jnum(p, end, "pending", f.pending, 0);
+  jput(p, end, "\"wifi\":%s}", f.why.wifi ? "true" : "false");
+}
+
 /** Holds stats_json() with every field at its longest (host test). */
 static const size_t STATS_LEN = 1536;
 
