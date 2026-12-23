@@ -220,6 +220,17 @@ once('''            id(tare_value) = id(hx711_raw_value).state - zero_kg;
             }
 ''')
 
+# --- Reset Clean and Tare before the first reading: keep the tare
+once('''          id(tare_value) = id(hx711_raw_value).state;
+          id(auto_tare_value) = 0;
+          id(event_start) = 0;
+''', '''          if (!std::isnan(id(hx711_raw_value).state)) {  // none yet since the start
+            id(tare_value) = id(hx711_raw_value).state;
+            id(auto_tare_value) = 0;
+          }
+          id(event_start) = 0;
+''')
+
 # --- a wake from deep sleep is not a power cut
 once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
 ''', '''                // Box 2: a wake from deep sleep is the normal cycle, and

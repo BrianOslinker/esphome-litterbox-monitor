@@ -99,7 +99,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52005;  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52006;  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -122,9 +122,9 @@ struct State {
   float cold_off_g;    // learned: idle check minus warm level; NAN = not yet
   float learn_sum;
   uint16_t learn_n;
-  uint32_t since_warm_ms;  // asleep (summed check intervals) since the last warm level
+  uint32_t since_warm_ms;  // asleep and checking since the last warm level
   uint32_t since_hb_ms;
-  uint32_t trace_after_checks;  // > 0: count down, then wake into WARMUP_TRACE
+  uint32_t trace_after_ms;  // > 0: wake into WARMUP_TRACE this long after the last warm level
   // Wake timing
   uint64_t sleep_target_tick;  // RTC slow-clock tick the timer fires at
   uint64_t slept_at_tick;
@@ -501,11 +501,14 @@ inline Mode early_check(const Pins &p) {
     }
   }
 
-  if (ok && next == Mode::CHECK && s.trace_after_checks > 0 && --s.trace_after_checks == 0) {
+  const bool trace_waits = ok && s.trace_after_ms > 0;
+  if (next == Mode::CHECK && trace_waits && s.since_warm_ms >= s.trace_after_ms) {
+    s.trace_after_ms = 0;
     next = Mode::WARMUP_TRACE;
     t.outcome = OUT_TRACE;
   }
-  if (next == Mode::CHECK && s.since_hb_ms >= s.set.heartbeat_s * 1000u) {
+  // Not while the trace waits: a full wake would warm up the cells.
+  if (next == Mode::CHECK && !trace_waits && s.since_hb_ms >= s.set.heartbeat_s * 1000u) {
     next = Mode::HEARTBEAT;
     t.outcome = OUT_HEARTBEAT;
     s.st.heartbeats++;
@@ -537,6 +540,10 @@ inline Mode early_check(const Pins &p) {
       ESP_LOGI(TAG, "%s", buf);
       vTaskDelay(pdMS_TO_TICKS(100));
     }
+    // enter_sleep() counts the sleep. At a 1 s interval the time awake adds up too.
+    const uint32_t awake_ms = (t.wake_us + static_cast<uint32_t>(esp_timer_get_time() - b.entry_us)) / 1000;
+    s.since_warm_ms += awake_ms;
+    s.since_hb_ms += awake_ms;
     const bool slow = s.faults_in_row >= FAULTS_SLOW && s.set.interval_ms < FAULT_INTERVAL_MS;
     enter_sleep(slow ? FAULT_INTERVAL_MS : s.set.interval_ms);
   }
