@@ -23,11 +23,11 @@ CAT_IN = "15 9460 60\n20 9460 3\n10 9460 60\n"  # Lucy digs, holds still, covers
 
 
 class Run:
-    def __init__(self, scenario, reset="software", end="power", prefs=None):
+    def __init__(self, scenario, reset="software", end="power", prefs=None, **env_extra):
         self.dir = prefs or tempfile.mkdtemp()
         f = Path(self.dir) / "scenario.txt"
         f.write_text(scenario)
-        env = dict(os.environ, SIM_SCENARIO=str(f), SIM_RESET=reset, SIM_END=end, ESPHOME_PREFDIR=self.dir)
+        env = dict(os.environ, SIM_SCENARIO=str(f), SIM_RESET=reset, SIM_END=end, ESPHOME_PREFDIR=self.dir, **env_extra)
         if prefs is None:
             env["SIM_FIRST"] = "1"
         p = subprocess.run([str(EXE)], env=env, capture_output=True, text=True, timeout=60)
@@ -143,6 +143,65 @@ class Silent(SimTest):
         self.assertEqual(r.end["visits"], 4)
 
 
+    def test_scoop_with_the_lid_off_all_along(self):
+        r = Run(QUIET + "2 5500 300\n20 3509\n15 silent\n5 3509\n30 3400 60\n20 3350\n2 6000 300\n150 3841\n")
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+
+    def test_back_lower_by_about_the_lid_is_not_a_scoop(self):
+        for level in (3300, 3400, 3509):
+            r = Run(QUIET + f"60 silent\n400 {level}\n")
+            self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90))
+
+    def test_cat_counted_by_the_timeout_is_not_counted_again(self):
+        r = Run(QUIET + "15 9460 60\n135 9460 3\n15 silent\n10 9460 3\n20 9460 60\n60 4030\n")
+        self.assertEqual((r.end["visits"], r.end["daily"]), (4, [1, 0]))
+        self.near(r.end["waste"], 120)
+
+    def test_deep_clean_around_a_silence(self):
+        r = Run(QUIET + "3 2000 800\n20 0\n20 silent\n10 0\n3 1500 500\n20 1680\n10 4000 60\n60 5680\n")
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+        self.near(r.end["litter"], 4.0, 0.05)
+
+
+class Minor(SimTest):
+    # Quick enough that one event spans it: box off, tare, 1 kg on, weigh, box back.
+    CALIBRATE = (QUIET + "3 2000 800\n5 0\npress Calibrate Scale\n2 0\n5 1000\npress Calibrate Scale\n2 1000\n"
+                 "3 3000 800\n60 4000\n")
+
+    def test_calibration_is_not_shifted_by_the_old_zero(self):
+        """control5: the bare board read 50 g off before calibrating"""
+        r = Run(self.CALIBRATE, SIM_CALTARE="1000", SIM_TARE_G="3950")
+        self.assertIn("New coefficient", r.log)
+        self.near(r.end["caltare"], 0, 60)
+        self.near(r.end["coef"], 20000, 60)
+
+    def test_calibration_converts_the_tare(self):
+        """control11: it read 5714 g for 4000 g before; the box itself never changed"""
+        r = Run(self.CALIBRATE, SIM_COEF="14000", SIM_TARE_G="5714")
+        self.assertIn("New coefficient", r.log)
+        self.assertEqual((r.end["visits"], r.end["waste"]), (3, 90))
+        self.near(r.end["tare_g"], 4000, 15)
+
+    def test_reset_clean_waits_for_a_steady_reading(self):
+        """yaml22 control3"""
+        r = Run(QUIET + "15 9460 60\npress Reset Clean\n20 9460 60\n60 4030\n")
+        self.near(r.at(50)["tare_g"], 4000)
+        self.near(r.end["tare_g"], 4030)
+        self.assertEqual((r.end["visits"], r.end["daily"]), (4, [1, 0]))
+
+    def test_reset_clean(self):
+        r = Run(QUIET + "10 4060\npress Reset Clean\n20 4060\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["open"]), (0, 0, 0))
+        self.near(r.end["tare_g"], 4060)
+
+    def test_visit_survives_a_power_cut(self):
+        """yaml7: the plug pulled 15 s after the cat left"""
+        r = Run(QUIET + CAT_IN + "15 4030\n")
+        self.assertEqual(r.end["visits"], 4)
+        r = Run("20 4030\n", reset="power", prefs=r.dir)
+        self.assertEqual((r.end["visits"], r.end["daily"]), (4, [1, 0]))
+
+
 class PowerUp(SimTest):
     """yaml16 control2, control12, control8"""
 
@@ -173,6 +232,28 @@ class PowerUp(SimTest):
         r = Run("20 9460 2\n25 9460 60\n60 4030\n", reset="power")
         self.near(r.at(19)["tare_g"], 4000)
         self.near(r.end["tare_g"], 4030)
+
+    def cat_seen(self, scenario, reset, tare):
+        r = Run(scenario, reset=reset)
+        self.assertEqual((r.records[-1]["visit"]["cat"], r.end["daily"], r.end["open"]), (0, [1, 0], 0))
+        self.assertNotEqual(r.end["type"], "no_elimination")
+        self.near(r.end["tare_g"], tare)
+
+    def test_cat_gets_in_right_after(self):
+        self.cat_seen("4 4000\n70 9460 60\n60 4030\n", "power", 4030)
+
+    def test_restless_cat_in_the_box(self):
+        self.cat_seen("3 9460 2\n25 9460 60\n60 4030\n", "power", 4030)
+
+    def test_crash_during_a_visit(self):
+        self.cat_seen("25 9460 60\n60 4030\n", "software", 4030)
+
+    def test_long_dig_then_next_visit(self):
+        r = Run("75 9460 60\n60 4060\n" + CAT_IN + "60 4090\n", reset="power")
+        self.near(r.records[-1]["visit"]["waste_weight"], 30)
+
+    def test_silent_first_then_lighter_is_unknown(self):
+        self.totals_unknown(Run("30 silent\n150 3850\n", reset="power").end)
 
     def test_box_off_is_not_a_scoop(self):
         r = Run("30 0\n", reset="power")

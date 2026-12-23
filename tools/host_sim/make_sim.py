@@ -28,9 +28,9 @@ time:
 BOOT = """
       - lambda: !lambda |-
           sim();
-          id(calibration_coefficient) = SIM_COUNTS_PER_KG;
           if (getenv("SIM_FIRST")) {
-            id(calibration_tare) = 0;
+            id(calibration_coefficient) = sim_env("SIM_COEF", SIM_COUNTS_PER_KG);
+            id(calibration_tare) = sim_env("SIM_CALTARE", 0);
             id(tare_value) = sim_env("SIM_TARE_G", 4000) / 1000.0f;
             id(auto_tare_value) = 0;
             id(saved_visits) = 3; id(saved_waste_weight) = 90; id(saved_litter_weight) = 2.0f;
