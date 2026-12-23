@@ -2220,6 +2220,14 @@ script:
           c.ota_send = ota.send_or_null();
           c.ota_result = box2::result_str(ota.state);
           c.ota_reason = box2::reason_str(ota.reason);
+          // Back from flash since the start of this wake (restore_totals).
+          c.waste_g = id(waste_weight).state;
+          c.litter_kg = id(litter_weight).state;
+          c.litter_full_kg = id(litter_full_weight).state;
+          c.visits = id(visits).state;
+          c.deep_clean_days = id(litter_change_interval).state;
+          if (id(litter_changed_date) != 0 && c.deep_clean_days > 0)
+            c.deep_clean_due = static_cast<uint32_t>(id(litter_changed_date) + (time_t) (c.deep_clean_days * 86400.0f));
           char json[box2::STATS_LEN];
           box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
                            id(wifi_signal_db).state, c);

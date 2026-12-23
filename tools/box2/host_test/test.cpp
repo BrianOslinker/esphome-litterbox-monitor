@@ -73,6 +73,27 @@ static void test_stats_json() {
   assert(m.at("pending") == "0" && m.at("project") == "\"litterbox-2\"" && m.at("chip") == "9");
   assert(m.at("slot") == "2031616" && m.at("fw") == "\"7be20312\"");
   assert(m.at("ota_send") == "null" && m.at("ota_result") == "null" && m.at("ota_reason") == "null");
+  // What Pet Assistant shows on the box's card: unknown until there is something to say.
+  for (const char *key : {"waste_g", "litter_kg", "litter_full_kg", "visits_since_clean", "deep_clean_due", "deep_clean_days"})
+    assert(m.at(key) == "null");
+  {
+    box2::CheckIn x = c;
+    x.waste_g = 146.4f;
+    x.litter_kg = 3.276f;
+    x.litter_full_kg = 4.4f;
+    x.visits = 2;
+    x.deep_clean_due = 1798000065u;
+    x.deep_clean_days = 30;
+    box2::stats_json(js, sizeof js, 3.9f, 80, -60, x);
+    auto n = parse_flat_json(js);
+    assert(n.at("waste_g") == "146" && n.at("litter_kg") == "3.276" && n.at("litter_full_kg") == "4.400");
+    assert(n.at("visits_since_clean") == "2");
+    assert(n.at("deep_clean_due") == "1798000065" && n.at("deep_clean_days") == "30");
+    // A full weight nobody has set is 0, which is not a box that holds nothing.
+    x.litter_full_kg = 0;
+    box2::stats_json(js, sizeof js, 3.9f, 80, -60, x);
+    assert(parse_flat_json(js).at("litter_full_kg") == "null");
+  }
   // Integers print exactly, whatever their size: a float holds Unix time only
   // to the nearest 128 s.
   for (uint32_t at : {1798000001u, 1798000065u}) {
@@ -105,6 +126,9 @@ static void test_stats_json() {
   box2::boot().wake_reading_g = -FLT_MAX;
   c.at = c.heartbeat_s = c.chip = c.slot = UINT32_MAX;
   c.pending = INT32_MIN;
+  c.waste_g = c.litter_kg = c.visits = c.deep_clean_days = -FLT_MAX;
+  c.litter_full_kg = FLT_MAX;
+  c.deep_clean_due = UINT32_MAX;
   c.project = "0123456789012345678901234567890";  // the 31 characters an image header holds
   c.fw = "ffffffff";
   c.ota_send = "ffffffff";
@@ -114,7 +138,7 @@ static void test_stats_json() {
   m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
-  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 37);
+  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 43);
   printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
   // A buffer too small cuts fields, but never writes past its end.
   char small[64 + 16];
