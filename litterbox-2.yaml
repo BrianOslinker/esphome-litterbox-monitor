@@ -165,9 +165,9 @@ substitutions:
   i2c_scl_pin: "6"      # D5
 
   # First values of the settings on the web page; they live in flash after.
-  # 1 s for the bench and the first weeks; 5 s changed no pee or poop to
-  # "nothing" in 203 recorded visits, and saves about two thirds of the power.
-  check_interval_s: "1"
+  # None of 163 recorded pees and poops was missed at any rest from 1 to 5 s;
+  # 5 s would use about half the power of 2 s (an estimate).
+  check_interval_s: "2"
   wake_threshold_g: "100"
   heartbeat_min: "60"
   maintenance_min: "10"
