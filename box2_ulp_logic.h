@@ -26,15 +26,16 @@ typedef int64_t box2u_q;
 /** As in box2_power.h, which checks that they are the same. */
 #define BOX2U_LEARN_N 8
 #define BOX2U_FAULTS_SLOW 3
+#define BOX2U_STEP_CHECKS 6
 #define BOX2U_RING 8
 /** Runs in a row with the main CPU awake after which the program stops itself. */
 #define BOX2U_ORPHAN_RUNS 3
 /** Changes with the layout below. The main CPU writes it last. */
-#define BOX2U_LAYOUT 0xB2110001u
+#define BOX2U_LAYOUT 0xB2110002u
 
-enum { BOX2U_NO_WAKE = 0, BOX2U_WAKE_VISIT = 1, BOX2U_WAKE_FAULT = 2 };
+enum { BOX2U_NO_WAKE = 0, BOX2U_WAKE_VISIT = 1, BOX2U_WAKE_FAULT = 2, BOX2U_WAKE_STEP = 3 };
 /** The same numbers as box2::Outcome. */
-enum { BOX2U_IDLE = 0, BOX2U_WAKE = 1, BOX2U_FALSE = 2, BOX2U_TIMEOUT = 3 };
+enum { BOX2U_IDLE = 0, BOX2U_WAKE = 1, BOX2U_FALSE = 2, BOX2U_TIMEOUT = 3, BOX2U_STEP = 6 };
 
 /** Written by the main CPU before it sleeps, only read here. */
 typedef struct {
@@ -50,7 +51,8 @@ typedef struct {
   uint32_t fault_skip;   // runs left out between checks of a scale that gives no reading
   uint8_t dout[BOX2U_CELLS];  // GPIO numbers
   uint8_t has_warm, has_first_ref;
-  uint8_t pad[2];
+  uint8_t has_offset;   // the cold offset is known, and in first_ref
+  uint8_t step_checks;  // wake for a change smaller than `wake` after this many checks; 0 = don't
 } box2u_cfg_t;
 
 /** One check, for the log. Ticks of the RTC slow clock. */
@@ -71,6 +73,8 @@ typedef struct {
   uint32_t skip;  // runs still to leave out
   uint8_t has_base, has_last, has_confirm, learn_n;
   uint8_t faults_in_row, fault_told, missing, wake;
+  int8_t step_n;  // checks in a row off by `track` or more, but less than `wake`; < 0 = fewer counts
+  uint8_t pad[7];
 } box2u_live_t;
 
 /**
@@ -95,8 +99,8 @@ typedef struct {
 #define BOX2U_ASSERT(c) _Static_assert(c, #c)
 #endif
 BOX2U_ASSERT(sizeof(box2u_cfg_t) == 96);
-BOX2U_ASSERT(sizeof(box2u_live_t) == 104);
-BOX2U_ASSERT(sizeof(box2u_shared_t) == 16 + 96 + 2 * 104 + BOX2U_RING * 16);
+BOX2U_ASSERT(sizeof(box2u_live_t) == 112);
+BOX2U_ASSERT(sizeof(box2u_shared_t) == 16 + 96 + 2 * 112 + BOX2U_RING * 16);
 
 static inline box2u_q box2u_abs(box2u_q v) { return v < 0 ? -v : v; }
 
@@ -201,7 +205,7 @@ static void box2u_check(const box2u_cfg_t *cfg, box2u_live_t *l, box2u_timing_t 
       if (!ok) l->missing = 0;
     }
   }
-  if (ok) l->faults_in_row = 0;
+  if (ok) l->faults_in_row = l->missing = 0;
   else if (l->faults_in_row < UINT8_MAX) l->faults_in_row++;
   l->has_last = ok;
   if (ok) l->last = g;
@@ -223,6 +227,7 @@ static void box2u_check(const box2u_cfg_t *cfg, box2u_live_t *l, box2u_timing_t 
     l->base = g;
     l->has_base = 1;
   } else if (box2u_abs(delta) >= cfg->wake) {
+    l->step_n = 0;
     box2u_q g3 = 0;
     l->has_confirm = box2u_read(cfg, l, &g3);
     l->last_confirm = g3;
@@ -237,10 +242,20 @@ static void box2u_check(const box2u_cfg_t *cfg, box2u_live_t *l, box2u_timing_t 
   } else {
     const bool near = box2u_abs(delta) < cfg->track;
     if (!l->has_base) {
-      l->base = g;
-      l->has_base = 1;
+      if (near || !cfg->has_offset) {
+        l->base = g;
+        l->has_base = 1;
+      }
     } else if (near) {
       l->base += (int32_t) (g - l->base) / 5;  // TRACK_ALPHA; the main CPU makes sure this fits
+    }
+    const int side = delta > 0 ? 1 : -1;
+    if (near) l->step_n = 0;
+    else if (l->step_n * side <= 0) l->step_n = (int8_t) side;
+    else if (l->step_n * side < BOX2U_STEP_CHECKS) l->step_n = (int8_t) (l->step_n + side);
+    if (cfg->step_checks && l->step_n * side >= cfg->step_checks) {
+      l->wake = BOX2U_WAKE_STEP;
+      t->outcome = BOX2U_STEP;
     }
     if (cfg->has_warm && start >= cfg->learn_tick && l->learn_n < BOX2U_LEARN_N) {
       if (near) {

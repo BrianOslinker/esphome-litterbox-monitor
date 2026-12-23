@@ -87,3 +87,5 @@ inline void esp_sleep_enable_ext1_wakeup_io(uint64_t, int) {}
 inline void esp_sleep_enable_timer_wakeup(uint64_t us) { g_sleep_us = us; }
 [[noreturn]] inline void esp_deep_sleep_start() { longjmp(g_sleep_jmp, 1); }
 #endif  // CONFIG_ULP_COPROC_TYPE_RISCV
+#define DRAM_ATTR
+#define IRAM_ATTR

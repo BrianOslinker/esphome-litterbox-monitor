@@ -4,7 +4,7 @@
 //
 // Every sleep loads the program afresh, hands it the pins, the calibration and
 // what the checks know so far, and starts it. It wakes the main CPU for a
-// confirmed change and for a new scale fault. The main CPU's own timer wakes it
+// confirmed change, a small one that lasts, and a new scale fault. The main CPU's own timer wakes it
 // for the heartbeat and the end of the warm-up trace's wait; then, and whenever
 // anything is not as expected, it makes one check itself, the same way as
 // without the ULP. If the ULP keeps failing, it goes on like that.
@@ -32,10 +32,10 @@ extern uint32_t g_box2u_sck asm("ulp_box2u_sck");
 
 namespace box2::ulp {
 
-static_assert(LEARN_N == BOX2U_LEARN_N && FAULTS_SLOW == BOX2U_FAULTS_SLOW && quadhx::CH == BOX2U_CELLS);
+static_assert(STEP_CHECKS == BOX2U_STEP_CHECKS && LEARN_N == BOX2U_LEARN_N && FAULTS_SLOW == BOX2U_FAULTS_SLOW && quadhx::CH == BOX2U_CELLS);
 static_assert(TRACK_ALPHA == 0.2f);  // box2u_check() divides by 5
 static_assert(int(OUT_IDLE) == BOX2U_IDLE && int(OUT_WAKE) == BOX2U_WAKE && int(OUT_FALSE) == BOX2U_FALSE &&
-              int(OUT_TIMEOUT) == BOX2U_TIMEOUT);
+              int(OUT_TIMEOUT) == BOX2U_TIMEOUT && int(OUT_STEP) == BOX2U_STEP);
 
 /** Failures without agreement in between, after which the main CPU makes the checks. */
 static const uint8_t GIVE_UP_AFTER = 3;
@@ -85,6 +85,8 @@ inline void fill(box2u_shared_t &sh, const State &s, const quadhx::Pins &hx, uin
   c.has_first_ref = c.has_warm;
   if (c.has_first_ref)
     c.first_ref = g_to_q(set, static_cast<double>(s.warm_g) + (std::isnan(s.cold_off_g) ? 0.0 : s.cold_off_g));
+  c.has_offset = !std::isnan(s.cold_off_g);
+  c.step_checks = step_may_wake(s) ? STEP_CHECKS : 0;
   for (int i = 0; i < quadhx::CH; i++) {
     c.trim[i] = static_cast<int32_t>(lround(static_cast<double>(set.trim[i]) * (1 << BOX2U_TRIM_BITS)));
     c.dout[i] = static_cast<uint8_t>(hx.dout[i]);
@@ -101,6 +103,7 @@ inline void fill(box2u_shared_t &sh, const State &s, const quadhx::Pins &hx, uin
   l.faults_in_row = s.faults_in_row;
   l.fault_told = s.fault_told;
   l.missing = s.missing_mask;
+  l.step_n = s.set.cal_coef < 0 ? -s.step_n : s.step_n;  // in counts, heavier may be less
   l.min_check_ticks = UINT32_MAX;
   if (s.faults_in_row >= FAULTS_SLOW) l.skip = c.fault_skip;
 
@@ -200,7 +203,7 @@ inline void sleep() {
 // ---------------------------------------------------------------- after waking
 
 /** What the ULP woke the main CPU for. */
-enum class Woke : uint8_t { NOTHING, VISIT, FAULT };
+enum class Woke : uint8_t { NOTHING, VISIT, FAULT, STEP };
 
 /**
  * What the ULP has seen, into the state the main CPU's own check uses. `wake_us`
@@ -238,6 +241,7 @@ inline Woke collect(uint64_t tick_now) {
     s.faults_in_row = l.faults_in_row;
     s.fault_told = l.fault_told;
     s.missing_mask = l.missing;
+    s.step_n = s.set.cal_coef < 0 ? -l.step_n : l.step_n;
     if (l.checks > 0) s.last_check_g = l.has_last ? q_to_g(set, l.last) : NAN;
     if (l.false_wakes > 0 || l.wake == BOX2U_WAKE_VISIT)
       s.last_confirm_g = l.has_confirm ? q_to_g(set, l.last_confirm) : NAN;
@@ -272,11 +276,13 @@ inline Woke collect(uint64_t tick_now) {
   const Woke woke = !sane || trap                    ? Woke::NOTHING
                     : l.wake == BOX2U_WAKE_VISIT ? Woke::VISIT
                     : l.wake == BOX2U_WAKE_FAULT ? Woke::FAULT
+                    : l.wake == BOX2U_WAKE_STEP  ? Woke::STEP
                                                  : Woke::NOTHING;
   if (woke != Woke::NOTHING) {
     b.wake_us = ticks_to_us(tick_now - l.wake_tick);
     b.powered_before_us = ticks_to_us(tick_now - l.power_tick);
     if (woke == Woke::VISIT) b.wake_reading_g = s.last_confirm_g;
+    if (woke == Woke::STEP) b.wake_reading_g = s.last_check_g;
   }
   // The check that follows counts the time since the timer went off itself.
   const uint32_t boot_ms = b.wake_us / 1000;
@@ -323,6 +329,14 @@ inline bool second_look(Woke woke) {
     }
     s.st.false_wakes++;
     b.wake_reading_g = NAN;
+  } else if (woke == Woke::STEP) {
+    const float ref = idle_ref_g(s), ulp_g = b.wake_reading_g;
+    const bool agreed = fabsf(g - ulp_g) < s.set.wake_g;  // as compare(): so small a change may just have ended
+    judge(agreed);
+    if (agreed && fabsf(g - ref) >= TRACK_G && (g > ref) == (ulp_g > ref)) return true;
+    b.wake_reading_g = NAN;
+    b.ulp_checked = false;  // counted
+    return false;
   } else {
     // The fault is the ULP's, or already over. One of the scale's is still news.
     s.fault_told = false;

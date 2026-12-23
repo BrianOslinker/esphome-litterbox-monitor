@@ -165,7 +165,7 @@ static bool ulp_reads() { return g_pad[SCK].rtc_mux; }
 struct Seen {
   int outcome;
   double base, delta, learn_sum;
-  int learn_n, faults, told, missing;
+  int learn_n, faults, told, missing, step;
   uint32_t timeouts, late, false_wakes;
 };
 
@@ -237,7 +237,7 @@ static std::vector<Seen> play(const Script &sc, bool sps80, bool ulp) {
   std::vector<Seen> seen;
   auto note = [&](const box2::Timing &t) {
     seen.push_back({t.outcome, s.base_g, t.delta_g, s.learn_sum, s.learn_n, s.faults_in_row, s.fault_told,
-                    s.missing_mask, s.st.timeouts, s.st.late_reads, s.st.false_wakes});
+                    s.missing_mask, s.step_n, s.st.timeouts, s.st.late_reads, s.st.false_wakes});
   };
   // One check at a time: read the ULP's memory after each, as collect() would.
   // Its counters start again with every sleep.
@@ -251,7 +251,7 @@ static std::vector<Seen> play(const Script &sc, bool sps80, bool ulp) {
       const box2u_timing_t &t = g_box2u.ring[(l.checks - 1) % BOX2U_RING];
       seen.push_back({(int) t.outcome, l.has_base ? box2::ulp::q_to_g(set, l.base) : NAN,
                       box2::ulp::q_to_diff_g(set, t.delta), box2::ulp::q_to_diff_g(set, l.learn_sum), l.learn_n,
-                      l.faults_in_row, l.fault_told, l.missing, base.timeouts + l.timeouts,
+                      l.faults_in_row, l.fault_told, l.missing, set.cal_coef < 0 ? -l.step_n : l.step_n, base.timeouts + l.timeouts,
                       base.late_reads + l.late_reads, base.false_wakes + l.false_wakes});
     };
   for (;;) {
@@ -279,7 +279,7 @@ static std::vector<Seen> play(const Script &sc, bool sps80, bool ulp) {
 
 static void test_same_decisions() {
   std::mt19937 rng(20261223);
-  int checks = 0, visits = 0, faults = 0, falses = 0, lates = 0, learned = 0, near = 0, shifted = 0;
+  int checks = 0, steps = 0, visits = 0, faults = 0, falses = 0, lates = 0, learned = 0, near = 0, shifted = 0;
   double worst_base = 0, worst_delta = 0;
   const int N = 1500;
   for (int i = 0; i < N; i++) {
@@ -294,7 +294,7 @@ static void test_same_decisions() {
       const Seen &x = a[k], &y = b[k];
       const bool same = x.outcome == y.outcome && x.learn_n == y.learn_n && x.faults == y.faults && x.told == y.told &&
                         x.timeouts == y.timeouts && x.late == y.late && x.false_wakes == y.false_wakes &&
-                        x.missing == y.missing;
+                        x.missing == y.missing && x.step == y.step;
       if (!same) {
         // A reading within a hair of a limit may fall on either side of it, and
         // learning may begin a check apart: the main CPU adds up milliseconds.
@@ -304,9 +304,9 @@ static void test_same_decisions() {
                  x.told == y.told && x.late == y.late && x.false_wakes == y.false_wakes) shifted++;
         else {
           printf("script %d check %zu: outcome %d/%d learn %d/%d faults %d/%d told %d/%d missing %d/%d timeouts %u/%u "
-                 "late %u/%u false %u/%u delta %.3f/%.3f\n", i, k, x.outcome, y.outcome, x.learn_n, y.learn_n, x.faults,
+                 "late %u/%u false %u/%u step %d/%d base %.3f/%.3f delta %.3f/%.3f\n", i, k, x.outcome, y.outcome, x.learn_n, y.learn_n, x.faults,
                  y.faults, x.told, y.told, x.missing, y.missing, x.timeouts, y.timeouts, x.late, y.late, x.false_wakes,
-                 y.false_wakes, x.delta, y.delta);
+                 y.false_wakes, x.step, y.step, x.base, y.base, x.delta, y.delta);
           assert(false);
         }
         stop = true;
@@ -319,6 +319,7 @@ static void test_same_decisions() {
       assert(std::fabs(x.learn_sum - y.learn_sum) < 0.5);
       checks++;
       visits += x.outcome == box2::OUT_WAKE;
+      steps += x.outcome == box2::OUT_STEP;
       faults += x.outcome == box2::OUT_TIMEOUT;
       falses += x.outcome == box2::OUT_FALSE;
     }
@@ -328,10 +329,10 @@ static void test_same_decisions() {
       learned += a.back().learn_n == box2::LEARN_N;
     }
   }
-  printf("same decisions in %d checks (%d scripts): %d visits, %d faults, %d false, %d late, %d learned\n"
+  printf("same decisions in %d checks (%d scripts): %d visits, %d steps, %d faults, %d false, %d late, %d learned\n"
          "  left out: %d at a limit, %d learning one check apart; apart by at most %.4f g (baseline), %.4f g (change)\n",
-         checks, N, visits, faults, falses, lates, learned, near, shifted, worst_base, worst_delta);
-  assert(checks > 100000 && visits > 500 && faults > 2000 && falses > 500 && lates > 2000 && learned > 300);
+         checks, N, visits, steps, faults, falses, lates, learned, near, shifted, worst_base, worst_delta);
+  assert(checks > 100000 && visits > 300 && steps > 300 && faults > 2000 && falses > 500 && lates > 2000 && learned > 300);
   assert(near < N / 50 && shifted < N / 10 && worst_base < 0.05 && worst_delta < 0.05);
   g_coef = 20000, g_tare = 100000;
 }
@@ -742,6 +743,60 @@ static void test_ulp_bump() {
   printf("ULP bump ok\n");
 }
 
+/** A change of 30-99 g that lasts, while the ULP checks. */
+static void test_step() {
+  box2::State &s = box2::state();
+  for (double step : {-60.0, 45.0}) {
+    reset_world(false, true);
+    int64_t at = g.ns + 600 * SEC;
+    g.counts = [&](int, int) { return g_to_counts(5000 + (g.ns >= at ? step : 0)); };
+    fall_asleep(5000, settings());
+    int starts = 0;
+    assert(run_until_up(&starts) == Mode::VISIT && starts == 1 && box2::boot().step && s.st.visit_wakes == 1);
+    assert(g.ns > at + 10 * SEC && g.ns < at + 20 * SEC && s.ulp.failed == 0 && s.ulp.wrong == 0);
+    assert(std::fabs(box2::boot().wake_reading_g - (5000 + step)) < 1 && std::fabs(box2::boot().est_warm_g - 5000) < 1);
+    assert(!g_off && g_pad[SCK].level == 0);  // the HX711s stayed on
+  }
+  // Gone when the main CPU looks: no full wake, and nobody is blamed.
+  reset_world(false, true);
+  fall_asleep(5000, settings());
+  g.counts = [n = g.powerups](int up, int) { return g_to_counts(up > n + 10 && up <= n + 10 + box2::STEP_CHECKS && ulp_reads() ? 5060 : 5000); };
+  const int64_t t0 = g.ns;
+  assert(run_until_up() == Mode::HEARTBEAT && g.ns > t0 + 3590 * SEC);
+  assert(s.st.visit_wakes == 0 && s.ulp.wrong == 0 && s.ulp.failed == 0);
+  // No more than so many between check-ins, though the scale never settles.
+  reset_world(false, true);
+  g.counts = [](int, int) { return g_to_counts(5000 + (g.ns / (100 * SEC) & 1 ? 60 : 0)); };
+  fall_asleep(5000, settings());
+  int woke = 0;
+  while (run_until_up() == Mode::VISIT) {
+    woke++;
+    fall_asleep((float) (5000 + (g.ns / (100 * SEC) & 1 ? 60 : 0)), settings());
+  }
+  assert(woke == box2::STEP_WAKES && s.step_wakes == box2::STEP_WAKES);
+  // Not while the warm-up trace waits.
+  reset_world(false, true);
+  s.trace_after_ms = 3000000;
+  g.counts = [from = g.ns + 600 * SEC](int, int) { return g_to_counts(g.ns >= from ? 4940 : 5000); };
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::WARMUP_TRACE);
+  printf("step ok\n");
+}
+
+/** A cell that was reported and works again isn't named at the next check-in. */
+static void test_mended() {
+  box2::State &s = box2::state();
+  reset_world(false, true);
+  g.dead = [](int, int c) { return c == 2; };
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::HEARTBEAT && s.missing_mask == 4);
+  box2::boot().mode = Mode::HEARTBEAT;
+  fall_asleep(NAN, settings());
+  g.dead = nullptr;
+  assert(run_until_up() == Mode::HEARTBEAT && s.missing_mask == 0);
+  printf("mended ok\n");
+}
+
 static uint32_t g_guard_ms;
 static void test_probation() {
   box2::State &s = box2::state();
@@ -818,6 +873,8 @@ int main() {
   RUN(ulp_frozen);
   RUN(ulp_blind_after_fault);
   RUN(ulp_bump);
+  RUN(step);
+  RUN(mended);
   RUN(probation);
   RUN(report);
   RUN(same_decisions);

@@ -1,0 +1,108 @@
+// What a wake from sleep makes of the first event: box2_power.h's part of
+// box2_begin_missed_event and end_event (litterbox-2.yaml), with the real box
+// tracker of state_analyzer.h. A file of its own: test.cpp uses namespace box2,
+// which has a BoxState too.
+#include "idf_stub.h"
+int64_t g_now_us; float g_weight_counts; int g_sck, g_bit;
+float g_seq[8]; int g_seq_n, g_seq_i; bool g_dead;
+int g_cause; jmp_buf g_sleep_jmp; uint64_t g_sleep_us;
+int g_state; uint32_t g_cdata[4]; int g_late_n;
+uint32_t g_cal = 7; uint64_t g_rtc_us, g_rtc_ticks;
+#include "box2_power.h"
+#include "state_analyzer.h"
+#include <cassert>
+#include <cmath>
+#include <functional>
+
+static BoxConfig box_config() {  // as configure_box_monitor, on the battery box
+  BoxConfig c{};
+  c.box_g = 1680, c.off_tol_g = 100, c.empty_tol_g = 150, c.lift_g = 1000, c.return_tol_g = 100;
+  c.top_up_min_g = 300, c.scoop_min_g = 20, c.scoop_min_s = 30, c.settle_s = 30;
+  c.lid_g = 491;
+  return c;
+}
+/** Hundredths of a gram of noise, so that nothing is unnaturally still. */
+static void feed(BoxMonitor &m, float g, int seconds) {
+  for (int i = 0; i < seconds * 10; i++) m.process(g + (i % 3 - 1) * 0.5f);
+}
+/** The first event of a visit wake, as box2_after_boot and end_event run it. */
+static BoxEvent missed_event(float tare_g, float slept_g, const std::function<void(BoxMonitor &, box2::MissedEvent &)> &what,
+                             bool bump = true, int duration = 120, float left_g = 0) {
+  BoxMonitor m;
+  m.configure(box_config());
+  box2::MissedEvent missed;
+  box2::prime_box(m, tare_g, slept_g);
+  missed.open(bump);
+  m.begin_event(tare_g);
+  what(m, missed);
+  return m.finalize(missed.box_duration(duration, left_g, 100), false);
+}
+// weighing8: the box has been off the scale for so long that it went to sleep.
+static void test_box_back_after_sleep() {
+  const float FULL = 6000;
+  // Washed, back empty.
+  BoxEvent e = missed_event(FULL, 5, [](BoxMonitor &m, box2::MissedEvent &) { feed(m, 1690, 120); });
+  assert(e.kind == BoxEventKind::DEEP_CLEAN && std::fabs(e.box_measured_g - 1690) < 2 && !e.absent);
+  assert(!e.zero_valid);  // made-up readings correct no zero
+  // ... and filled on the spot.
+  e = missed_event(FULL, 5, [](BoxMonitor &m, box2::MissedEvent &) {
+    feed(m, 1690, 20);
+    for (int g = 1690; g < 5900; g += 30) m.process(g);
+    feed(m, 5900, 60);
+  });
+  assert(e.kind == BoxEventKind::DEEP_CLEAN && std::fabs(e.litter_added_g - 4210) < 5);
+  // Whatever woke it is gone and the scale still bare: 2.5 s of that is too
+  // little to correct the zero by, and what it was shown first doesn't count.
+  e = missed_event(FULL, 5, [](BoxMonitor &m, box2::MissedEvent &) { for (int i = 0; i < 25; i++) m.process(8); });
+  assert(e.absent && !e.zero_valid);
+  // Put back as it was, or scooped meanwhile.
+  e = missed_event(FULL, 5, [](BoxMonitor &m, box2::MissedEvent &) { feed(m, 6010, 120); });
+  assert(e.kind == BoxEventKind::LIFTED);
+  e = missed_event(FULL, 5, [](BoxMonitor &m, box2::MissedEvent &) { feed(m, 5800, 120); }, true, 120, -200);
+  assert(e.kind == BoxEventKind::SCOOP);
+  // On the scale all along: the tare, as before. Unknown: the tare too.
+  assert(box2::prime_level(6000, 5985, 1680) == 6000 && box2::prime_level(6000, 5000, 1680) == 6000);
+  assert(box2::prime_level(6000, NAN, 1680) == 6000 && box2::prime_level(6000, 5, 1680) == 5);
+  assert(box2::prime_level(6000, -3000, 1680) == -3000);  // the monitor itself
+  assert(box2::prime_level(6000, 700, 0) == 6000 && box2::prime_level(6000, 60, 0) == 60);  // Empty Box Weight not set
+  printf("box back after a long time ok\n");
+}
+// weighing7: what woke it is gone, and nothing has moved since.
+static void test_bump() {
+  auto still = [](float g, float left, bool bump, bool moved = false) {
+    return missed_event(6000, 5990, [=](BoxMonitor &m, box2::MissedEvent &e) {
+      e.tick(moved);
+      feed(m, g, 60);
+      e.tick(false);
+      feed(m, g, 60);
+    }, bump, 120, left).kind;
+  };
+  assert(still(5975, -25, true) == BoxEventKind::NONE && still(5905, -95, true) == BoxEventKind::NONE);
+  // The change that woke it is still there: a scoop, or the lid.
+  assert(still(5850, -150, true) == BoxEventKind::SCOOP && still(5900, -100, true) == BoxEventKind::SCOOP);
+  // A smaller one that lasted (a step, or found at a check-in) is judged as before,
+  assert(still(5940, -60, false) == BoxEventKind::SCOOP);
+  // ... and so is one where somebody was still at work.
+  assert(still(5940, -60, true, true) == BoxEventKind::SCOOP);
+  // It says so once: the next event is an ordinary one.
+  box2::MissedEvent e;
+  e.open(true);
+  assert(e.box_duration(120, -25, 100) == 0 && e.box_duration(120, -25, 100) == 120);
+  e.open(true);
+  assert(e.box_duration(120, NAN, 100) == 120);
+  // A cat was there from the first reading of a check-in on: nothing reported it.
+  using box2::Mode;
+  assert(box2::event_missing(Mode::HEARTBEAT, true, true, false, 5400, 100) && box2::event_missing(Mode::VISIT, true, true, false, 5400, 100));
+  assert(!box2::event_missing(Mode::HEARTBEAT, true, true, true, 5400, 100));    // it has, or had, its event
+  assert(!box2::event_missing(Mode::HEARTBEAT, true, true, false, 60, 100));     // no cat
+  assert(!box2::event_missing(Mode::HEARTBEAT, true, true, false, -3000, 100));  // the box taken away
+  assert(!box2::event_missing(Mode::HEARTBEAT, true, false, false, 5400, 100) && !box2::event_missing(Mode::HEARTBEAT, false, true, false, NAN, 100));
+  assert(!box2::event_missing(Mode::MAINTENANCE, true, true, false, 5400, 100) && !box2::event_missing(Mode::WARMUP_TRACE, true, true, false, 5400, 100));
+  printf("bump ok\n");
+}
+int main() {
+  const char *only = getenv("BOX2_TEST");
+  if (!only || !strcmp(only, "box_back")) test_box_back_after_sleep();
+  if (!only || !strcmp(only, "bump")) test_bump();
+  printf("ALL OK\n");
+}

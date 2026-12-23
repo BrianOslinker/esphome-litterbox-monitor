@@ -1985,6 +1985,18 @@ interval:
                          box2::in_scale_range((cells->state - id(calibration_tare)) / coef * 1000.0f);
           float level_g = (id(tare_value) + id(auto_tare_value) + tared) * 1000.0f;
           bool active = id(activity_detected).state || !get_box_monitor().ready();
+          box2::missed_event().tick(id(activity_detected).state);
+          // A first state is no on_press either: the timeout would close the
+          // event under a cat that keeps moving. on_release starts it again.
+          if (id(vibration_detected).state && id(event_timeout).is_running()) id(event_timeout).stop();
+          float wake_g = id(wake_threshold).state;
+          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          if (calibrated && box2::event_missing(mode, answers, id(activity_detected).state, judged, tared * 1000.0f, wake_g)) {
+            ESP_LOGI("box2", "%+.0f g on the scale since the start: starting a visit", tared * 1000.0f);
+            judged = true;
+            id(box2_begin_missed_event).execute(NAN, false);
+            return;
+          }
           static box2::RestTimer rest_timer;
           box2::Rest rest = box2::rest_of({answers, visit_open, active, judged, tared * 1000.0f, level_g,
                                            box2::boot().est_warm_g, get_box_monitor().absent()}, ${idle_near_tare_g});
@@ -1998,7 +2010,7 @@ interval:
           if (idle_long && rest == box2::Rest::MOVED) {
             if (mode == Mode::HEARTBEAT || mode == Mode::VISIT || (mode == Mode::MAINTENANCE && maintenance_over)) {
               ESP_LOGI("box2", "The scale stands %+.0f g off its tare: judging what changed", tared * 1000.0f);
-              id(box2_begin_missed_event).execute();
+              id(box2_begin_missed_event).execute(NAN, false);
               return;
             }
             idle_long = false;
@@ -2142,7 +2154,10 @@ script:
           condition:
             lambda: 'return box2::boot().mode == box2::Mode::VISIT;'
           then:
-            - script.execute: box2_begin_missed_event
+            - script.execute:
+                id: box2_begin_missed_event
+                slept_g: !lambda 'return box2::boot().est_warm_g;'
+                bump: !lambda 'return !box2::boot().step;'
       - if:
           condition:
             lambda: 'return box2::boot().mode == box2::Mode::MAINTENANCE;'
@@ -2172,15 +2187,19 @@ script:
                    id(battery_rate).state);
 
   # The scale changed while nobody was watching: asleep, or during an update.
+  # slept_g: where the box stood before that (NAN: at the tare). bump: it woke
+  # the box, by at least the Wake Threshold.
   - id: box2_begin_missed_event
+    parameters:
+      slept_g: float
+      bump: bool
     then:
       - lambda: !lambda |-
           // The box tracker learns levels from what it sees, and it missed the
           // change. Show it a few seconds of the level the box stood at, so
           // the step (a cat, the lid, a scoop) looks to it as it would on box 1.
-          float level_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
-          BoxMonitor &bm = get_box_monitor();
-          for (int i = 0; i < 30; i++) bm.process(level_g, level_g);
+          box2::prime_box(get_box_monitor(), (id(tare_value) + id(auto_tare_value)) * 1000.0f, slept_g);
+          box2::missed_event().open(bump);
       # Whatever it is, it is an event, even if nothing moves again (a lid set
       # aside): the inactivity timeout then closes and judges it.
       - script.execute: begin_event
@@ -2206,7 +2225,7 @@ script:
                 box2::boot().mode = missed || id(event_open) ? box2::Mode::VISIT : box2::Mode::HEARTBEAT;
                 id(wake_mode).publish_state(box2::mode_str(box2::boot().mode));
                 ESP_LOGI("box2", "Updated, scale at %+.0f g: %s", off_g, missed ? "starting a visit" : "nothing missed");
-                if (missed) id(box2_begin_missed_event).execute();
+                if (missed) id(box2_begin_missed_event).execute(NAN, false);
 
   - id: box2_publish_stats
     then:
@@ -2386,6 +2405,7 @@ script:
                   id(auto_tare_value) = 0;
                 } else {
                   ESP_LOGI("totals", "Box %.0f g heavier than before it went off: totals unknown until the next clean", delta_g);
+                  id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
                 }
       - component.update: litter_level
   - id: put_back_totals
@@ -2540,7 +2560,11 @@ script:
 
           // What happened to the box, judged on the absolute level. A
           // continued event is a cat leaving, never a scoop.
-          const BoxEvent &box = get_box_monitor().finalize(duration, cat_event || continued);
+          // Box 2: nor is a bump that woke it and was over by the first reading.
+          float wake_g = id(wake_threshold).state;
+          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
+          const BoxEvent &box = get_box_monitor().finalize(box_duration, cat_event || continued);
           // The lid going back on is not waste (nor a cat still inside), and
           // taking it off is not a loss. Unless it moved before the cat got
           // in: the visit was already measured from above it.

@@ -231,6 +231,21 @@ once('''          id(tare_value) = id(hx711_raw_value).state;
           id(event_start) = 0;
 ''')
 
+# --- a bump that woke it and left the box some grams lower is no scoop
+once('''          const BoxEvent &box = get_box_monitor().finalize(duration, cat_event || continued);
+''', '''          // Box 2: nor is a bump that woke it and was over by the first reading.
+          float wake_g = id(wake_threshold).state;
+          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
+          const BoxEvent &box = get_box_monitor().finalize(box_duration, cat_event || continued);
+''')
+
+# --- totals that are unknown stay so: every wake puts back the saved ones
+once('''totals unknown until the next clean", delta_g);
+''', '''totals unknown until the next clean", delta_g);
+                  id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
+''')
+
 # --- a wake from deep sleep is not a power cut
 once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
 ''', '''                // Box 2: a wake from deep sleep is the normal cycle, and

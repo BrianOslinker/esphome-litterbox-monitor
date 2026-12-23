@@ -11,13 +11,18 @@ from concurrent.futures import ThreadPoolExecutor
 HERE = pathlib.Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 LOGIC, HW = 'box2_ulp_logic.h', 'ulp/box2_ulp.c'
-QUICK = ['idle', 'cat', 'threshold', 'broken', 'late', 'cut', 'not_now', 'wrong_status']
+QUICK = ['idle', 'cat', 'step', 'threshold', 'broken', 'late', 'cut', 'not_now', 'wrong_status']
 MUTANTS = [  # what, file, from, to
     ('no 25th pulse', LOGIC, 'for (int bit = 0; bit < 24; bit++) {\n    box2u_hal_sck(1);', 'for (int bit = 0; bit < 23; bit++) {\n    box2u_hal_sck(1);'),
     ('a 26th pulse', LOGIC, 'const uint32_t late = box2u_low_cells', 'box2u_hal_sck(1); box2u_hal_sck(0);\n  const uint32_t late = box2u_low_cells'),
     ('PD_SCK high for 70 us', LOGIC, '(void) box2u_hal_inputs();  // DOUT is valid', 'if (bit == 9) for (int i = 0; i < 140; i++) (void) box2u_hal_inputs();  //'),
     ('sign of a reading lost', LOGIC, 'if (d & 0x800000u) d |= 0xFF000000u;', ''),
     ('wakes above the threshold, not at it', LOGIC, 'box2u_abs(delta) >= cfg->wake', 'box2u_abs(delta) > cfg->wake'),
+    ('a small change that lasts missed', LOGIC, 'l->wake = BOX2U_WAKE_STEP;', ''),
+    ('a small change taken at once', LOGIC, 'l->step_n * side >= cfg->step_checks', 'l->step_n * side >= 1'),
+    ('small changes to either side added up', LOGIC, 'l->step_n * side <= 0', 'l->step_n == 0'),
+    ('small changes though not allowed', LOGIC, 'if (cfg->step_checks && ', 'if ('),
+    ('baseline from a box that was moved', LOGIC, 'if (near || !cfg->has_offset) {', '{'),
     ('no confirming reading', LOGIC, 'l->has_confirm && box2u_abs(d3) >= cfg->wake && (d3 > 0) == (delta > 0)', 'true'),
     ('late conversions believed', LOGIC, 'if (late == 0) {', 'if (late != 16) {'),
     ('no timeout', LOGIC, '- t0 > cfg->ready_ticks) {\n        l->missing', '- t0 > 0xFFFFFFFFu) {\n        l->missing'),

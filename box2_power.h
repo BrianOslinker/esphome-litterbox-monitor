@@ -77,7 +77,7 @@ inline const char *mode_str(Mode m) {
   return "?";
 }
 
-enum Outcome : uint8_t { OUT_IDLE = 0, OUT_WAKE = 1, OUT_FALSE = 2, OUT_TIMEOUT = 3, OUT_HEARTBEAT = 4, OUT_TRACE = 5 };
+enum Outcome : uint8_t { OUT_IDLE = 0, OUT_WAKE = 1, OUT_FALSE = 2, OUT_TIMEOUT = 3, OUT_HEARTBEAT = 4, OUT_TRACE = 5, OUT_STEP = 6 };
 
 // One per check, for the bench numbers.
 struct Timing {
@@ -107,7 +107,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52006 + (BOX2_ULP ? 0x02000000 : 0);  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52007 + (BOX2_ULP ? 0x02000000 : 0);  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -159,6 +159,8 @@ struct State {
   uint8_t missing_mask;  // cells that didn't answer on the last timeout (bit 0 = cell 1); 0 = total out of range
   uint8_t faults_in_row;  // checks without a usable reading, up to now
   bool fault_told;        // a wake has reported that; the next ones wait for the heartbeat
+  int8_t step_n;       // checks in a row that read TRACK_G or more off, by less than wakes the box; < 0 = lighter
+  uint8_t step_wakes;  // full wakes for that since the last check-in
 #if BOX2_ULP
   UlpState ulp;
 #endif
@@ -180,6 +182,8 @@ struct Boot {
   gpio_num_t sck = GPIO_NUM_NC, rate = GPIO_NUM_NC, button = GPIO_NUM_NC;
   float wake_reading_g = NAN;
   float est_warm_g = NAN;  // drift-corrected warm level at wake, NAN if unknown
+  bool step = false;       // VISIT: for a small change that lasts (STEP_CHECKS), not for one over the Wake Threshold
+  bool step_from_start = false;  // ... there from the first check on: it may be the cold offset that is wrong
 #if BOX2_ULP
   uint32_t powered_before_us = 0;  // the ULP had the HX711s on this long before powerup_us
   bool ulp_checked = false;        // the ULP made checks in this sleep: State::last_check_g is its last
@@ -311,12 +315,12 @@ inline void sleep();  // box2_ulp.h
 inline void log_ring(int n) {
   State &s = state();
   if (n > s.ring_count) n = s.ring_count;
-  static const char *const out_str[] = {"idle", "WAKE", "false", "timeout", "hb", "trace"};
+  static const char *const out_str[] = {"idle", "WAKE", "false", "timeout", "hb", "trace", "STEP"};
   for (int i = n; i >= 1; i--) {
     const Timing &t = s.ring[(s.ring_head + RING - i) % RING];
     ESP_LOGI(TAG, "check -%02d: wake %5.1f ms, app start %5.1f ms, settle %5.1f ms, in app %5.1f ms, delta %+7.1f g, %s",
              i, t.wake_us / 1000.0f, t.entry_us / 1000.0f, t.ready_us / 1000.0f, t.check_us / 1000.0f, t.delta_g,
-             t.outcome < 6 ? out_str[t.outcome] : "?");
+             t.outcome < 7 ? out_str[t.outcome] : "?");
   }
 }
 
@@ -404,6 +408,13 @@ static const float TRACK_G = 30.0f;
 static constexpr float TRACK_ALPHA = 0.2f;
 // The drift-corrected warm level is trusted this far from the last warm one.
 static const float DRIFT_MAX_G = 50.0f;
+// A change too small to wake the box at once (a small scoop) does so once it has
+// lasted this many checks: until it is judged, the next visit is measured from
+// the wrong level.
+static const int STEP_CHECKS = 6;
+// ... at most this often between two check-ins, which judge it as well. A full
+// wake takes minutes, and a scale that never settles would empty the battery.
+static const int STEP_WAKES = 2;
 // A scale that gives no reading this many checks in a row is checked less
 // often: waiting for the cells takes 0.6 s, against some 50 ms normally.
 static const uint8_t FAULTS_SLOW = 3;
@@ -435,6 +446,18 @@ inline float drift_corrected_warm_g(const State &s) {
 inline float idle_ref_g(const State &s) {
   if (!std::isnan(s.base_g) || std::isnan(s.warm_g)) return s.base_g;
   return s.warm_g + (std::isnan(s.cold_off_g) ? 0.0f : s.cold_off_g);
+}
+
+/** May a small change that lasts wake the box? A full wake would warm the cells while the warm-up trace waits. */
+inline bool step_may_wake(const State &s) { return s.step_wakes < STEP_WAKES && s.trace_after_ms == 0; }
+
+/** This wake is for such a change. */
+inline void woke_for_step() {
+  Boot &b = boot();
+  State &s = state();
+  b.step = true;
+  b.step_from_start = std::isnan(s.base_g);
+  s.step_wakes++;
 }
 
 #if BOX2_ULP
@@ -524,8 +547,9 @@ inline Mode early_check(const Pins &p) {
     s.st.sum_wake_us += b.wake_us;
     b.powerup_us = b.entry_us;
     b.est_warm_g = drift_corrected_warm_g(s);
-    if (woke == ulp::Woke::VISIT) s.st.visit_wakes++;
-    b.mode = woke == ulp::Woke::VISIT ? Mode::VISIT : Mode::HEARTBEAT;
+    if (woke == ulp::Woke::STEP) woke_for_step();
+    if (woke != ulp::Woke::FAULT) s.st.visit_wakes++;
+    b.mode = woke != ulp::Woke::FAULT ? Mode::VISIT : Mode::HEARTBEAT;
     s.last_mode = static_cast<uint8_t>(b.mode);
     return b.mode;
   }
@@ -552,6 +576,7 @@ inline Mode early_check(const Pins &p) {
     }
     if (!ok) g = NAN;
   }
+  if (ok) s.missing_mask = 0;  // or a mended cell would be named for good
   s.faults_in_row = ok ? 0 : s.faults_in_row < UINT8_MAX ? s.faults_in_row + 1 : UINT8_MAX;
 #if BOX2_ULP
   if (ok) ulp::compare(s.last_check_g, g);
@@ -579,6 +604,7 @@ inline Mode early_check(const Pins &p) {
     s.base_g = g;
   } else if (fabsf(delta) >= s.set.wake_g) {
     // One glitched sample read -3046 g on box 1: confirm before waking.
+    s.step_n = 0;
     float g3 = hx_read(&c3, READY_TIMEOUT_US) ? counts_to_g(s.set, c3) : NAN;
     s.last_confirm_g = g3;
     float d3 = g3 - ref;
@@ -593,10 +619,28 @@ inline Mode early_check(const Pins &p) {
     }
   } else {
     // Idle. Follow slow drift, and learn the cold offset once it has built up.
-    if (std::isnan(s.base_g)) s.base_g = g;
-    else if (fabsf(delta) < TRACK_G) s.base_g += TRACK_ALPHA * (g - s.base_g);
+    const bool near = fabsf(delta) < TRACK_G;
+    if (std::isnan(s.base_g)) {
+      // Not from a box that isn't where it was left: the offset learned from
+      // that would be wrong. Unless the offset isn't known: it may be large.
+      if (near || std::isnan(s.cold_off_g)) s.base_g = g;
+    } else if (near) {
+      s.base_g += TRACK_ALPHA * (g - s.base_g);
+    }
+    // Further off, check after check, to the same side: a small scoop or top-up.
+    const int8_t side = delta > 0 ? 1 : -1;
+    if (near) s.step_n = 0;
+    else if (s.step_n * side <= 0) s.step_n = side;
+    else if (abs(s.step_n) < STEP_CHECKS) s.step_n += side;
+    if (abs(s.step_n) >= STEP_CHECKS && step_may_wake(s)) {
+      next = Mode::VISIT;
+      t.outcome = OUT_STEP;
+      s.st.visit_wakes++;
+      b.wake_reading_g = g;
+      woke_for_step();
+    }
     if (!std::isnan(s.warm_g) && s.since_warm_ms >= LEARN_AFTER_MS && s.learn_n < LEARN_N) {
-      if (fabsf(delta) < TRACK_G) {
+      if (near) {
         s.learn_sum += g - s.warm_g;
         if (++s.learn_n == LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
       } else {
@@ -681,7 +725,10 @@ inline void before_sleep(const Settings &set, float warm_g) {
     s.since_warm_ms = 0;
     s.learn_sum = 0.0f;
     s.learn_n = 0;
+    if (b.step_from_start) s.cold_off_g = NAN;
   }
+  s.step_n = 0;
+  if (b.mode != Mode::VISIT) s.step_wakes = 0;
   if (b.mode == Mode::HEARTBEAT) s.since_hb_ms = 0;
   s.st.full_wakes++;
   s.st.full_awake_ms += (esp_timer_get_time() - b.entry_us) / 1000;
@@ -783,6 +830,72 @@ class RestTimer {
   uint32_t since_ms_ = 0;
   bool running_ = false;
 };
+
+// ---------------------------------------------------------------- the first event of a wake
+
+/**
+ * The level the box stood at before the change that woke this up, for the box
+ * tracker: the tare, unless the box was off the scale. The tare is then held for
+ * its return, and a tracker that doesn't know it was away takes an empty box
+ * for a big scoop, not for a deep clean. `slept_g`: NAN = unknown. `box_g`:
+ * Empty Box Weight, 0 = not set.
+ */
+inline float prime_level(float tare_g, float slept_g, float box_g) {
+  const float box_from_g = box_g > 0.0f ? 0.5f * box_g : 100.0f;  // BoxMonitor::below_box()
+  return slept_g < box_from_g ? slept_g : tare_g;  // the tare for NAN
+}
+
+/** Shows the tracker (state_analyzer.h's BoxMonitor) a moment of that level. */
+template<class Monitor> void prime_box(Monitor &m, float tare_g, float slept_g) {
+  const float level_g = prime_level(tare_g, slept_g, m.config().box_g);
+  // 3 s make it a level. For a scale without the box 1.2 s are enough to say so,
+  // and too few to correct the zero by: that takes 3 s of real readings.
+  const int n = level_g == tare_g ? 30 : 12;
+  for (int i = 0; i < n; i++) m.process(level_g, level_g);
+}
+
+/**
+ * An event opened for a change nobody saw. With nothing moving any more, only
+ * the inactivity timeout closes it, after 2 min. That is long enough for a
+ * scoop, which a brief bump that leaves the box some grams lower is not.
+ */
+class MissedEvent {
+ public:
+  /** `woke_on_change`: by one over the Wake Threshold, as opposed to a smaller one that lasted. */
+  void open(bool woke_on_change) {
+    bump_ = woke_on_change;
+    moved_ = false;
+  }
+  /** Call every second or so. */
+  void tick(bool active) { moved_ |= active; }
+  /**
+   * How long the box tracker should take the event for: 0 if what woke the box
+   * was gone by itself. `left_g`: the level now, from the tare. Call once, at its end.
+   */
+  int box_duration(int duration_s, float left_g, float wake_g) {
+    const bool gone = bump_ && !moved_ && fabsf(left_g) < wake_g;  // false for NAN
+    bump_ = false;
+    return gone ? 0 : duration_s;
+  }
+
+ private:
+  bool bump_ = false;
+  bool moved_ = false;
+};
+inline MissedEvent &missed_event() {
+  static MissedEvent e;
+  return e;
+}
+
+/**
+ * A cat is on the scale, but no event began: ESPHome doesn't report a sensor's
+ * first state as a change, so one that comes in the first seconds of a check-in
+ * starts none. `had_event`: one is open, or was on this wake (activity ends some
+ * seconds after its event). In maintenance somebody is at work on the box.
+ */
+inline bool event_missing(Mode mode, bool answers, bool active, bool had_event, float off_g, float wake_g) {
+  return (mode == Mode::HEARTBEAT || mode == Mode::VISIT) && answers && active && !had_event && off_g >= wake_g;
+}
 
 // ---------------------------------------------------------------- the last look before sleeping
 
