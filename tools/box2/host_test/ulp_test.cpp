@@ -672,6 +672,9 @@ static void test_report() {
   s.ulp.traps = s.ulp.silent = UINT32_MAX;
   s.ulp.timed_wakes = 1;
   s.set.interval_ms = UINT32_MAX;
+  c.waste_g = c.litter_kg = c.visits = c.deep_clean_days = F;
+  c.litter_full_kg = -F;
+  c.deep_clean_due = UINT32_MAX;
   box2::stats_json(js, sizeof js, F, F, F, c);
   printf("longest stats: %zu of %zu bytes\n", strlen(js), sizeof js);
   assert(js[strlen(js) - 1] == '}' && strstr(js, "ulp_silent") && strlen(js) < sizeof js - 1);

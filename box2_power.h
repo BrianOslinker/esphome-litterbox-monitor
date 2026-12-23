@@ -877,6 +877,13 @@ struct CheckIn {
   const char *ota_send = nullptr;
   const char *ota_result = nullptr;
   const char *ota_reason = nullptr;
+  // The running totals, as Pet Assistant shows them for box 1: NAN = unknown.
+  float waste_g = NAN;
+  float litter_kg = NAN;
+  float litter_full_kg = NAN;   // Full Litter Weight; 0 = not set
+  float visits = NAN;           // since the last clean
+  uint32_t deep_clean_due = 0;  // Unix seconds; 0 = no deep clean seen yet
+  float deep_clean_days = NAN;  // Litter Change Interval
 };
 
 /** This build's id: the first 8 hex characters of its ELF's SHA-256. */
@@ -982,7 +989,7 @@ inline void status_json(char *buf, size_t len, const StatusFacts &f) {
 }
 
 /** Holds stats_json() with every field at its longest (host test). */
-static const size_t STATS_LEN = 1536;
+static const size_t STATS_LEN = 2048;
 
 /** The check-in as JSON, for ${mqtt_topic}/stats (retained). */
 inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float rssi, const CheckIn &c) {
@@ -1029,6 +1036,12 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "battery_v", batt_v, 3);
   jnum(p, end, "battery_pct", batt_pct, 1);
   jnum(p, end, "rssi", rssi, 0);
+  jnum(p, end, "waste_g", c.waste_g, 0);
+  jnum(p, end, "litter_kg", c.litter_kg, 3);
+  jnum(p, end, "litter_full_kg", c.litter_full_kg > 0 ? c.litter_full_kg : NAN, 3);
+  jnum(p, end, "visits_since_clean", c.visits, 0);
+  jnum(p, end, "deep_clean_due", c.deep_clean_due ? static_cast<double>(c.deep_clean_due) : NAN, 0);
+  jnum(p, end, "deep_clean_days", c.deep_clean_days, 0);
 #if BOX2_ULP
   jstr(p, end, "checker", s.ulp.failed >= ulp::GIVE_UP_AFTER ? "main" : "ulp");
   jnum(p, end, "ulp_traps", s.ulp.traps, 0);
