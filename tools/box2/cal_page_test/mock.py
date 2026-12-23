@@ -11,7 +11,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 PAGE = Path(__file__).resolve().parents[3] / "components/cal_page/index.html"
-SPOTS = [None, (.08, .92), (.92, .92), (.08, .08), None, (.92, .08), (.5, .5), (.5, .92), None, (.5, .08), (.08, .5), (.92, .5), None]
+SPOTS = [None, (.08, .92), (.5, .92), (.92, .92), None, (.92, .5), (.92, .08), (.5, .08), None, (.08, .08), (.08, .5), (.5, .5), None]
 G = [.0102, .0094, -.0099, .0105]  # g per count; cell 3's signal wires swapped
 Z = [81000., -12000., 50000., 23000.]
 stiff, swap = "--stiff" in sys.argv, "--swap" in sys.argv
@@ -23,9 +23,9 @@ def counts(place, w):
     f = [0] * 4
     if place:
         x, y = place
-        f = [(1-x)*y, x*y, (1-x)*(1-y), x*(1-y)]
+        f = [x*y, (1-x)*y, x*(1-y), (1-x)*(1-y)]
         if stiff:
-            f = [.25 + .5*(sx*(x-.5) + sy*(y-.5)) for sx, sy in ((-1, 1), (1, 1), (-1, -1), (1, -1))]
+            f = [.25 + .5*(sx*(x-.5) + sy*(y-.5)) for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1))]
     c = [Z[k] + w*f[k]/G[k] + rnd.gauss(0, 4) for k in range(4)]
     if swap:
         c[1], c[2] = c[2], c[1]
