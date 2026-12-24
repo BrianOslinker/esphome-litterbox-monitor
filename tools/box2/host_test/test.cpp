@@ -72,6 +72,11 @@ static void test_litter() {
   assert(near(box2::corrected_litter(4.83f, 2.86f), 2.86f) && near(box2::corrected_litter(2.5f, 2.86f), 2.86f));
   assert(std::isnan(box2::corrected_litter(2.9f, 2.86f)));
   assert(std::isnan(box2::corrected_litter(NAN, 2.86f)) && std::isnan(box2::corrected_litter(2.9f, NAN)));
+  char js[64];
+  box2::live_json(js, sizeof js, 4.578f, NAN);
+  assert(strcmp(js, "{\"kg\":4.578,\"litter_kg\":null}") == 0);
+  box2::live_json(js, sizeof js, -4238.123f, -4238.123f);
+  assert(js[strlen(js) - 1] == '}');
   printf("litter ok\n");
 }
 static void test_stats_json() {
@@ -116,6 +121,11 @@ static void test_stats_json() {
     assert(n.at("cat2") == "\"Osiris\"" && n.at("cat2_kg") == "null");
     assert(n.at("set_id") == "\"1f2e3d4c\"" && n.at("set_result") == "\"applied\"");
     assert(n.at("clean_id") == "null" && n.at("clean_result") == "null");
+    assert(n.at("box_g") == "null" && n.at("lid_g") == "null");
+    x.box_g = 1690, x.lid_g = 491;
+    box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
+    n = parse_flat_json(js);
+    assert(n.at("box_g") == "1690" && n.at("lid_g") == "491");
     // A full weight nobody has set is 0, which is not a box that holds nothing.
     x.litter_full_kg = 0;
     box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
@@ -163,13 +173,14 @@ static void test_stats_json() {
   c.ota_reason = "download";
   c.cat_name[0] = c.cat_name[1] = "0123456789012345678901234567890";
   c.cat_kg[0] = c.cat_kg[1] = FLT_MAX;
+  c.box_g = c.lid_g = FLT_MAX;
   c.set_id = c.clean_id = "ffffffff";
   c.set_result = c.clean_result = "applied";
   box2::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
   m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
-  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 52);
+  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 54);
   printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
   // A buffer too small cuts fields, but never writes past its end.
   char small[64 + 16];
@@ -1359,13 +1370,13 @@ int main() {
   printf("heartbeat after %d checks (%.1f min)\n", 64 + hb, hb_min);
   assert(hb && hb_min > 59 && hb_min < 61);
   char buf[256]; box2::summary(buf, sizeof buf); printf("%s\n", buf);
+  test_litter();
   test_stats_json();
   box2::log_ring(3);
   // HX711 missing: heartbeat (report), not maintenance
   g_dead = true; Mode md = run_boot(0); g_dead = false;
   assert(s.missing_mask == 0x0F);
   s.fault_told = false;
-  test_litter();
   // a cell whose DOUT stays low after every read (shorted wire): times out too, no hang
   g_late_n = 1000; Mode ms = run_boot(4565); g_late_n = 0;
   printf("stuck-low cell: %s, missing mask 0x%X\n", box2::mode_str(ms), s.missing_mask);

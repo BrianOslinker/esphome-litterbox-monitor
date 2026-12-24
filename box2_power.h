@@ -1035,6 +1035,7 @@ struct CheckIn {
   // The cats by name, and what the box takes them to weigh; 0 = not set.
   const char *cat_name[2] = {nullptr, nullptr};
   float cat_kg[2] = {NAN, NAN};
+  float box_g = NAN, lid_g = NAN;  // Empty Box Weight, Lid Weight; 0 = not set
   // The last orders from the app and what came of them (box2_remote.h).
   const char *set_id = nullptr;
   const char *set_result = nullptr;
@@ -1144,6 +1145,18 @@ inline void status_json(char *buf, size_t len, const StatusFacts &f) {
   jput(p, end, "\"wifi\":%s}", f.why.wifi ? "true" : "false");
 }
 
+/**
+ * What stands on the scale now, for ${mqtt_topic}/live while the app keeps the
+ * box awake. `litter_kg`: NAN unless the box is at rest with its lid on.
+ */
+inline void live_json(char *buf, size_t len, float kg, float litter_kg) {
+  char *p = buf, *end = buf + len - 1;
+  jput(p, end, "{");
+  jnum(p, end, "kg", kg, 3);
+  jnum(p, end, "litter_kg", litter_kg, 3);
+  p[-1] = '}';
+}
+
 /** Holds stats_json() with every field at its longest (host test). */
 static const size_t STATS_LEN = 2048;
 
@@ -1204,6 +1217,8 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "cat1_kg", c.cat_kg[0] > 0 ? c.cat_kg[0] : NAN, 2);
   jstr(p, end, "cat2", c.cat_name[1]);
   jnum(p, end, "cat2_kg", c.cat_kg[1] > 0 ? c.cat_kg[1] : NAN, 2);
+  jnum(p, end, "box_g", c.box_g > 0 ? c.box_g : NAN, 0);
+  jnum(p, end, "lid_g", c.lid_g > 0 ? c.lid_g : NAN, 0);
   jstr(p, end, "set_id", c.set_id);
   jstr(p, end, "set_result", c.set_result);
   jstr(p, end, "clean_id", c.clean_id);
