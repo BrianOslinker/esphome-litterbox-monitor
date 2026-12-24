@@ -227,6 +227,12 @@ once('''          BoxEvent box = get_box_monitor().finalize(duration, cat_event 
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
 ''')
 
+# --- its level drifts more than box 1's: a scoop also counts by the digging
+once('''          cfg.scoop_min_s = ${min_clean_event_duration};
+''', '''          cfg.scoop_min_s = ${min_clean_event_duration};
+          cfg.dig_s = ${dig_time};
+''')
+
 # --- a wake from deep sleep is not a power cut
 once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WDT:
 ''', '''                // Box 2: a wake from deep sleep is the normal cycle, and

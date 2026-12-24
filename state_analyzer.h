@@ -1084,6 +1084,9 @@ struct BoxConfig {
   float lid_g = 0.0f;  // weight of a removable lid; 0 = no lid, nothing tracked
   float lid_tol_g = 30.0f;  // a step within this of lid_g is the lid
   int lid_hold_s = 240;     // longest an event is held open with the lid off
+  // Hands at work for this long with the lid off, the lid back on and the box
+  // no heavier: a scoop, however little it took out. 0 = go by the weight only.
+  int dig_s = 0;
 };
 
 struct BoxEvent {
@@ -1139,6 +1142,7 @@ class BoxMonitor {
     hold_broken_ = false;
     lid_back_ = false;
     lid_healed_ = false;
+    dig_n_ = 0;
   }
 
   /**
@@ -1243,6 +1247,8 @@ class BoxMonitor {
         set_lid_on(lid_on_pending_d_);
       }
     }
+
+    if (lid_off_ && !stable) dig_n_++;
 
     if (stable) {
       if (pl_n_ == 0) {
@@ -1459,6 +1465,13 @@ class BoxMonitor {
       r.kind = BoxEventKind::SCOOP;
       return r;
     }
+    // A scale that sinks and creeps can hide a small clump. Only looked into,
+    // the box came back level or a few grams up (5 Nov: 32 and 34 s of hands).
+    if (!cat_event && cfg_.dig_s > 0 && dig_n_ >= cfg_.dig_s * HZ && lid_opened_ && !ev_lid_off_ && !lid_off_ &&
+        !hold_broken_ && delta < 0.0f && delta > -cfg_.return_tol_g) {
+      r.kind = BoxEventKind::SCOOP;
+      return r;
+    }
     return r;
   }
 
@@ -1577,6 +1590,7 @@ class BoxMonitor {
   int lid_on_deadline_ = 0;
   bool hold_broken_ = false;     // a cat got on while the event was held open
   bool lid_back_ = false;        // the lid just went back on: the cleaning can end
+  int dig_n_ = 0;                // samples of this event with the lid off and the box not still
   bool lid_healed_ = false;      // finalize found the lid on after all
   bool ref_stale_ = false;       // the box was away: re-learn the levels when it is back
   int last_level_end_n_ = 0;     // sample the last level ended

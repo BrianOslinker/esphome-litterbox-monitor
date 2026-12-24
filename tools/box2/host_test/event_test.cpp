@@ -19,7 +19,7 @@ static BoxConfig box_config() {  // as configure_box_monitor, on the battery box
   BoxConfig c{};
   c.box_g = 1680, c.off_tol_g = 100, c.empty_tol_g = 150, c.lift_g = 1000, c.return_tol_g = 100;
   c.top_up_min_g = 300, c.scoop_min_g = 20, c.scoop_min_s = 30, c.settle_s = 30;
-  c.lid_g = 491;
+  c.lid_g = 491, c.dig_s = 20;
   return c;
 }
 /** Hundredths of a gram of noise, so that nothing is unnaturally still. */
@@ -101,6 +101,35 @@ static void test_bump() {
   assert(!box2::event_missing(Mode::MAINTENANCE, true, true, false, 5400, 100) && !box2::event_missing(Mode::WARMUP_TRACE, true, true, false, 5400, 100));
   printf("bump ok\n");
 }
+// 24 Dec, 21:50: it woke with the lid off, and the box was only 9 g lighter in the end.
+static void test_dig() {
+  auto scooped = [](float end_g = -9, int hands_s = 60, bool lid_back = true, int dig_s = 20, bool cat = false) {
+    const float LEVEL = 4597;
+    BoxMonitor m;
+    BoxConfig c = box_config();
+    c.dig_s = dig_s;
+    m.configure(c);
+    box2::prime_box(m, LEVEL, LEVEL);
+    m.begin_event(LEVEL);
+    const float off = LEVEL - 491;
+    feed(m, off, 4);
+    for (int i = 0; i < hands_s * 10; i++) m.process(off + (i % 20 < 10 ? 60 : -70) * float(i % 7) / 3);
+    feed(m, off + end_g, 3);
+    if (lid_back) {
+      for (int i = 0; i < 10; i++) m.process(LEVEL + 2500);
+      feed(m, LEVEL + end_g, 8);
+    }
+    return m.finalize(75, cat).kind == BoxEventKind::SCOOP;
+  };
+  assert(scooped());
+  assert(!scooped(-9, 60, true, 0));         // the mains box goes by the weight only
+  assert(!scooped(-9, 10));                  // a quick look
+  assert(!scooped(5));                       // looked through, nothing taken out
+  assert(!scooped(-9, 60, true, 20, true));  // a cat got in
+  assert(!scooped(-9, 60, false));           // not finished yet
+  assert(scooped(-60, 10));                  // by the weight, as before
+  printf("digging ok\n");
+}
 static void test_silence() {
   auto feed_until = [](ScaleWatch &w, uint32_t from, uint32_t to) {
     for (uint32_t t = from; t < to; t += 100) { w.check(t); w.reading(100000 + t % 700, t); }
@@ -127,6 +156,7 @@ int main() {
   const char *only = getenv("BOX2_TEST");
   if (!only || !strcmp(only, "box_back")) test_box_back_after_sleep();
   if (!only || !strcmp(only, "bump")) test_bump();
+  if (!only || !strcmp(only, "dig")) test_dig();
   if (!only || !strcmp(only, "silence")) test_silence();
   printf("ALL OK\n");
 }

@@ -59,6 +59,11 @@
   maintenance_min: "10"
   # The app's "stay awake" lasts at most this long, if nobody ends it: battery guard.
   maintenance_hold_max_min: "60"
+  # Hands at work this long with the lid off, the lid back on and the box no
+  # heavier: a scoop, however little it took out. This box's level sinks and
+  # creeps by up to 30 g, which can hide a clump (24 Dec: 33 g out read as 9).
+  # The quickest of 38 recorded scoops took 17 s; those over 20 g need none.
+  dig_time: "20" # seconds
   # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
   # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
   # (not counted in the figures).
