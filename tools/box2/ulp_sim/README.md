@@ -5,7 +5,7 @@ timing, which `../host_test/ulp_test.cpp` can't see. No hardware needed; it prov
 sleep current or status bits.
 
 ```bash
-tools/box2/ulp_sim/run.sh /Users/oz/smart-litterbox/builds/battery-ulp-29d1fb9/ulp_main.elf
+tools/box2/ulp_sim/run.sh path/to/ulp_main.elf
 ```
 One to two minutes; ends with `EVERYTHING OK`.
 Needs ESP-IDF 6.1.1 and the RISC-V compiler that ESPHome installed.
