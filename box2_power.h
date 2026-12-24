@@ -900,6 +900,29 @@ inline bool event_missing(Mode mode, bool answers, bool active, bool had_event, 
   return (mode == Mode::HEARTBEAT || mode == Mode::VISIT) && answers && active && !had_event && off_g >= wake_g;
 }
 
+// ---------------------------------------------------------------- how much litter is in it
+
+/**
+ * Litter in the box by its weight, in kg: what stands there less the empty box
+ * and the waste in it. NAN if any of them is unknown, or for less than nothing.
+ */
+inline float litter_by_weight(float level_kg, float box_g, float waste_g) {
+  if (!(box_g > 0.0f)) return NAN;
+  const float kg = level_kg - box_g / 1000.0f - waste_g / 1000.0f;
+  return kg > -0.1f ? std::max(kg, 0.0f) : NAN;
+}
+
+/**
+ * The litter weight is worked out at a scoop or a top-up. Something that stood
+ * on the box and was taken for litter would leave it wrong until the next one
+ * (24 Dec: 2 kg too much). NAN = leave it: it is about right, or was unknown,
+ * as after a power cut. The level drifts by tens of grams, so not for less.
+ */
+inline float corrected_litter(float shown_kg, float by_weight_kg) {
+  static const float WRONG_KG = 0.1f;
+  return fabsf(shown_kg - by_weight_kg) > WRONG_KG ? by_weight_kg : NAN;  // false for NAN
+}
+
 // ---------------------------------------------------------------- the last look before sleeping
 
 /** Between deciding to sleep and sleeping, the last messages go out. What has happened meanwhile? */

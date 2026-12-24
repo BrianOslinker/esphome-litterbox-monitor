@@ -61,6 +61,19 @@ static std::map<std::string, std::string> parse_flat_json(const char *p) {
     return *p == '}' && p[1] == '\0' ? m : bad;
   }
 }
+static void test_litter() {
+  auto near = [](float a, float b) { return fabsf(a - b) < 0.001f; };
+  assert(near(box2::litter_by_weight(4.578f, 1690, 33), 2.855f) && box2::litter_by_weight(1.65f, 1690, 0) == 0);
+  // Unknown: no box weight, no reading, no waste total, or far less than an empty box.
+  for (float kg : {box2::litter_by_weight(4.5f, 0, 0), box2::litter_by_weight(NAN, 1690, 0),
+                   box2::litter_by_weight(4.5f, 1690, NAN), box2::litter_by_weight(1.2f, 1690, 0)})
+    assert(std::isnan(kg));
+  // 2 kg on the lid was taken for litter; drift is left alone, and so is what nobody knows.
+  assert(near(box2::corrected_litter(4.83f, 2.86f), 2.86f) && near(box2::corrected_litter(2.5f, 2.86f), 2.86f));
+  assert(std::isnan(box2::corrected_litter(2.9f, 2.86f)));
+  assert(std::isnan(box2::corrected_litter(NAN, 2.86f)) && std::isnan(box2::corrected_litter(2.9f, NAN)));
+  printf("litter ok\n");
+}
 static void test_stats_json() {
   box2::CheckIn c{};
   c.heartbeat_s = 3600;
@@ -1352,6 +1365,7 @@ int main() {
   g_dead = true; Mode md = run_boot(0); g_dead = false;
   assert(s.missing_mask == 0x0F);
   s.fault_told = false;
+  test_litter();
   // a cell whose DOUT stays low after every read (shorted wire): times out too, no hang
   g_late_n = 1000; Mode ms = run_boot(4565); g_late_n = 0;
   printf("stuck-low cell: %s, missing mask 0x%X\n", box2::mode_str(ms), s.missing_mask);
