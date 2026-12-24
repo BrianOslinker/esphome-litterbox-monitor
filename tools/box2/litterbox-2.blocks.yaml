@@ -113,9 +113,14 @@
     type: bool
     restore_value: True
     initial_value: "false"
-  # The lid was off when the last event ended. Saved: the box tracker takes it
-  # for on after a sleep.
-  - id: lid_left_off
+  # The last event ended with the lid off: where the box would stand with it on,
+  # in g. NAN = the lid is on. Saved, as the box tracker starts over after a sleep.
+  - id: lid_off_level
+    type: float
+    restore_value: True
+    initial_value: "NAN"
+  # The scale was zeroed with something heavy on it that may be a cat.
+  - id: load_tared
     type: bool
     restore_value: True
     initial_value: "false"
@@ -697,8 +702,11 @@ wifi:
             id(box2_take_scoop).execute();
             return;
           }
-          const bool lid_on = !id(lid_left_off) && !get_box_monitor().lid_off();
-          const float litter_kg = idle_long && near_empty && lid_on
+          const bool lid_on = std::isnan(id(lid_off_level)) && !get_box_monitor().lid_off();
+          // Not the box and its litter: a level that is held low, a cat that
+          // was zeroed with the box, a known weight.
+          const bool in_doubt = id(low_hold_ms) != 0 || id(load_tared) || id(calibration_page).in_use();
+          const float litter_kg = idle_long && near_empty && lid_on && !in_doubt
                                       ? box2::litter_by_weight(id(hx711_raw_value).state, id(litterbox_weight).state,
                                                                id(waste_weight).state)
                                       : NAN;
@@ -947,6 +955,8 @@ wifi:
             c.cat_name[i] = CATS[i];
             c.cat_kg[i] = id(cat_weights)[i];
           }
+          if (id(hx711_analog_value).missing_mask() == 0)
+            c.scale_kg = id(tare_value) + id(auto_tare_value) + id(weight_value).state;
           c.box_g = id(litterbox_weight).state;
           c.lid_g = id(lid_weight).state;
           char set_id[9], clean_id[9];

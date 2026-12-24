@@ -221,10 +221,12 @@ class VisitRecorder {
              c.activity_off_s, c.event_timeout_s);
     w.printf("\"box\":{\"box_g\":%.9g,\"off_tol\":%.9g,\"empty_tol\":%.9g,\"lift\":%.9g,"
              "\"return_tol\":%.9g,\"top_up_min\":%.9g,\"scoop_min\":%.9g,\"scoop_min_s\":%d,"
-             "\"settle_s\":%d,\"lid_g\":%.9g,\"lid_tol\":%.9g}},",
+             "\"settle_s\":%d,\"lid_g\":%.9g,\"lid_tol\":%.9g",
              c.box.box_g, c.box.off_tol_g, c.box.empty_tol_g, c.box.lift_g, c.box.return_tol_g,
              c.box.top_up_min_g, c.box.scoop_min_g, c.box.scoop_min_s, c.box.settle_s, c.box.lid_g,
              c.box.lid_tol_g);
+    if (c.box.dig_s > 0) w.printf(",\"dig_s\":%d", c.box.dig_s);
+    w.printf("}},");
 
     w.printf("\"fw\":{\"project\":\"%s\",\"version\":\"%s\"}}", e.project, e.version);
   }
