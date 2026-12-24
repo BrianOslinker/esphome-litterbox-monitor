@@ -105,7 +105,11 @@ once('''    version: "esp32.hx711"
 # After a deep sleep box2_after_boot and event_missing look for a cat that was
 # there from the start, and show the box tracker the level it slept at first.
 once('''      - script.execute: catch_early_cat
-''', '''      - lambda: 'if (esp_reset_reason() != ESP_RST_DEEPSLEEP) id(catch_early_cat).execute();'
+''', '''      - lambda: |-
+          // Kept through sleep, but their clock starts again after a power cut.
+          if (box2::from_before_power_cut(id(low_hold_ms), box2::now_ms())) id(low_hold_ms) = 0;
+          if (box2::from_before_power_cut(id(refill_ms), box2::now_ms())) id(refill_ms) = 0;
+      - lambda: 'if (esp_reset_reason() != ESP_RST_DEEPSLEEP) id(catch_early_cat).execute();'
 ''')
 
 # --- esp32 / logger / debug / api -> box 2 hardware
@@ -210,7 +214,7 @@ once('''  # Why the monitor last booted: power on, brownout, software, watchdog,
 # --- low hold across sleeps
 once("millis() - id(low_hold_ms) <", "box2::now_ms() - id(low_hold_ms) <")
 once("id(low_hold_ms) = millis() | 1;", "id(low_hold_ms) = box2::now_ms() | 1;")
-once("millis() - id(refill_ms) <", "box2::now_ms() - id(refill_ms) <")
+once("millis() - id(refill_ms) >=", "box2::now_ms() - id(refill_ms) >=")
 once("id(refill_ms) = millis() | 1;", "id(refill_ms) = box2::now_ms() | 1;")
 
 # --- a bump that woke it and left the box some grams lower is no scoop

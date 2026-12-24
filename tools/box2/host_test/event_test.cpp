@@ -10,6 +10,7 @@ int g_state; uint32_t g_cdata[4]; int g_late_n;
 uint32_t g_cal = 7; uint64_t g_rtc_us, g_rtc_ticks;
 #include "box2_power.h"
 #include "state_analyzer.h"
+#include "scale_watch.h"
 #include <cassert>
 #include <cmath>
 #include <functional>
@@ -100,9 +101,32 @@ static void test_bump() {
   assert(!box2::event_missing(Mode::MAINTENANCE, true, true, false, 5400, 100) && !box2::event_missing(Mode::WARMUP_TRACE, true, true, false, 5400, 100));
   printf("bump ok\n");
 }
+static void test_silence() {
+  auto feed_until = [](ScaleWatch &w, uint32_t from, uint32_t to) {
+    for (uint32_t t = from; t < to; t += 100) { w.check(t); w.reading(100000 + t % 700, t); }
+  };
+  ScaleWatch quiet;
+  feed_until(quiet, 1000, 5000);
+  for (uint32_t t = 5000; t < 14000; t += 100) assert(!quiet.check(t));
+  assert(!quiet.check(14800) && quiet.check(15000));
+  // The main loop stood still for 21 s: readings go on right after.
+  ScaleWatch blocked;
+  feed_until(blocked, 1000, 5000);
+  assert(!blocked.check(26000));
+  feed_until(blocked, 26000, 30000);
+  assert(!blocked.check(30000) && !blocked.was_silent());
+  // It stood still, and the scale is silent as well.
+  ScaleWatch both;
+  feed_until(both, 1000, 5000);
+  for (uint32_t t = 26000; t < 35000; t += 100) assert(!both.check(t));
+  assert(both.check(36000));
+  assert(box2::from_before_power_cut(5000000, 12000) && !box2::from_before_power_cut(5000, 12000) && !box2::from_before_power_cut(0, 0));
+  printf("silence ok\n");
+}
 int main() {
   const char *only = getenv("BOX2_TEST");
   if (!only || !strcmp(only, "box_back")) test_box_back_after_sleep();
   if (!only || !strcmp(only, "bump")) test_bump();
+  if (!only || !strcmp(only, "silence")) test_silence();
   printf("ALL OK\n");
 }
