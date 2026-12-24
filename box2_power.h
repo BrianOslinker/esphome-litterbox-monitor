@@ -1117,7 +1117,8 @@ inline void status_json(char *buf, size_t len, const StatusFacts &f) {
 static const size_t STATS_LEN = 2048;
 
 /** The check-in as JSON, for ${mqtt_topic}/stats (retained). */
-inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float rssi, const CheckIn &c) {
+inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float batt_rate, float rssi,
+                       const CheckIn &c) {
   State &s = state();
   Boot &b = boot();
   const Stats &st = s.st;
@@ -1159,7 +1160,8 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "interval_s", s.set.interval_ms / 1000.0, 1);
   jnum(p, end, "wake_threshold_g", s.set.wake_g, 0);
   jnum(p, end, "battery_v", batt_v, 3);
-  jnum(p, end, "battery_pct", batt_pct, 1);
+  jnum(p, end, "battery_pct", batt_pct, 2);
+  jnum(p, end, "battery_rate", batt_rate, 1);  // %/h, below zero is draining
   jnum(p, end, "rssi", rssi, 0);
   jnum(p, end, "waste_g", c.waste_g, 0);
   jnum(p, end, "litter_kg", c.litter_kg, 3);

@@ -2325,7 +2325,7 @@ script:
             c.deep_clean_due = static_cast<uint32_t>(id(litter_changed_date) + (time_t) (c.deep_clean_days * 86400.0f));
           char json[box2::STATS_LEN];
           box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
-                           id(wifi_signal_db).state, c);
+                           id(battery_rate).state, id(wifi_signal_db).state, c);
           id(stats_sent) = id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 1, true);
           if (id(stats_sent)) {
             id(stats_sent_ms) = millis();
