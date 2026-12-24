@@ -243,9 +243,14 @@ globals:
     type: bool
     restore_value: True
     initial_value: "false"
-  # The lid was off when the last event ended. Saved: the box tracker takes it
-  # for on after a sleep.
-  - id: lid_left_off
+  # The last event ended with the lid off: where the box would stand with it on,
+  # in g. NAN = the lid is on. Saved, as the box tracker starts over after a sleep.
+  - id: lid_off_level
+    type: float
+    restore_value: True
+    initial_value: "NAN"
+  # The scale was zeroed with something heavy on it that may be a cat.
+  - id: load_tared
     type: bool
     restore_value: True
     initial_value: "false"
@@ -508,6 +513,10 @@ esphome:
       then:
 
       - script.execute: configure_box_monitor
+      - lambda: |-
+          // After a power cut nobody knows, and the litter weight is unknown too.
+          if (esp_reset_reason() == ESP_RST_POWERON || esp_reset_reason() == ESP_RST_BROWNOUT) id(lid_off_level) = NAN;
+          get_box_monitor().resume_lid_off(id(lid_off_level));
       - text_sensor.template.publish:
           id: calibration_step
           state: "Ready to tare"
@@ -2166,8 +2175,11 @@ interval:
             id(box2_take_scoop).execute();
             return;
           }
-          const bool lid_on = !id(lid_left_off) && !get_box_monitor().lid_off();
-          const float litter_kg = idle_long && near_empty && lid_on
+          const bool lid_on = std::isnan(id(lid_off_level)) && !get_box_monitor().lid_off();
+          // Not the box and its litter: a level that is held low, a cat that
+          // was zeroed with the box, a known weight.
+          const bool in_doubt = id(low_hold_ms) != 0 || id(load_tared) || id(calibration_page).in_use();
+          const float litter_kg = idle_long && near_empty && lid_on && !in_doubt
                                       ? box2::litter_by_weight(id(hx711_raw_value).state, id(litterbox_weight).state,
                                                                id(waste_weight).state)
                                       : NAN;
@@ -2424,6 +2436,8 @@ script:
             c.cat_name[i] = CATS[i];
             c.cat_kg[i] = id(cat_weights)[i];
           }
+          if (id(hx711_analog_value).missing_mask() == 0)
+            c.scale_kg = id(tare_value) + id(auto_tare_value) + id(weight_value).state;
           c.box_g = id(litterbox_weight).state;
           c.lid_g = id(lid_weight).state;
           char set_id[9], clean_id[9];
@@ -2957,7 +2971,8 @@ script:
           if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
           const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
-          id(lid_left_off) = box.lid_off;
+          id(lid_off_level) = box.lid_off ? box.level_g : NAN;
+          if (!silent) id(load_tared) = false;
           if (silent) box.kind = BoxEventKind::NONE;
           // The scale can come back reading low (a loose wire does that), so
           // only hands seen on the box make it a scoop.
@@ -3111,7 +3126,8 @@ script:
               id(refill_was)[1] = box.scooped ? NAN : id(litter_weight).state;
               id(refill_was)[2] = id(saved_litter_added);
               id(refill_was)[3] = id(refill_was)[4] = NAN;
-              id(litter_weight).publish_state(level_kg - box_kg);
+              id(litter_weight).publish_state(level_kg - box_kg - (box.scooped || std::isnan(id(waste_weight).state)
+                                                                       ? 0.0f : id(waste_weight).state / 1000.0f));
               id(litter_added).publish_state(box.litter_added_g);
               // Scooped out, then topped up, in one go.
               if (box.scooped) {
@@ -3182,6 +3198,7 @@ script:
               ESP_LOGI("SA", "%.2f kg still on the scale, waiting for it to leave", end_tared_kg);
             } else if (heavy) {
               ESP_LOGW("SA", "%.2f kg sat through two timeouts; taring without counting waste", end_tared_kg);
+              id(load_tared) = true;
             } else if (end_tared_kg > 0.0f && (cat_event || continued)) {
               // Waste is what a cat left. Without one the difference is a box
               // nudged or sitting a little differently, not waste. A continued
@@ -3305,6 +3322,7 @@ script:
           get_visit_store().discard();
           id(suppress_visit) = false;
           id(low_hold_ms) = 0;
+          id(load_tared) = false;
           id(refill_ms) = 0;
           id(partly_seen) = false;
           id(cat_detected).publish_state(false);
