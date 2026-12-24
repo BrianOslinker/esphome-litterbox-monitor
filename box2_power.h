@@ -742,6 +742,9 @@ inline void before_sleep(const Settings &set, float warm_g) {
  */
 inline uint32_t now_ms() { return static_cast<uint32_t>(esp_clk_rtc_time() / 1000ULL); }
 
+/** A time kept in flash that is later than now: the power was cut, and now_ms() began again. */
+inline bool from_before_power_cut(uint32_t kept_ms, uint32_t now) { return kept_ms > now; }
+
 // ---------------------------------------------------------------- staying up to send
 
 /**
@@ -808,11 +811,11 @@ class RestTimer {
   static const uint32_t HOLD_MS = 5000;
   /** The box may be back any minute, and what is done to it meanwhile is worth seeing. */
   static const uint32_t AWAY_MS = 30 * 60000;
-  /** Cells that stop answering during a visit: longer than the event timeout, which closes it. */
+  /** Cells that stop answering on a wake with a visit: the cat may still be inside. */
   static const uint32_t SILENT_VISIT_MS = 180000;
 
   /** Call every second or so; true once `rest` has lasted long enough to act on. */
-  bool lasted(Rest rest, uint32_t now_ms, bool visit_open) {
+  bool lasted(Rest rest, uint32_t now_ms, bool had_visit) {
     if (rest != rest_ || !running_) {
       rest_ = rest;
       since_ms_ = now_ms;
@@ -820,7 +823,7 @@ class RestTimer {
     }
     if (rest == Rest::BUSY) return false;
     const uint32_t need = rest == Rest::AWAY                   ? AWAY_MS
-                          : rest == Rest::SILENT && visit_open ? SILENT_VISIT_MS
+                          : rest == Rest::SILENT && had_visit  ? SILENT_VISIT_MS
                                                                : HOLD_MS;
     return now_ms - since_ms_ >= need;
   }
