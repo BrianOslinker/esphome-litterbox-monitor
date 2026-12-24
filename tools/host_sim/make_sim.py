@@ -50,11 +50,11 @@ DUMP = """
           static std::string prev;
           char s[400];
           snprintf(s, sizeof(s), "\\"open\\":%d,\\"problem\\":%d,\\"activity\\":%d,\\"tare_g\\":%.0f,\\"visits\\":%.0f,"
-                   "\\"waste\\":%.0f,\\"litter\\":%.2f,\\"type\\":\\"%s\\",\\"daily\\":[%d,%d],\\"kg\\":[%.2f,%.2f],"
+                   "\\"waste\\":%.0f,\\"litter\\":%.2f,\\"full\\":%.1f,\\"type\\":\\"%s\\",\\"daily\\":[%d,%d],\\"kg\\":[%.2f,%.2f],"
                    "\\"saved\\":[%.0f,%.0f,%.2f],\\"caltare\\":%.0f,\\"coef\\":%.0f",
                    (int) id(event_open), (int) (@PROBLEM@), (int) id(activity_detected).state,
                    (id(tare_value) + id(auto_tare_value)) * 1000, id(visits).state, id(waste_weight).state,
-                   id(litter_weight).state, id(elimination_type_sensor).state.c_str(), id(cat_daily_visits)[0],
+                   id(litter_weight).state, id(litter_full_weight).state, id(elimination_type_sensor).state.c_str(), id(cat_daily_visits)[0],
                    id(cat_daily_visits)[1], id(cat_weights)[0], id(cat_weights)[1], id(saved_visits),
                    id(saved_waste_weight), id(saved_litter_weight), id(calibration_tare), id(calibration_coefficient));
           if (prev != s) printf("SIM {\\"t\\":%.1f,%s}\\n", sim().t(), s);
@@ -96,7 +96,8 @@ def make(out):
     text = re.sub(r"  - platform: hx711\n    id: hx711_analog_value\n.*?(?=  - platform: copy\n)",
                   "  - platform: template\n    id: hx711_analog_value\n    update_interval: 100ms\n"
                   "    lambda: 'float c; if (sim().read(&c)) return c; return {};'\n", text, count=1, flags=re.S)
-    for name, old, new in (("Empty Box Weight", "0", "1680"), ("Lid Weight", "0", "491")):
+    for name, old, new in (("Empty Box Weight", "0", "1680"), ("Lid Weight", "0", "491"),
+                           ("Full Litter Weight", "0", "2.5")):
         head, tail = text.split(f'name: "{name}"\n', 1)
         text = head + f'name: "{name}"\n' + sub1(tail, f'initial_value: "{old}"', f'initial_value: "{new}"')
     dump = DUMP.replace("@PROBLEM@", "id(scale_problem).state" if "id: scale_problem" in src else "false")

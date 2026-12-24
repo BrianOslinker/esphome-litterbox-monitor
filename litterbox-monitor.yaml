@@ -108,6 +108,13 @@ substitutions:
   # Smallest rise reported as a litter top-up.
   min_top_up_weight: "300" # g
 
+  # A refill is taken back if the same weight, within the tolerance, comes off
+  # again this soon: something stood on the box (24 Dec: 2 kg for a minute).
+  # Smallest refill less the tolerance stays above the biggest scoop on record
+  # (236 g), so a scoop after a small refill still counts.
+  refill_undo_s: "7200"
+  refill_undo_tolerance: "50" # g
+
   # Mass that sits this long without a wobble (1 s σ under
   # top_up_still_sigma) is litter, not a cat, whatever it weighs: the stillest
   # cat on record managed 11 s. Ends a top-up early and is what a rise must do
@@ -225,6 +232,19 @@ globals:
   - id: low_ref_kg
     type: float
     initial_value: "0.0"
+
+  # millis() when the last refill was counted; 0 = none to take back. If the
+  # same weight comes off again within refill_undo_s, it was something set down
+  # on the box, and what is kept here is put back.
+  - id: refill_ms
+    type: uint32_t
+    initial_value: "0"
+  # Weight added (g), and Litter Remaining (kg, NAN = weigh it again), Litter
+  # Added (g) and Full Litter Weight (kg, NAN = not raised) from before, then
+  # what Full Litter Weight was raised to
+  - id: refill_was
+    type: float[5]
+    initial_value: "{0.0, NAN, NAN, NAN, NAN}"
 
   # Auto-tare at event end
   - id: tare_value
@@ -1760,6 +1780,14 @@ script:
               box.litter_added_g < hold_off_kg * 1000.0f + ${min_top_up_weight}) {
             kind = BoxEventKind::NONE;
           }
+          // What was counted as a refill came off again: it wasn't litter.
+          // However slowly it was lifted off, that is no scoop either.
+          bool refill_undone =
+              id(refill_ms) != 0 && millis() - id(refill_ms) < ${refill_undo_s} * 1000UL &&
+              (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
+              !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled) &&
+              fabsf(end_tared_kg * 1000.0f + id(refill_was)[0]) < ${refill_undo_tolerance};
+          if (refill_undone) kind = box.kind = BoxEventKind::NONE;
           if (recovered) {
             end_tared_kg -= hold_off_kg;
             ESP_LOGI("SA", "Back up %.0f g to where it stood before it went low: not waste", hold_off_kg * 1000.0f);
@@ -1831,6 +1859,7 @@ script:
 
           switch (kind) {
             case BoxEventKind::DEEP_CLEAN: {
+              id(refill_ms) = 0;
               // The box just weighed itself empty, which beats the setting.
               // Detection only fires within box_empty_tolerance of it, so
               // this follows a wet box or a new liner without wandering off.
@@ -1855,6 +1884,11 @@ script:
               break;
             }
             case BoxEventKind::TOP_UP:
+              id(refill_ms) = millis() | 1;
+              id(refill_was)[0] = box.litter_added_g;
+              id(refill_was)[1] = box.scooped ? NAN : id(litter_weight).state;
+              id(refill_was)[2] = id(saved_litter_added);
+              id(refill_was)[3] = id(refill_was)[4] = NAN;
               id(litter_weight).publish_state(level_kg - box_kg);
               id(litter_added).publish_state(box.litter_added_g);
               // Scooped out, then topped up, in one go.
@@ -1865,6 +1899,7 @@ script:
               }
               break;
             case BoxEventKind::SCOOP:
+              id(refill_was)[1] = NAN;  // cleaned since the refill
               id(litter_weight).publish_state(level_kg - box_kg);
               id(waste_weight).publish_state(0);
               id(visits).publish_state(0);
@@ -1874,11 +1909,30 @@ script:
               break;
           }
 
+          if (refill_undone) {
+            float litter = id(refill_was)[1];
+            id(litter_weight).publish_state(std::isnan(litter) ? level_kg - box_kg : litter);
+            id(saved_litter_added) = id(refill_was)[2];
+            id(litter_added).publish_state(id(refill_was)[2]);
+            // Only our own raise: a value set by hand since stays.
+            if (fabsf(id(litter_full_weight).state - id(refill_was)[4]) < 0.01f) {
+              auto call = id(litter_full_weight).make_call();
+              call.set_value(id(refill_was)[3]);
+              call.perform();
+            }
+            id(refill_ms) = 0;
+            ESP_LOGI("BOX", "The %.0f g refill came off again: taken back", id(refill_was)[0]);
+          }
+
           // A refill past what counts as full means "full" was set low: raise
           // it rather than report more than 100%. Never lowered here.
           float full_kg = id(litter_full_weight).state;
           if ((kind == BoxEventKind::TOP_UP || kind == BoxEventKind::DEEP_CLEAN) &&
               full_kg > 0.0f && id(litter_weight).state > full_kg) {
+            if (kind == BoxEventKind::TOP_UP) {
+              id(refill_was)[3] = full_kg;
+              id(refill_was)[4] = ceilf(id(litter_weight).state * 10.0f) / 10.0f;
+            }
             auto call = id(litter_full_weight).make_call();
             call.set_value(ceilf(id(litter_weight).state * 10.0f) / 10.0f);  // the entity's 0.1 kg step
             call.perform();
@@ -2029,6 +2083,7 @@ script:
           get_visit_store().discard();
           id(suppress_visit) = false;
           id(low_hold_ms) = 0;
+          id(refill_ms) = 0;
           id(partly_seen) = false;
           id(cat_detected).publish_state(false);
           if (!std::isnan(id(hx711_raw_value).state)) {  // none yet since the start
@@ -2137,6 +2192,7 @@ script:
                 id(tare_value) = (tare_counts - id(calibration_tare_temp)) / new_coefficient;
                 id(auto_tare_value) = 0;
                 id(low_hold_ms) = 0;
+                id(refill_ms) = 0;
                 get_box_monitor().recalibrated(id(tare_value) * 1000.0f);
 
                 id(calibration_tare) = id(calibration_tare_temp);

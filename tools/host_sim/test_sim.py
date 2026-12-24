@@ -163,6 +163,71 @@ class Silent(SimTest):
         self.near(r.end["litter"], 4.0, 0.05)
 
 
+class FalseRefill(SimTest):
+    """24 Dec 14:36: about 2 kg stood on the box for a minute and stayed in Litter Remaining"""
+
+    ON = "2 5500 300\n60 5980\n"  # 1980 g, set down and left still
+    OFF = "2 5000 300\n60 4000\n"
+
+    def undone(self, r, tare=4000, visits=3, waste=90):
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["full"]), (0, visits, 2.5))
+        self.near(r.end["waste"], waste)
+        self.near(r.end["litter"], 2.0, 0.005)
+        self.near(r.end["tare_g"], tare)
+
+    def test_taken_off_quickly(self):
+        r = Run(QUIET + self.ON + self.OFF)
+        self.assertEqual(r.at(80)["full"], 4.4)  # it did count as a refill first
+        self.undone(r)
+        self.assertEqual(r.records[-1]["box"]["kind"], "none")
+
+    def test_taken_off_slowly_is_not_a_scoop(self):
+        self.undone(Run(QUIET + self.ON + "30 5000 300\n60 4000\n"))
+
+    def test_put_on_twice(self):
+        self.undone(Run(QUIET + (self.ON + self.OFF) * 2))
+
+    def test_visit_in_between(self):
+        r = Run(QUIET + self.ON + CAT_IN.replace("9460", "11440") + "60 6010\n2 5000 300\n60 4030\n")
+        self.undone(r, tare=4030, visits=4, waste=120)
+
+    def test_scooped_in_between(self):
+        r = Run(QUIET + self.ON + "40 5700 80\n60 5830\n2 5000 300\n60 3850\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
+        self.near(r.end["litter"], 2.17, 0.01)
+
+    def test_scooped_in_the_same_go(self):
+        r = Run(QUIET + "30 3700 80\n5 3850\n2 5000 300\n60 5830\n2 5000 300\n60 3850\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
+        self.near(r.end["litter"], 2.17, 0.01)
+
+    def test_real_refill_stays(self):
+        r = Run(QUIET + self.ON + CAT_IN.replace("9460", "11440") + "60 6010\n")
+        self.assertEqual((r.end["visits"], r.end["full"]), (4, 4.4))
+        self.near(r.end["litter"], 4.3, 0.01)
+
+    def test_scoop_after_a_refill_counts(self):
+        r = Run(QUIET + self.ON + "40 5700 80\n60 5830\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+        self.near(r.end["litter"], 4.15, 0.01)
+
+    def test_big_scoop_after_a_small_refill_counts(self):
+        r = Run(QUIET + "2 4200 100\n60 4310\n40 3900 80\n60 4070\n")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+
+    def test_much_later_is_not_undone(self):
+        r = Run(QUIET + self.ON + "7300 5980\n30 5000 300\n60 4000\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+
+    def test_reset_clean_forgets_it(self):
+        r = Run(QUIET + self.ON + "press Reset Clean\n20 5980\n30 5000 300\n60 4000\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+
+    def test_lid_opened_to_take_it_out(self):
+        r = Run(QUIET + self.ON + "2 7500 300\n10 5489\n3 4500 300\n10 3509\n2 6000 300\n60 4000\n")
+        self.undone(r)
+
+
 class Minor(SimTest):
     # Quick enough that one event spans it: box off, tare, 1 kg on, weigh, box back.
     CALIBRATE = (QUIET + "3 2000 800\n5 0\npress Calibrate Scale\n2 0\n5 1000\npress Calibrate Scale\n2 1000\n"
