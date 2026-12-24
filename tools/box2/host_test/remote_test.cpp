@@ -33,6 +33,8 @@ static void settings() {
   assert(one("cat1_kg", 5.4f) == YES && one("cat2_kg", 7.1f) == YES);
   assert(one("cat1_kg", 0) == NO && one("cat1_kg", 5400) == NO && one("cat1_kg", NAN) == NO && one("cat2_kg", -5) == NO);
   assert(one("cat3_kg", 5) == NO && one("empty_box_g", 1680) == NO);
+  assert(one("box_g", 1690) == YES && one("lid_g", 491) == YES && one("lid_g", 0) == YES);  // 0: no lid
+  assert(one("box_g", 0) == NO && one("box_g", 1.69f) == NO && one("lid_g", -1) == NO && one("lid_g", 2001) == NO);
   // One bad value refuses the good ones with it.
   SettingsOrder o;
   o.take("litter_full_kg", 4.6f);

@@ -9,7 +9,8 @@
 // out twice, however often the broker sends it.
 //
 //   cmd/settings  {"id":"1f2e3d4c","litter_full_kg":4.6,"deep_clean_days":21,
-//                  "cat1_kg":5.4,"cat2_kg":7.1}          any of the values
+//                  "cat1_kg":5.4,"cat2_kg":7.1,
+//                  "box_g":1690,"lid_g":491}             any of the values
 //   cmd/clean     {"id":"1f2e3d4c","do":"scoop","visits":3,"waste_g":146}
 //                 {"id":"1f2e3d4c","do":"deep_clean","at":1798000000}
 
@@ -60,6 +61,7 @@ struct SettingsOrder {
   float litter_full_kg = NAN;
   float deep_clean_days = NAN;
   float cat_kg[ORDER_CATS] = {NAN, NAN};
+  float box_g = NAN, lid_g = NAN;  // the empty box with its lid; the lid
   /** Everything in it was a value this firmware knows, within its limits. */
   bool good = true;
 
@@ -69,11 +71,14 @@ struct SettingsOrder {
     else if (strcmp(key, "deep_clean_days") == 0) set_(deep_clean_days, roundf(v) == v ? v : NAN, 7.0f, 30.0f);
     else if (strcmp(key, "cat1_kg") == 0) set_(cat_kg[0], v, 1.0f, 20.0f);
     else if (strcmp(key, "cat2_kg") == 0) set_(cat_kg[1], v, 1.0f, 20.0f);
+    else if (strcmp(key, "box_g") == 0) set_(box_g, v, 500.0f, 5000.0f);
+    else if (strcmp(key, "lid_g") == 0) set_(lid_g, v, 0.0f, 2000.0f);
     else good = false;
   }
 
   bool empty() const {
-    return std::isnan(litter_full_kg) && std::isnan(deep_clean_days) && std::isnan(cat_kg[0]) && std::isnan(cat_kg[1]);
+    return std::isnan(litter_full_kg) && std::isnan(deep_clean_days) && std::isnan(cat_kg[0]) && std::isnan(cat_kg[1]) &&
+           std::isnan(box_g) && std::isnan(lid_g);
   }
 
  private:

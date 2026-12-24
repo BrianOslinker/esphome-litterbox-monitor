@@ -709,6 +709,14 @@ wifi:
             id(refill_was)[1] = NAN;  // what it was before the last refill no longer counts
             if (id(stats_sent)) id(box2_publish_stats).execute();
           }
+          // Not kept by the broker: an old one would be taken for now.
+          static uint32_t live_ms = 0;
+          if (id(maintenance_hold) && id(mqtt_client).is_connected() && now - live_ms >= 2000) {
+            live_ms = now;
+            char live[64];
+            box2::live_json(live, sizeof(live), answers ? level_g / 1000.0f : NAN, litter_kg);
+            id(mqtt_client).publish("${mqtt_topic}/live", live, strlen(live), 0, false);
+          }
           // Visits and stats sent, or given up on (no Wi-Fi at the bench).
           bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);
           static box2::ShipGrace grace;
@@ -939,6 +947,8 @@ wifi:
             c.cat_name[i] = CATS[i];
             c.cat_kg[i] = id(cat_weights)[i];
           }
+          c.box_g = id(litterbox_weight).state;
+          c.lid_g = id(lid_weight).state;
           char set_id[9], clean_id[9];
           c.set_id = box2::order_id_str(id(set_order_id), set_id);
           c.set_result = box2::order_result_str(id(set_order_result));
@@ -988,6 +998,20 @@ wifi:
             }
             for (int i = 0; i < box2::ORDER_CATS; i++)
               if (!std::isnan(order.cat_kg[i])) id(cat_weights)[i] = order.cat_kg[i];
+            if (!std::isnan(order.box_g)) {
+              // What the box weighs less, the litter weighs more.
+              const float more_kg = (id(litterbox_weight).state - order.box_g) / 1000.0f;
+              if (id(litterbox_weight).state > 0 && !std::isnan(id(litter_weight).state))
+                id(litter_weight).publish_state(id(litter_weight).state + more_kg);
+              auto call = id(litterbox_weight).make_call();
+              call.set_value(order.box_g);
+              call.perform();
+            }
+            if (!std::isnan(order.lid_g)) {
+              auto call = id(lid_weight).make_call();
+              call.set_value(order.lid_g);
+              call.perform();
+            }
           }
           id(set_order_id) = order.id;
           id(set_order_result) = static_cast<uint8_t>(result);
