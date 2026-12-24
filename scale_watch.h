@@ -25,7 +25,12 @@ class ScaleWatch {
     if (!started_) {
       started_ = true;
       last_ms_ = now_ms;
+    } else if (now_ms - checked_ms_ > STALL_MS) {
+      // Nobody could look: a blocked main loop (a slow name lookup) is not a
+      // silent scale. Give the readings the time back.
+      last_ms_ += now_ms - checked_ms_;
     }
+    checked_ms_ = now_ms;
     // Latched, so the 49-day wrap of millis() can't end a long silence.
     if (now_ms - last_ms_ >= limit_ms_) silent_ = was_silent_ = true;
     return silent_;
@@ -36,7 +41,9 @@ class ScaleWatch {
   bool was_silent() const { return was_silent_; }
 
  private:
+  static const uint32_t STALL_MS = 2000;
   uint32_t limit_ms_ = 10000;
+  uint32_t checked_ms_ = 0;
   uint32_t last_ms_ = 0;
   float last_counts_ = NAN;
   bool started_ = false;

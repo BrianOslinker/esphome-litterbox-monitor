@@ -1782,11 +1782,15 @@ script:
           }
           // What was counted as a refill came off again: it wasn't litter.
           // However slowly it was lifted off, that is no scoop either.
-          bool refill_undone =
-              id(refill_ms) != 0 && millis() - id(refill_ms) < ${refill_undo_s} * 1000UL &&
+          if (id(refill_ms) != 0 && millis() - id(refill_ms) >= ${refill_undo_s} * 1000UL) id(refill_ms) = 0;
+          const float taken_g = -end_tared_kg * 1000.0f;
+          bool refill_off =
+              id(refill_ms) != 0 &&
               (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
               !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled) &&
-              fabsf(end_tared_kg * 1000.0f + id(refill_was)[0]) < ${refill_undo_tolerance};
+              taken_g > id(refill_was)[0] - ${refill_undo_tolerance};
+          // More than that came off: it went along with a scoop, or something else.
+          bool refill_undone = refill_off && taken_g < id(refill_was)[0] + ${refill_undo_tolerance};
           if (refill_undone) kind = box.kind = BoxEventKind::NONE;
           if (recovered) {
             end_tared_kg -= hold_off_kg;
@@ -1909,8 +1913,8 @@ script:
               break;
           }
 
-          if (refill_undone) {
-            float litter = id(refill_was)[1];
+          if (refill_off) {
+            float litter = refill_undone ? id(refill_was)[1] : NAN;
             id(litter_weight).publish_state(std::isnan(litter) ? level_kg - box_kg : litter);
             id(saved_litter_added) = id(refill_was)[2];
             id(litter_added).publish_state(id(refill_was)[2]);

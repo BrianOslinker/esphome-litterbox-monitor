@@ -212,8 +212,19 @@ class FalseRefill(SimTest):
         self.near(r.end["litter"], 4.15, 0.01)
 
     def test_big_scoop_after_a_small_refill_counts(self):
-        r = Run(QUIET + "2 4200 100\n60 4310\n40 3900 80\n60 4070\n")
-        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+        r = Run(QUIET + "2 4900 300\n60 5000\n40 4300 80\n60 4600\n")
+        self.assertEqual((r.at(80)["full"], r.end["visits"], r.end["waste"], r.end["full"]), (3.4, 0, 0, 3.4))
+        self.near(r.end["litter"], 2.92, 0.01)
+
+    def test_taken_off_and_scooped_in_one_go(self):
+        r = Run(QUIET + self.ON + "2 5000 300\n40 3700 80\n60 3850\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
+        self.near(r.end["litter"], 2.17, 0.01)
+
+    def test_taken_off_with_something_else_in_one_quick_go(self):
+        r = Run(QUIET + self.ON + "2 5000 300\n60 3900\n")
+        self.assertEqual((r.end["visits"], r.end["full"]), (3, 2.5))
+        self.near(r.end["litter"], 2.22, 0.01)
 
     def test_much_later_is_not_undone(self):
         r = Run(QUIET + self.ON + "7300 5980\n30 5000 300\n60 4000\n")
