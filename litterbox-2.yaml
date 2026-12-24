@@ -473,6 +473,10 @@ esphome:
       # unpublished until the first visit ended. With no event open it is
       # empty by definition, so say so rather than leaving it unknown.
       - lambda: 'id(state_machine_state).publish_state("empty");'
+      - lambda: |-
+          // Kept through sleep, but their clock starts again after a power cut.
+          if (box2::from_before_power_cut(id(low_hold_ms), box2::now_ms())) id(low_hold_ms) = 0;
+          if (box2::from_before_power_cut(id(refill_ms), box2::now_ms())) id(refill_ms) = 0;
       - lambda: 'if (esp_reset_reason() != ESP_RST_DEEPSLEEP) id(catch_early_cat).execute();'
       - script.execute: restore_totals
       # The kept values (Litter Added, last visit, ...) come back from flash:
@@ -2049,7 +2053,8 @@ interval:
           static bool judged = false;
           if (visit_open) judged = true;
           auto *cells = id(hx711_analog_value);
-          bool answers = !std::isnan(tared) && cells->missing_mask() == 0 &&
+          // Silent also covers one value repeated: no event can open on that.
+          bool answers = !std::isnan(tared) && cells->missing_mask() == 0 && !get_scale_watch().silent() &&
                          box2::in_scale_range((cells->state - id(calibration_tare)) / coef * 1000.0f);
           float level_g = (id(tare_value) + id(auto_tare_value) + tared) * 1000.0f;
           bool active = id(activity_detected).state || !get_box_monitor().ready();
@@ -2068,7 +2073,9 @@ interval:
           static box2::RestTimer rest_timer;
           box2::Rest rest = box2::rest_of({answers, visit_open, active, judged, tared * 1000.0f, level_g,
                                            box2::boot().est_warm_g, get_box_monitor().absent()}, ${idle_near_tare_g});
-          bool idle_long = calibrated && rest_timer.lasted(rest, now, visit_open);
+          // `judged`: a silence closes the event after 10 s, and the cat may
+          // still be in there. Give the readings time to come back.
+          bool idle_long = calibrated && rest_timer.lasted(rest, now, visit_open || judged);
           bool near_empty = calibrated && rest == box2::Rest::EMPTY;
           bool maintenance_over = !id(maintenance_hold) && !id(calibration_page).in_use() &&
                                   now - id(maint_start_ms) > id(maintenance_minutes).state * 60000.0f;
@@ -2761,11 +2768,15 @@ script:
           }
           // What was counted as a refill came off again: it wasn't litter.
           // However slowly it was lifted off, that is no scoop either.
-          bool refill_undone =
-              id(refill_ms) != 0 && box2::now_ms() - id(refill_ms) < ${refill_undo_s} * 1000UL &&
+          if (id(refill_ms) != 0 && box2::now_ms() - id(refill_ms) >= ${refill_undo_s} * 1000UL) id(refill_ms) = 0;
+          const float taken_g = -end_tared_kg * 1000.0f;
+          bool refill_off =
+              id(refill_ms) != 0 &&
               (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
               !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled) &&
-              fabsf(end_tared_kg * 1000.0f + id(refill_was)[0]) < ${refill_undo_tolerance};
+              taken_g > id(refill_was)[0] - ${refill_undo_tolerance};
+          // More than that came off: it went along with a scoop, or something else.
+          bool refill_undone = refill_off && taken_g < id(refill_was)[0] + ${refill_undo_tolerance};
           if (refill_undone) kind = box.kind = BoxEventKind::NONE;
           if (recovered) {
             end_tared_kg -= hold_off_kg;
@@ -2888,8 +2899,8 @@ script:
               break;
           }
 
-          if (refill_undone) {
-            float litter = id(refill_was)[1];
+          if (refill_off) {
+            float litter = refill_undone ? id(refill_was)[1] : NAN;
             id(litter_weight).publish_state(std::isnan(litter) ? level_kg - box_kg : litter);
             id(saved_litter_added) = id(refill_was)[2];
             id(litter_added).publish_state(id(refill_was)[2]);
