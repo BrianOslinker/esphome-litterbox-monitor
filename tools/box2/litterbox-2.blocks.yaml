@@ -113,6 +113,12 @@
     type: bool
     restore_value: True
     initial_value: "false"
+  # The lid was off when the last event ended. Saved: the box tracker takes it
+  # for on after a sleep.
+  - id: lid_left_off
+    type: bool
+    restore_value: True
+    initial_value: "false"
   # The last orders from Pet Assistant that this box has dealt with, and what
   # came of them (box2_remote.h). Saved: the broker sends them at every wake.
   - id: set_order_id
@@ -690,6 +696,18 @@ wifi:
           if (idle_long && near_empty && box2::waiting_scoop().what == box2::Clean::SCOOP) {
             id(box2_take_scoop).execute();
             return;
+          }
+          const bool lid_on = !id(lid_left_off) && !get_box_monitor().lid_off();
+          const float litter_kg = idle_long && near_empty && lid_on
+                                      ? box2::litter_by_weight(id(hx711_raw_value).state, id(litterbox_weight).state,
+                                                               id(waste_weight).state)
+                                      : NAN;
+          const float right_kg = box2::corrected_litter(id(litter_weight).state, litter_kg);
+          if (!std::isnan(right_kg)) {
+            ESP_LOGI("litter", "Litter Remaining was %.2f kg, by the weight it is %.2f", id(litter_weight).state, right_kg);
+            id(litter_weight).publish_state(right_kg);
+            id(refill_was)[1] = NAN;  // what it was before the last refill no longer counts
+            if (id(stats_sent)) id(box2_publish_stats).execute();
           }
           // Visits and stats sent, or given up on (no Wi-Fi at the bench).
           bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);

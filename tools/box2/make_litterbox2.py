@@ -225,6 +225,7 @@ once('''          BoxEvent box = get_box_monitor().finalize(duration, cat_event 
           if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
           const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
+          id(lid_left_off) = box.lid_off;
 ''')
 
 # --- its level drifts more than box 1's: a scoop also counts by the digging
