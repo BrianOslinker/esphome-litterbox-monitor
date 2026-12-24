@@ -62,6 +62,18 @@ once('''  - id: low_ref_kg
     initial_value: "0.0"
     restore_value: True
 ''')
+once('''  - id: refill_ms
+    type: uint32_t
+    initial_value: "0"
+''', '''  - id: refill_ms
+    type: uint32_t
+    initial_value: "0"
+    restore_value: True  # Box 2: box2::now_ms(), as above
+''')
+once('''    initial_value: "{0.0, NAN, NAN, NAN, NAN}"
+''', '''    initial_value: "{0.0, NAN, NAN, NAN, NAN}"
+    restore_value: True
+''')
 
 # --- esphome: block
 once('''  name: litterbox
@@ -71,6 +83,8 @@ once('''  name: litterbox
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - mqtt_confirm.h
+    - scale_watch.h
 ''', '''  name: litterbox-2
   friendly_name: Battery Litter Box
   comment: "Status: /status. Calibration: /calibrate. Every setting: this page."
@@ -78,6 +92,7 @@ once('''  name: litterbox
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - scale_watch.h
     - box2_ota_logic.h
     - box2_power.h
 ''')
@@ -86,6 +101,12 @@ once('''    version: "esp32.hx711"
     priority: -100
     then:
 ''', blocks["on_boot"])
+
+# After a deep sleep box2_after_boot and event_missing look for a cat that was
+# there from the start, and show the box tracker the level it slept at first.
+once('''      - script.execute: catch_early_cat
+''', '''      - lambda: 'if (esp_reset_reason() != ESP_RST_DEEPSLEEP) id(catch_early_cat).execute();'
+''')
 
 # --- esp32 / logger / debug / api -> box 2 hardware
 between("# Classic ESP32 with 4 MB flash.", "# Carries only the visit record", blocks["hardware"])
@@ -189,65 +210,16 @@ once('''  # Why the monitor last booted: power on, brownout, software, watchdog,
 # --- low hold across sleeps
 once("millis() - id(low_hold_ms) <", "box2::now_ms() - id(low_hold_ms) <")
 once("id(low_hold_ms) = millis() | 1;", "id(low_hold_ms) = box2::now_ms() | 1;")
-
-# --- Calibrate Scale pressed twice without the weight: keep the old calibration
-once('''                float new_coefficient = measured_raw / known_weight_kg;
-
-                id(calibration_tare) =''', '''                float new_coefficient = measured_raw / known_weight_kg;
-                if (!box2::plausible_coef(new_coefficient)) {
-                  ESP_LOGE("calibration", "No weight seen (%.0f counts): calibration unchanged", measured_raw);
-                  id(calibration_tare_temp) = 0;
-                  id(calibration_step).publish_state("No weight seen – press to re-tare");
-                  return;
-                }
-
-                id(calibration_tare) =''')
-once('''new_coefficient);
-            - text_sensor.template.publish:
-                id: calibration_step
-                state: "Calibrated"
-''', '''new_coefficient);
-                id(calibration_step).publish_state("Calibrated");
-''')
-
-# --- cells that failed before the first reading of this wake: keep the tare
-once('''            id(tare_value) = id(hx711_raw_value).state - zero_kg;
-            id(auto_tare_value) = 0;
-''', '''            // Box 2: no reading yet on this wake (a cell failed): keep the tare.
-            if (!std::isnan(id(hx711_raw_value).state)) {
-              id(tare_value) = id(hx711_raw_value).state - zero_kg;
-              id(auto_tare_value) = 0;
-            }
-''')
-
-# --- Reset Clean and Tare before the first reading: keep the tare
-once('''          id(tare_value) = id(hx711_raw_value).state;
-          id(auto_tare_value) = 0;
-          id(event_start) = 0;
-''', '''          if (!std::isnan(id(hx711_raw_value).state)) {  // none yet since the start
-            id(tare_value) = id(hx711_raw_value).state;
-            id(auto_tare_value) = 0;
-          }
-          id(event_start) = 0;
-''')
+once("millis() - id(refill_ms) <", "box2::now_ms() - id(refill_ms) <")
+once("id(refill_ms) = millis() | 1;", "id(refill_ms) = box2::now_ms() | 1;")
 
 # --- a bump that woke it and left the box some grams lower is no scoop
-once('''          const BoxEvent &box = get_box_monitor().finalize(duration, cat_event || continued);
+once('''          BoxEvent box = get_box_monitor().finalize(duration, cat_event || continued);
 ''', '''          // Box 2: nor is a bump that woke it and was over by the first reading.
           float wake_g = id(wake_threshold).state;
           if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
           const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
-          const BoxEvent &box = get_box_monitor().finalize(box_duration, cat_event || continued);
-''')
-
-# --- totals that are unknown stay so: every wake puts back the saved ones
-once('''totals unknown until the next clean", delta_g);
-''', '''totals unknown until the next clean", delta_g);
-                  id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
-''')
-once('''"No steady reading after power-up; totals stay unknown");
-''', '''"No steady reading after power-up; totals stay unknown");
-                  id(saved_visits) = id(saved_waste_weight) = id(saved_litter_weight) = NAN;
+          BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
 ''')
 
 # --- a wake from deep sleep is not a power cut
@@ -260,7 +232,8 @@ once('''                case ESP_RST_SW: case ESP_RST_PANIC: case ESP_RST_INT_WD
 
 # --- a visit counts as sent once the broker is known to have it
 once('''          get_visit_store().setup("visits", [](const char *data, size_t len) {
-            return id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true);
+            // Local: only the broker's confirmation takes it off the journal.
+            return mqtt_publish_confirmed(*id(mqtt_client), "${mqtt_topic}/visit/last", data, len, true);
           });
 ''', blocks["visit_publish"])
 
