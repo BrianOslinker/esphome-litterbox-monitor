@@ -996,6 +996,11 @@ cal_page:
         id(calibration_tare) = x.tare;
         id(calibration_coefficient) = x.coef;
         id(calibration_page).set_calibration(x.coef);
+        // What was measured in the old grams means nothing now, the zero error
+        // above all.
+        id(low_hold_ms) = 0;
+        id(refill_ms) = 0;
+        get_box_monitor().recalibrated((id(tare_value) + id(auto_tare_value)) * 1000.0f);
         auto now = id(sntp_time).now();
         id(calibration_timestamp) = now.is_valid() ? now.timestamp : 0;
         id(calibration_last_performed).update();

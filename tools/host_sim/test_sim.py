@@ -1,0 +1,376 @@
+#!/usr/bin/env python3
+"""Scenarios played through the real YAML scripts. See README.md.
+
+    PATH="<esphome>/python/bin:$PATH" python3 tools/host_sim/test_sim.py [NAME...] [--no-build]
+"""
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import make_sim
+
+OUT = make_sim.REPO / ".esphome" / "host_sim"
+EXE = OUT / ".esphome/build/litterbox/.pioenvs/litterbox/program"
+
+QUIET = "20 4000\n"  # the box as it was left: tare 4000 g, 3 visits, 90 g waste
+CAT_IN = "15 9460 60\n20 9460 3\n10 9460 60\n"  # Lucy digs, holds still, covers
+
+
+class Run:
+    def __init__(self, scenario, reset="software", end="power", prefs=None, **env_extra):
+        self.dir = prefs or tempfile.mkdtemp()
+        f = Path(self.dir) / "scenario.txt"
+        f.write_text(scenario)
+        env = dict(os.environ, SIM_SCENARIO=str(f), SIM_RESET=reset, SIM_END=end, ESPHOME_PREFDIR=self.dir, **env_extra)
+        if prefs is None:
+            env["SIM_FIRST"] = "1"
+        p = subprocess.run([str(EXE)], env=env, capture_output=True, text=True, timeout=60)
+        self.log = p.stdout
+        self.states, self.records = [], []
+        for ln in p.stdout.splitlines():
+            if ln.startswith("SIM "):
+                self.states.append(json.loads(ln[4:].replace(":nan", ":NaN").replace("[nan", "[NaN").replace(",nan", ",NaN")))
+            elif ln.startswith("REC "):
+                self.records.append(json.loads(ln[4:]))
+
+    def at(self, t):
+        return [s for s in self.states if s["t"] <= t][-1]
+
+    @property
+    def end(self):
+        return self.states[-1]
+
+
+class SimTest(unittest.TestCase):
+    def near(self, a, b, tol=6):
+        self.assertAlmostEqual(a, b, delta=tol)
+
+    def totals_unknown(self, s):
+        self.assertTrue(math.isnan(s["visits"]) and math.isnan(s["waste"]), s)
+
+
+class Normal(SimTest):
+    def test_visit(self):
+        r = Run(QUIET + CAT_IN + "60 4030\n")
+        self.assertEqual((r.end["visits"], r.end["open"], r.end["type"]), (4, 0, "defecation"))
+        self.near(r.end["waste"], 120)
+        self.near(r.end["tare_g"], 4030)
+
+    def test_scoop(self):
+        r = Run(QUIET + "40 3700 80\n60 3850\n")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+
+
+class Silent(SimTest):
+    """yaml3 control7"""
+
+    def check_cut(self, r, t):
+        s = r.at(t)
+        self.assertEqual((s["open"], s["problem"], s["visits"], s["waste"]), (0, 1, 3, 90))
+        self.near(s["tare_g"], 4000)
+
+    def test_with_cat_moving(self):
+        r = Run(QUIET + "15 9460 60\n60 silent\n")
+        self.check_cut(r, 47)
+        self.assertEqual(len(r.records), 1)
+        self.assertTrue(r.records[0]["silent"] and r.records[0]["box"]["low_end"])
+        self.assertEqual(r.end["kg"], [5.4, 7.2])
+        self.assertEqual(r.end["type"], "")
+
+    def test_with_cat_still(self):
+        self.check_cut(Run(QUIET + "15 9460 60\n10 9460 1\n300 silent\n"), 57)
+        r = Run(QUIET + "15 9460 60\n10 9460 1\n300 silent\n")
+        self.check_cut(r, 344)
+
+    def test_stuck_value(self):
+        self.check_cut(Run(QUIET + "15 9460 60\n60 stuck\n"), 47)
+
+    def test_garbage_out_of_range(self):
+        self.check_cut(Run(QUIET + "15 9460 60\n60 90000\n"), 47)
+
+    def test_cat_leaves_unseen(self):
+        r = Run(QUIET + "15 9460 60\n60 silent\n150 4035\n")
+        self.assertEqual((r.end["open"], r.end["problem"], r.end["visits"], r.end["waste"]), (0, 0, 3, 90))
+        self.near(r.end["tare_g"], 4035)
+
+    def test_cat_still_there_after(self):
+        r = Run(QUIET + "10 9460 60\n20 silent\n" + CAT_IN + "60 4030\n")
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["daily"]), (0, 4, [1, 0]))
+        self.near(r.end["waste"], 120)
+
+    def test_next_visit_is_normal(self):
+        r = Run(QUIET + "15 9460 60\n60 silent\n150 4035\n" + CAT_IN + "60 4065\n")
+        self.assertEqual((r.end["visits"], r.end["daily"], r.end["type"]), (4, [1, 0], "defecation"))
+        self.near(r.end["waste"], 120)
+
+    def test_idle_then_lower_is_not_a_scoop(self):
+        r = Run(QUIET + "60 silent\n150 3880\n")
+        self.assertEqual(r.at(35)["problem"], 1)
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90))
+        self.near(r.end["tare_g"], 3880)
+
+    def test_scoop_after_the_silence_counts(self):
+        r = Run(QUIET + "60 silent\n20 4000\n2 5500 300\n20 3509\n30 3400 60\n20 3350\n2 6000 300\n150 3841\n")
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+        self.near(r.end["tare_g"], 3841)
+
+    def test_lid_off_when_it_goes(self):
+        r = Run(QUIET + "2 5500 300\n20 3509\n60 silent\n30 3509\n2 6000 300\n150 4000\n")
+        self.assertEqual((r.at(60)["open"], r.at(60)["problem"]), (0, 1))
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90))
+        self.near(r.end["tare_g"], 4000)
+
+    def test_from_the_start(self):
+        r = Run("90 silent\n150 4060\n", reset="power")
+        self.assertEqual(r.at(20)["problem"], 1)
+        self.assertEqual((r.end["open"], r.end["problem"]), (0, 0))
+        self.near(r.end["tare_g"], 4060)
+        self.totals_unknown(r.end)
+
+    def test_flapping(self):
+        r = Run(QUIET + "15 9460 60\n" + "15 silent\n2 9460 60\n" * 4 + "30 silent\n")
+        self.assertEqual((r.end["open"], r.end["problem"], r.end["visits"], r.end["waste"]), (0, 1, 3, 90))
+
+    def test_short_gap_is_no_problem(self):
+        r = Run(QUIET + "15 9460 60\n7 silent\n" + CAT_IN + "60 4030\n")
+        self.assertFalse(any(s["problem"] for s in r.states))
+        self.assertEqual(r.end["visits"], 4)
+
+
+    def test_scoop_with_the_lid_off_all_along(self):
+        r = Run(QUIET + "2 5500 300\n20 3509\n15 silent\n5 3509\n30 3400 60\n20 3350\n2 6000 300\n150 3841\n")
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+
+    def test_back_lower_by_about_the_lid_is_not_a_scoop(self):
+        for level in (3300, 3400, 3509):
+            r = Run(QUIET + f"60 silent\n400 {level}\n")
+            self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90))
+
+    def test_cat_counted_by_the_timeout_is_not_counted_again(self):
+        r = Run(QUIET + "15 9460 60\n135 9460 3\n15 silent\n10 9460 3\n20 9460 60\n60 4030\n")
+        self.assertEqual((r.end["visits"], r.end["daily"]), (4, [1, 0]))
+        self.near(r.end["waste"], 120)
+
+    def test_deep_clean_around_a_silence(self):
+        r = Run(QUIET + "3 2000 800\n20 0\n20 silent\n10 0\n3 1500 500\n20 1680\n10 4000 60\n60 5680\n")
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+        self.near(r.end["litter"], 4.0, 0.05)
+
+
+class FalseRefill(SimTest):
+    """24 Dec 14:36: about 2 kg stood on the box for a minute and stayed in Litter Remaining"""
+
+    ON = "2 5500 300\n60 5980\n"  # 1980 g, set down and left still
+    OFF = "2 5000 300\n60 4000\n"
+
+    def undone(self, r, tare=4000, visits=3, waste=90):
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["full"]), (0, visits, 2.5))
+        self.near(r.end["waste"], waste)
+        self.near(r.end["litter"], 2.0, 0.005)
+        self.near(r.end["tare_g"], tare)
+
+    def test_taken_off_quickly(self):
+        r = Run(QUIET + self.ON + self.OFF)
+        self.assertEqual(r.at(80)["full"], 4.4)  # it did count as a refill first
+        self.undone(r)
+        self.assertEqual(r.records[-1]["box"]["kind"], "none")
+
+    def test_taken_off_slowly_is_not_a_scoop(self):
+        self.undone(Run(QUIET + self.ON + "30 5000 300\n60 4000\n"))
+
+    def test_put_on_twice(self):
+        self.undone(Run(QUIET + (self.ON + self.OFF) * 2))
+
+    def test_visit_in_between(self):
+        r = Run(QUIET + self.ON + CAT_IN.replace("9460", "11440") + "60 6010\n2 5000 300\n60 4030\n")
+        self.undone(r, tare=4030, visits=4, waste=120)
+
+    def test_scooped_in_between(self):
+        r = Run(QUIET + self.ON + "40 5700 80\n60 5830\n2 5000 300\n60 3850\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
+        self.near(r.end["litter"], 2.17, 0.01)
+
+    def test_scooped_in_the_same_go(self):
+        r = Run(QUIET + "30 3700 80\n5 3850\n2 5000 300\n60 5830\n2 5000 300\n60 3850\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
+        self.near(r.end["litter"], 2.17, 0.01)
+
+    def test_real_refill_stays(self):
+        r = Run(QUIET + self.ON + CAT_IN.replace("9460", "11440") + "60 6010\n")
+        self.assertEqual((r.end["visits"], r.end["full"]), (4, 4.4))
+        self.near(r.end["litter"], 4.3, 0.01)
+
+    def test_scoop_after_a_refill_counts(self):
+        r = Run(QUIET + self.ON + "40 5700 80\n60 5830\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+        self.near(r.end["litter"], 4.15, 0.01)
+
+    def test_big_scoop_after_a_small_refill_counts(self):
+        r = Run(QUIET + "2 4200 100\n60 4310\n40 3900 80\n60 4070\n")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+
+    def test_much_later_is_not_undone(self):
+        r = Run(QUIET + self.ON + "7300 5980\n30 5000 300\n60 4000\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+
+    def test_reset_clean_forgets_it(self):
+        r = Run(QUIET + self.ON + "press Reset Clean\n20 5980\n30 5000 300\n60 4000\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+
+    def test_lid_opened_to_take_it_out(self):
+        r = Run(QUIET + self.ON + "2 7500 300\n10 5489\n3 4500 300\n10 3509\n2 6000 300\n60 4000\n")
+        self.undone(r)
+
+
+class Minor(SimTest):
+    # Quick enough that one event spans it: box off, tare, 1 kg on, weigh, box back.
+    CALIBRATE = (QUIET + "3 2000 800\n5 0\npress Calibrate Scale\n2 0\n5 1000\npress Calibrate Scale\n2 1000\n"
+                 "3 3000 800\n60 4000\n")
+
+    def test_calibration_is_not_shifted_by_the_old_zero(self):
+        """control5: the bare board read 50 g off before calibrating"""
+        r = Run(self.CALIBRATE, SIM_CALTARE="1000", SIM_TARE_G="3950")
+        self.assertIn("New coefficient", r.log)
+        self.near(r.end["caltare"], 0, 60)
+        self.near(r.end["coef"], 20000, 60)
+
+    def test_calibration_converts_the_tare(self):
+        """control11: it read 5714 g for 4000 g before; the box itself never changed"""
+        r = Run(self.CALIBRATE, SIM_COEF="14000", SIM_TARE_G="5714")
+        self.assertIn("New coefficient", r.log)
+        self.assertEqual((r.end["visits"], r.end["waste"]), (3, 90))
+        self.near(r.end["tare_g"], 4000, 15)
+
+    def test_reset_clean_waits_for_a_steady_reading(self):
+        """yaml22 control3"""
+        r = Run(QUIET + "15 9460 60\npress Reset Clean\n20 9460 60\n60 4030\n")
+        self.near(r.at(50)["tare_g"], 4000)
+        self.near(r.end["tare_g"], 4030)
+        self.assertEqual((r.end["visits"], r.end["daily"]), (4, [1, 0]))
+
+    def test_reset_clean(self):
+        r = Run(QUIET + "10 4060\npress Reset Clean\n20 4060\n")
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["open"]), (0, 0, 0))
+        self.near(r.end["tare_g"], 4060)
+
+    def test_visit_survives_a_power_cut(self):
+        """yaml7: the plug pulled 15 s after the cat left"""
+        r = Run(QUIET + CAT_IN + "15 4030\n")
+        self.assertEqual(r.end["visits"], 4)
+        r = Run("20 4030\n", reset="power", prefs=r.dir)
+        self.assertEqual((r.end["visits"], r.end["daily"]), (4, [1, 0]))
+
+
+class PowerUp(SimTest):
+    """yaml16 control2, control12, control8"""
+
+    def test_unchanged(self):
+        r = Run("30 4008\n", reset="power")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (3, 90))
+
+    def test_scooped(self):
+        r = Run("30 3850\n", reset="power")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+        self.near(r.end["tare_g"], 3850)
+
+    def test_heavier_stays_unknown_after_restart(self):
+        r = Run("90 4060\n", reset="power", end="restart")
+        self.totals_unknown(r.end)
+        self.totals_unknown(Run("20 4060\n", prefs=r.dir).end)
+
+    def test_heavier_moves_the_tare(self):
+        r = Run("30 4060\n" + CAT_IN + "60 4090\n", reset="power")
+        self.near(r.at(25)["tare_g"], 4060)
+        self.near(r.records[-1]["visit"]["waste_weight"], 30)
+
+    def test_unsteady_stays_unknown_after_restart(self):
+        r = Run("100 4100 80\n60 4060\n", reset="power", end="restart")
+        self.totals_unknown(Run("20 4060\n", prefs=r.dir).end)
+
+    def test_cat_in_the_box(self):
+        r = Run("20 9460 2\n25 9460 60\n60 4030\n", reset="power")
+        self.near(r.at(19)["tare_g"], 4000)
+        self.near(r.end["tare_g"], 4030)
+
+    def cat_seen(self, scenario, reset, tare):
+        r = Run(scenario, reset=reset)
+        self.assertEqual((r.records[-1]["visit"]["cat"], r.end["daily"], r.end["open"]), (0, [1, 0], 0))
+        self.assertNotEqual(r.end["type"], "no_elimination")
+        self.near(r.end["tare_g"], tare)
+
+    def test_cat_gets_in_right_after(self):
+        self.cat_seen("4 4000\n70 9460 60\n60 4030\n", "power", 4030)
+
+    def test_restless_cat_in_the_box(self):
+        self.cat_seen("3 9460 2\n25 9460 60\n60 4030\n", "power", 4030)
+
+    def test_crash_during_a_visit(self):
+        self.cat_seen("25 9460 60\n60 4030\n", "software", 4030)
+
+    def test_long_dig_then_next_visit(self):
+        r = Run("75 9460 60\n60 4060\n" + CAT_IN + "60 4090\n", reset="power")
+        self.near(r.records[-1]["visit"]["waste_weight"], 30)
+
+    def test_silent_first_then_lighter_is_unknown(self):
+        self.totals_unknown(Run("30 silent\n150 3850\n", reset="power").end)
+
+    def test_box_off_is_not_a_scoop(self):
+        r = Run("30 0\n", reset="power")
+        self.totals_unknown(r.end)
+        self.near(r.end["tare_g"], 4000)
+
+    def test_box_off_then_back_scooped(self):
+        r = Run("30 0\n3 3000 800\n60 3800\n", reset="power")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+        self.near(r.end["tare_g"], 3800)
+
+    def test_box_back_just_after_the_verdict(self):
+        r = Run("7 0\n3 3000 800\n60 3800\n", reset="power")
+        self.near(r.end["tare_g"], 3800)
+
+    def test_lid_off_is_not_a_scoop(self):
+        r = Run("30 3509\n2 6000 300\n60 4000\n", reset="power")
+        self.totals_unknown(r.at(25))
+        self.near(r.end["tare_g"], 4000)
+
+    def test_unknown_totals_come_back_with_a_scoop(self):
+        r = Run("30 4060\n40 3700 80\n60 3850\n", reset="power")
+        self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+
+
+def build():
+    make_sim.make(OUT)
+    log = subprocess.run(["esphome", "compile", "sim.yaml"], cwd=OUT, capture_output=True, text=True)
+    if log.returncode:
+        sys.exit(log.stdout[-4000:] + log.stderr[-2000:])
+
+
+if __name__ == "__main__":
+    if "--no-build" in sys.argv:
+        sys.argv.remove("--no-build")
+    else:
+        build()
+    names = sys.argv[1:]  # e.g. Silent or PowerUp.test_scooped; none = all
+    load = unittest.defaultTestLoader
+    suite = load.loadTestsFromNames(names, sys.modules["__main__"]) if names else load.loadTestsFromModule(sys.modules["__main__"])
+    tests = [t for group in suite for t in (group if isinstance(group, unittest.TestSuite) else [group])]
+
+    def one(test):
+        result = unittest.TestResult()
+        test.run(result)
+        return test, result.failures + result.errors
+
+    bad = 0
+    with ThreadPoolExecutor(os.cpu_count()) as pool:
+        for test, problems in pool.map(one, tests):
+            bad += bool(problems)
+            print("FAIL" if problems else "ok  ", test.id().split(".", 1)[1],
+                  *(p[1].strip().splitlines()[-1] for p in problems))
+    print(f"{len(tests) - bad}/{len(tests)} passed")
+    sys.exit(bool(bad))

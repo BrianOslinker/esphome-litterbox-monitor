@@ -119,6 +119,8 @@ class Ring {
     memset(buf_, 0, sizeof(buf_));
   }
 
+  void clear() { i_ = filled_ = 0; }
+
   void push(float x) {
     buf_[i_] = x;
     i_ = (i_ + 1) % n_;
@@ -616,6 +618,12 @@ class StateAnalyzer {
     return result_;
   }
 
+  /** After finalize: part of the visit wasn't seen, so "nothing" can't be told from "missed". */
+  void doubt_no_elimination() {
+    if (result_.elimination_type == EliminationType::NO_ELIMINATION)
+      result_.elimination_type = EliminationType::UNKNOWN;
+  }
+
   void reset() {
     state_ = AnalyzerState::EMPTY;
     state_start_ = 0;
@@ -1091,6 +1099,7 @@ struct BoxEvent {
   bool lid_off;          // the lid is off at the end (level_g counts it anyway)
   float lid_delta_g;     // what the lid did to the weight: +lid_g put back, -lid_g taken off
   bool lid_healed;       // it was taken for off, but the box was back at its lid-on level
+  bool handled;          // the lid moved, or the box was off the board: someone was at it for sure
 };
 
 class BoxMonitor {
@@ -1130,6 +1139,29 @@ class BoxMonitor {
     hold_broken_ = false;
     lid_back_ = false;
     lid_healed_ = false;
+  }
+
+  /**
+   * The scale was calibrated: grams measured before mean something else now.
+   * Starts the levels over, with the tare given in the new grams. The zero
+   * error above all: it belongs to the calibration just replaced.
+   */
+  void recalibrated(float base_g) {
+    base_g_ = base_g;
+    win_.clear();
+    pl_n_ = 0;
+    pl_mean_ = pl_m2_ = 0.0;
+    pl_count_ = 0;
+    pl_overflow_ = false;
+    lid_level_ok_ = pl_cat_ = prev_cat_ = lid_on_pending_ = false;
+    zero_valid_ = false;
+    zero_error_g_ = 0.0f;
+    hold_ = 0;
+    inert_len_ = heavy_run_ = trans_heavy_ = 0;
+    trans_max_ = -INFINITY;
+    last_level_g_ = box_level_g_ = NAN;
+    lid_ref_g_ = lid_off_ ? NAN : base_g;
+    ref_stale_ = true;
   }
 
   /**
@@ -1377,6 +1409,8 @@ class BoxMonitor {
     r.longest_still_s = inert_max_ / static_cast<float>(HZ);
     r.lid_off = lid_off_;
     r.lid_healed = lid_healed_;
+    // Only seen coming off, a "lid" can be the scale reading low.
+    r.handled = (lid_opened_ && !lid_off_) || ev_lid_off_ || saw_off_ || saw_lifted_ || began_absent_;
     r.lid_delta_g = ev_lid_off_ == lid_off_ ? 0.0f : lid_off_ ? -cfg_.lid_g : lid_on_step_g_;
     float base = ev_base();
     float delta = r.level_g - base;
