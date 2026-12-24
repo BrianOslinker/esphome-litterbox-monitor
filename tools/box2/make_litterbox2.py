@@ -95,6 +95,7 @@ once('''  name: litterbox
     - scale_watch.h
     - box2_ota_logic.h
     - box2_power.h
+    - box2_remote.h
 ''')
 once('''    version: "esp32.hx711"
   on_boot:
