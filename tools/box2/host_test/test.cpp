@@ -95,6 +95,14 @@ static void test_stats_json() {
     assert(n.at("waste_g") == "146" && n.at("litter_kg") == "3.276" && n.at("litter_full_kg") == "4.400");
     assert(n.at("visits_since_clean") == "2");
     assert(n.at("deep_clean_due") == "1798000065" && n.at("deep_clean_days") == "30");
+    x.cat_name[0] = "Lucy", x.cat_kg[0] = 5.447f, x.cat_name[1] = "Osiris", x.cat_kg[1] = 0;
+    x.set_id = "1f2e3d4c", x.set_result = "applied";
+    box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
+    n = parse_flat_json(js);
+    assert(n.at("cat1") == "\"Lucy\"" && n.at("cat1_kg") == "5.45");
+    assert(n.at("cat2") == "\"Osiris\"" && n.at("cat2_kg") == "null");
+    assert(n.at("set_id") == "\"1f2e3d4c\"" && n.at("set_result") == "\"applied\"");
+    assert(n.at("clean_id") == "null" && n.at("clean_result") == "null");
     // A full weight nobody has set is 0, which is not a box that holds nothing.
     x.litter_full_kg = 0;
     box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
@@ -140,11 +148,15 @@ static void test_stats_json() {
   c.ota_send = "ffffffff";
   c.ota_result = "went_back";
   c.ota_reason = "download";
+  c.cat_name[0] = c.cat_name[1] = "0123456789012345678901234567890";
+  c.cat_kg[0] = c.cat_kg[1] = FLT_MAX;
+  c.set_id = c.clean_id = "ffffffff";
+  c.set_result = c.clean_result = "applied";
   box2::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
   m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
-  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 44);
+  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 52);
   printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
   // A buffer too small cuts fields, but never writes past its end.
   char small[64 + 16];

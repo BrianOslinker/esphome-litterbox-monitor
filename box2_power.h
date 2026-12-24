@@ -1009,6 +1009,14 @@ struct CheckIn {
   float visits = NAN;           // since the last clean
   uint32_t deep_clean_due = 0;  // Unix seconds; 0 = no deep clean seen yet
   float deep_clean_days = NAN;  // Litter Change Interval
+  // The cats by name, and what the box takes them to weigh; 0 = not set.
+  const char *cat_name[2] = {nullptr, nullptr};
+  float cat_kg[2] = {NAN, NAN};
+  // The last orders from the app and what came of them (box2_remote.h).
+  const char *set_id = nullptr;
+  const char *set_result = nullptr;
+  const char *clean_id = nullptr;
+  const char *clean_result = nullptr;
 };
 
 /** This build's id: the first 8 hex characters of its ELF's SHA-256. */
@@ -1169,6 +1177,14 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "visits_since_clean", c.visits, 0);
   jnum(p, end, "deep_clean_due", c.deep_clean_due ? static_cast<double>(c.deep_clean_due) : NAN, 0);
   jnum(p, end, "deep_clean_days", c.deep_clean_days, 0);
+  jstr(p, end, "cat1", c.cat_name[0]);
+  jnum(p, end, "cat1_kg", c.cat_kg[0] > 0 ? c.cat_kg[0] : NAN, 2);
+  jstr(p, end, "cat2", c.cat_name[1]);
+  jnum(p, end, "cat2_kg", c.cat_kg[1] > 0 ? c.cat_kg[1] : NAN, 2);
+  jstr(p, end, "set_id", c.set_id);
+  jstr(p, end, "set_result", c.set_result);
+  jstr(p, end, "clean_id", c.clean_id);
+  jstr(p, end, "clean_result", c.clean_result);
 #if BOX2_ULP
   jstr(p, end, "checker", s.ulp.failed >= ulp::GIVE_UP_AFTER ? "main" : "ulp");
   jnum(p, end, "ulp_traps", s.ulp.traps, 0);
