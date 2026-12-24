@@ -2579,6 +2579,9 @@ script:
                 set.sps80 = id(check_80sps).state;
                 set.warmup_correction = id(warmup_correction).state;
                 for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
+                // Again: an order from the app may have sent a check-in meanwhile,
+                // and the app takes a box that checks in for awake.
+                if (id(mqtt_client).is_connected()) id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
                 box2::before_sleep(set, id(sleep_from_g));
                 App.run_safe_shutdown_hooks();
                 // Say goodbye to the broker, or it takes the box for lost after
