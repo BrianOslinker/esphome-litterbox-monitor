@@ -67,13 +67,18 @@ static void test_stats_json() {
   c.pending = 0;
   box2::build_info(c);
   static char js[box2::STATS_LEN];
-  box2::stats_json(js, sizeof js, NAN, NAN, -60, c);
+  box2::stats_json(js, sizeof js, NAN, NAN, NAN, -60, c);
   auto m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("kind") == "\"litterbox\"" && m.at("at") == "null" && m.at("heartbeat_s") == "3600");
   assert(m.at("pending") == "0" && m.at("project") == "\"litterbox-2\"" && m.at("chip") == "9");
   assert(m.at("slot") == "2031616" && m.at("fw") == "\"7be20312\"");
   assert(m.at("ota_send") == "null" && m.at("ota_result") == "null" && m.at("ota_reason") == "null");
+  // The battery: the gauge's steps are 0.004 % and 0.2 %/h, below zero is draining.
+  for (const char *key : {"battery_v", "battery_pct", "battery_rate"}) assert(m.at(key) == "null");
+  box2::stats_json(js, sizeof js, 4.0587f, 83.7891f, -0.208f, -60, c);
+  m = parse_flat_json(js);
+  assert(m.at("battery_v") == "4.059" && m.at("battery_pct") == "83.79" && m.at("battery_rate") == "-0.2");
   // What Pet Assistant shows on the box's card: unknown until there is something to say.
   for (const char *key : {"waste_g", "litter_kg", "litter_full_kg", "visits_since_clean", "deep_clean_due", "deep_clean_days"})
     assert(m.at(key) == "null");
@@ -85,14 +90,14 @@ static void test_stats_json() {
     x.visits = 2;
     x.deep_clean_due = 1798000065u;
     x.deep_clean_days = 30;
-    box2::stats_json(js, sizeof js, 3.9f, 80, -60, x);
+    box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
     auto n = parse_flat_json(js);
     assert(n.at("waste_g") == "146" && n.at("litter_kg") == "3.276" && n.at("litter_full_kg") == "4.400");
     assert(n.at("visits_since_clean") == "2");
     assert(n.at("deep_clean_due") == "1798000065" && n.at("deep_clean_days") == "30");
     // A full weight nobody has set is 0, which is not a box that holds nothing.
     x.litter_full_kg = 0;
-    box2::stats_json(js, sizeof js, 3.9f, 80, -60, x);
+    box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
     assert(parse_flat_json(js).at("litter_full_kg") == "null");
   }
   // Integers print exactly, whatever their size: a float holds Unix time only
@@ -102,7 +107,7 @@ static void test_stats_json() {
     x.at = at;
     x.heartbeat_s = x.chip = x.slot = 16777217u;  // the first integer a float can't hold
     x.pending = 16777217;
-    box2::stats_json(js, sizeof js, 3.9f, 80, -60, x);
+    box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
     auto n = parse_flat_json(js);
     assert(n.at("at") == std::to_string(at));
     assert(n.at("heartbeat_s") == "16777217" && n.at("pending") == "16777217");
@@ -135,16 +140,16 @@ static void test_stats_json() {
   c.ota_send = "ffffffff";
   c.ota_result = "went_back";
   c.ota_reason = "download";
-  box2::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
+  box2::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
   m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
-  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 43);
+  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 44);
   printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
   // A buffer too small cuts fields, but never writes past its end.
   char small[64 + 16];
   memset(small, 0x5A, sizeof small);
-  box2::stats_json(small, 64, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
+  box2::stats_json(small, 64, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
   for (int i = 64; i < 80; i++) assert(small[i] == 0x5A);
   assert(strlen(small) < 64);
   box2::state() = saved;

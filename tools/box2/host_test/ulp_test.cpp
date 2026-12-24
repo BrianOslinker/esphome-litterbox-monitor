@@ -846,7 +846,7 @@ static void test_report() {
   c.pending = INT32_MIN;
   c.at = c.heartbeat_s = c.chip = c.slot = UINT32_MAX;
   static char js[box2::STATS_LEN];
-  box2::stats_json(js, sizeof js, 3.9f, 80, -60, c);
+  box2::stats_json(js, sizeof js, 3.9f, 80, 0, -60, c);
   assert(strstr(js, "\"checker\":\"ulp\",\"ulp_traps\":0,\"ulp_silent\":0,\"ulp_wrong\":0}") && strstr(js, "\"boot_avg_ms\":150."));
   const float F = -3.4e38f;
   s.base_g = s.warm_g = s.cold_off_g = box2::boot().wake_reading_g = s.set.wake_g = F;
@@ -858,7 +858,7 @@ static void test_report() {
   c.waste_g = c.litter_kg = c.visits = c.deep_clean_days = F;
   c.litter_full_kg = -F;
   c.deep_clean_due = UINT32_MAX;
-  box2::stats_json(js, sizeof js, F, F, F, c);
+  box2::stats_json(js, sizeof js, F, F, F, F, c);
   printf("longest stats: %zu of %zu bytes\n", strlen(js), sizeof js);
   assert(js[strlen(js) - 1] == '}' && strstr(js, "ulp_wrong") && strlen(js) < sizeof js - 1);
 }
