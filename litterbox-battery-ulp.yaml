@@ -1,0 +1,30 @@
+# The battery box with the idle check on the ULP: litterbox-battery.yaml, which stays as it is,
+# plus the ULP program. EXPERIMENTAL, never run on hardware. The main CPU sleeps
+# through the checks and wakes for a change, a new scale fault, the check-in and
+# the BOOT button. See battery_ulp.h.
+#
+# Same node and build folder as litterbox-battery.yaml: whichever was compiled last is
+# what `upload` sends.
+#
+# Compiling this makes ESPHome download the RISC-V compiler the first time
+# (about 390 MB, riscv32-esp-elf from Espressif's GitHub releases).
+
+packages:
+  battery: !include litterbox-battery.yaml
+
+esphome:
+  includes:
+    - battery_ulp_logic.h
+    - battery_ulp.h
+
+esp32_ulp:
+  sources:
+    - ulp/battery_ulp.c
+    - battery_ulp_logic.h
+  # battery_ulp.h loads and starts the program before each sleep, and sets the
+  # period to Check Interval. This component only builds it.
+  run_on_boot: false
+  wakeup_from_sleep: false
+  wakeup_period: 2s
+  # Of the 8 KB of RTC slow memory. battery::State and the rest get what is left.
+  reserve_memory: 4096

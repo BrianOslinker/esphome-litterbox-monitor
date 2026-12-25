@@ -16,7 +16,7 @@ static const char *const TAG = "quad_hx711";
 static const uint32_t MISSING_MS = 1000;
 
 void QuadHX711Sensor::setup() {
-  // PD_SCK low: powered up. On box 2 the wake check has usually done this
+  // PD_SCK low: powered up. On the battery box the wake check has usually done this
   // already, and the chips must not be power-cycled again here.
   quadhx::configure(this->pins_, false);
 }
