@@ -70,7 +70,8 @@ logic as the mains box, sends the record over MQTT and goes back to sleep.
 
 Known problems:
 
-- The level sinks by 20 to 30 g while it sleeps, and I don't know why yet. Don't trust its waste weights.
+- The level sinks by 20 to 40 g while it sleeps, and I don't know why yet. Once that was recorded as a scoop with nobody there, so
+  don't trust its waste weights or its scoops.
 - Undoing a bad update has never been tried on the real box.
 - Settings from the app are installed on it since 25 December 2026, but none has been sent to it yet.
 - It does nothing special when the battery runs low.
