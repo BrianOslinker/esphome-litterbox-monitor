@@ -7,8 +7,6 @@ Two versions, for you to read or take from:
 | [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box, updated 24 December 2026 |
 | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. **It has not passed its bench test** |
 
-**You're welcome to use any of my changes here, however you like.** No credit needed.
-
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
 and, on `share/battery`, `litterbox-2.yaml`: cats, pins, time zone. Leave those out.
 
