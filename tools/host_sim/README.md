@@ -10,5 +10,5 @@ HX711 and a virtual clock: minutes of box time take well under a second.
   they are not tested here.
 - `stub/sim.h` describes the scenario file. `test_sim.py` has the scenarios.
 - Readings are made up (a level plus white noise), so this tests the scripts, not how well a cat or a pee is recognised. Use
-  `tools/replay_check.py` in the notes repo for that.
+  a script of mine for that, which isn't in this repo.
 - The build lands in `.esphome/host_sim/`, which git ignores.
