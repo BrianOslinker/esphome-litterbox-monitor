@@ -13,7 +13,7 @@
 # reading). Then this firmware runs exactly as box 1 does (10 SPS, the same
 # state machine, journal and visit record), with Wi-Fi and MQTT instead of
 # the native API, and sleeps again once the event is closed and the scale is
-# back near its tare. See ~/smart-litterbox/docs/BATTERY-FIRMWARE.md.
+# back near its tare.
 #
 # Wake modes: a power-on, reset or BOOT-button press stays up for
 # Maintenance Time (web page, calibration, OTA, USB flashing); a heartbeat
