@@ -1,0 +1,1296 @@
+### header
+# =============================================================================
+# Battery box: litterbox scale (Seeed XIAO ESP32-S3, four HX711s - one per
+# corner cell - on one PD_SCK, MAX17048).
+#
+# GENERATED from litterbox-monitor.yaml by tools/battery/make_litterbox_battery.py.
+# Edit tools/battery/litterbox-battery.blocks.yaml (the battery box's parts) or the mains box's file,
+# then regenerate; the mains box's visit logic then carries over unchanged.
+#
+# How it runs: deep sleep, waking every Check Interval. battery_power.h reads
+# the scale once at 80 SPS before anything else starts and goes straight back
+# to sleep unless the weight moved by Wake Threshold (confirmed by a second
+# reading). Then this firmware runs exactly as the mains box does (10 SPS, the same
+# state machine, journal and visit record), with Wi-Fi and MQTT instead of
+# the native API, and sleeps again once the event is closed and the scale is
+# back near its tare. See ~/smart-litterbox/docs/BATTERY-FIRMWARE.md.
+#
+# Wake modes: a power-on, reset or BOOT-button press stays up for
+# Maintenance Time (web page, calibration, OTA, USB flashing); a heartbeat
+# every Heartbeat Interval reports over MQTT; Warm-up Trace (bench) measures
+# how the scale drifts after power-up.
+# =============================================================================
+
+### substitutions
+  # Root of the MQTT topics this device publishes under. Battery box: its own root
+  # beside the mains box's cathealth/litterbox. The visit record (same format as the
+  # mains box's), status (online / asleep / offline) and stats (wake figures) go over
+  # MQTT; the battery box has no native API.
+  mqtt_topic: "cathealth/litterbox2"
+
+  ## Battery box (deep-sleep polling)
+
+  # XIAO ESP32-S3 GPIO numbers, from the wiring schematic. All RTC-capable,
+  # so the later ULP firmware (design C) can use the same wiring. RATE: high
+  # = 80 SPS for the wake check, low = 10 SPS (the mains box's rate) while awake;
+  # "-1" if RATE isn't wired (every check then waits ~400 ms at 10 SPS).
+  # Four HX711s, one per corner cell. Cells, seen from the front of the box, as
+  # it was built (left and right are the other way round in the first wiring
+  # schematic): 1 front right, 2 front left, 3 back right, 4 back left. Each
+  # Cell Trim belongs to its pin: swap pins and the trims must move too.
+  # components/cal_page/index.html has the same places. PD_SCK and RATE
+  # are shared: one wire to all four chips each.
+  hx711_dout1_pin: "1"  # D0, cell 1
+  hx711_dout2_pin: "9"  # D10, cell 2 (not D2: GPIO3 is a strapping pin)
+  hx711_dout3_pin: "7"  # D8, cell 3
+  hx711_dout4_pin: "8"  # D9, cell 4
+  hx711_sck_pin: "2"    # D1, held high through sleep = HX711s and bridges off
+  hx711_rate_pin: "4"   # D3, via 1 kΩ, to all four RATE pins
+  wake_button_pin: "0"  # BOOT button: press while asleep for maintenance
+  i2c_sda_pin: "5"      # D4, MAX17048
+  i2c_scl_pin: "6"      # D5
+
+  # First values of the settings on the web page; they live in flash after.
+  # None of 163 recorded pees and poops was missed at any rest from 1 to 5 s;
+  # 5 s would use about half the power of 2 s (an estimate).
+  check_interval_s: "2"
+  wake_threshold_g: "100"
+  heartbeat_min: "60"
+  maintenance_min: "10"
+  # The app's "stay awake" lasts at most this long, if nobody ends it: battery guard.
+  maintenance_hold_max_min: "60"
+  # Hands at work this long with the lid off, the lid back on and the box no
+  # heavier: a scoop, however little it took out. This box's level sinks and
+  # creeps by up to 30 g, which can hide a clump (24 Dec: 33 g out read as 9).
+  # The quickest of 38 recorded scoops took 17 s; those over 20 g need none.
+  dig_time: "20" # seconds
+  # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
+  # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
+  # (not counted in the figures).
+  bench_log_every: "0"
+
+  # Back to sleep only once the event is closed and the scale has read within
+  # this of its tare for 5 s. Not "still for 10 s": cats lie still. Further off
+  # than this, see battery::Rest (battery_power.h).
+  idle_near_tare_g: "50"
+  # A wake that woke for a change stays up at most this long (battery guard).
+  # Open visits too: something left on the scale can look like one.
+  max_awake_min: "30"
+  # Visit records or stats still to send: keep Wi-Fi up this long at most,
+  # from boot or from the last visit's end if later.
+  ship_grace_s: "60"
+  # A visit counts as sent once the broker echoes a token sent after it.
+  echo_timeout_s: "15"
+  # An update is decided on a battery reading no older than this.
+  battery_fresh_s: "60"
+  # Warm-up Trace: idle checks for this long first, then log this long. The mains box's
+  # offset once grew for 40 min after power-down. Check-ins wait meanwhile.
+  warmup_trace_wait_min: "50"
+  warmup_trace_s: "120"
+  # Corner calibration: readings averaged per Corner Snapshot (5 s at 10 SPS).
+  snapshot_samples: "50"
+
+### globals
+  ## Battery box
+  # battery_sleep: what it decided on. The absolute level (g), and whether a visit was open.
+  - id: sleep_from_g
+    type: float
+    initial_value: "NAN"
+  - id: sleep_visit_open
+    type: bool
+    initial_value: "false"
+  # The retained cmd/maintenance topic says "on": stay up.
+  - id: maintenance_hold
+    type: bool
+    initial_value: "false"
+  # millis() when that "on" was first obeyed.
+  - id: maintenance_hold_ms
+    type: uint32_t
+    initial_value: "0"
+  # It lasted maintenance_hold_max_min: not obeyed again until an "off". Saved,
+  # as the topic still says "on" at the next wake.
+  - id: maintenance_hold_spent
+    type: bool
+    restore_value: True
+    initial_value: "false"
+  # The last event ended with the lid off: where the box would stand with it on,
+  # in g. NAN = the lid is on. Saved, as the box tracker starts over after a sleep.
+  - id: lid_off_level
+    type: float
+    restore_value: True
+    initial_value: "NAN"
+  # The scale was zeroed with something heavy on it that may be a cat.
+  - id: load_tared
+    type: bool
+    restore_value: True
+    initial_value: "false"
+  # The last orders from Pet Assistant that this box has dealt with, and what
+  # came of them (battery_remote.h). Saved: the broker sends them at every wake.
+  - id: set_order_id
+    type: uint32_t
+    restore_value: True
+    initial_value: "0"
+  - id: set_order_result
+    type: uint8_t
+    restore_value: True
+    initial_value: "0"
+  - id: clean_order_id
+    type: uint32_t
+    restore_value: True
+    initial_value: "0"
+  - id: clean_order_result
+    type: uint8_t
+    restore_value: True
+    initial_value: "0"
+  # millis() when maintenance (re)started; Maintenance Time counts from it.
+  - id: maint_start_ms
+    type: uint32_t
+    initial_value: "0"
+  # The stats for this wake reached the broker.
+  - id: stats_sent
+    type: bool
+    initial_value: "false"
+  # millis() when they last did.
+  - id: stats_sent_ms
+    type: uint32_t
+    initial_value: "0"
+  # millis() when the battery was last read.
+  - id: battery_read_ms
+    type: uint32_t
+    initial_value: "0"
+
+  # Debug Mode: minutes it has been on. Saved, so restarts don't extend it.
+  - id: debug_minutes
+    type: int
+    restore_value: True
+    initial_value: "0"
+
+### on_boot
+    version: "esp32s3.quadhx711.battery"
+  on_boot:
+    # Battery box: before anything else is set up. A new firmware starts its trial
+    # here (components/battery_ota). An idle check goes straight back to sleep
+    # from in here; otherwise this boot carries on in the mode it picked
+    # (visit, heartbeat, maintenance, warm-up trace).
+    - priority: 1000
+      then:
+        - lambda: !lambda |-
+            // Is this a new firmware on trial? Then no idle check, no sleep.
+            id(battery_firmware).start();
+            battery::Pins pins{{${hx711_dout1_pin}, ${hx711_dout2_pin}, ${hx711_dout3_pin}, ${hx711_dout4_pin}},
+                            ${hx711_sck_pin}, ${hx711_rate_pin}, ${wake_button_pin}};
+            battery::Mode m = battery::early_check(pins);
+            // Awake: the visit logic reads at the mains box's 10 SPS.
+            if (battery::boot().rate != GPIO_NUM_NC) gpio_set_level(battery::boot().rate, 0);
+            ESP_LOGI("battery", "Awake for %s (wake cause %d, %.1f ms from timer to app)", battery::mode_str(m),
+                     (int) battery::boot().cause, battery::boot().wake_us / 1000.0f);
+    - priority: -100
+      then:
+
+### visit_publish
+          battery::echo_sender() = [](const char *token) {
+            return id(mqtt_client).publish("${mqtt_topic}/cmd/echo", token, strlen(token), 1, false);
+          };
+          // Battery box: the client taking the bytes isn't enough, as the box sleeps
+          // soon after. Wait (on the store's task) for the broker to have the
+          // visit; without that it stays in the journal and goes out again,
+          // and the app drops repeats by record id.
+          get_visit_store().setup("visits", [](const char *data, size_t len) {
+            uint32_t link = battery::mqtt_link().id();
+            return link != 0 && id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true) &&
+                   battery::broker_confirms(${echo_timeout_s} * 1000, link);
+          });
+### hardware
+      # Battery box: what this wake is for.
+      - script.execute: battery_after_boot
+
+# The four-cell HX711 reader (components/quad_hx711), shared with the mains box later.
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [quad_hx711, cal_page, battery_ota]
+
+# Seeed XIAO ESP32-S3: 8 MB flash. PSRAM is left off: its start-up test would
+# run on every wake, and the visit fits in RAM as on the mains box.
+esp32:
+  board: seeed_xiao_esp32s3
+  variant: ESP32S3
+  flash_size: 8MB
+  framework:
+    type: esp-idf
+    advanced:
+      # ESPHome's own undo needs safe mode, which can't run here (see below);
+      # battery_ota turns the bootloader's undo on and decides instead.
+      enable_ota_rollback: false
+    sdkconfig_options:
+      # Every check is a full boot: keep it short. The app image is still
+      # verified on power-on and after an update, not on each deep-sleep wake.
+      CONFIG_BOOTLOADER_SKIP_VALIDATE_IN_DEEP_SLEEP: y
+      # No ROM / bootloader banner per wake (a few hundred bytes of serial).
+      CONFIG_BOOT_ROM_LOG_ALWAYS_OFF: y
+      CONFIG_BOOTLOADER_LOG_LEVEL_NONE: y
+  # Visit journal 1 MB (all visit_store.h indexes); see partitions-battery.csv.
+  partitions: partitions-battery.csv
+
+logger:
+  level: DEBUG
+  # The XIAO's USB-C port. It drops off the computer at every deep sleep:
+  # read it with tools/battery/serial_log.py, which reconnects.
+  hardware_uart: USB_SERIAL_JTAG
+  logs:
+    # It logs the address of a failed download, which holds a secret code.
+    # battery_ota says what went wrong instead.
+    http_request: NONE
+
+# The battery box reboots every few seconds by design, which the boot-loop counter
+# would take for a crash loop within a minute. Recovery: the BOOT button
+# (maintenance mode), or hold BOOT while plugging in USB (download mode).
+# Undoing a bad update, which ESPHome leaves to safe mode, is battery_ota's job.
+safe_mode:
+  disabled: true
+
+# Fetches firmware updates from Pet Assistant, for battery_ota (see the end).
+http_request:
+  # Per wait: the connection, the answer. Looking up a .local name takes up to
+  # 7 s on its own if nobody answers, another name up to 21 s.
+  timeout: 5s
+  watchdog_timeout: 40s
+  # The box downloads from Pet Assistant's address and nowhere else.
+  follow_redirects: false
+  buffer_size_rx: 2048
+
+# MAX17048 fuel gauge. Unpowered until the battery is connected: it then only
+# logs a warning.
+i2c:
+  sda: GPIO${i2c_sda_pin}
+  scl: GPIO${i2c_scl_pin}
+  scan: false
+
+### mqtt_connect
+  on_connect:
+    # The subscriptions are out by now, the echo's among them, so the visit
+    # store may publish: the broker takes them in that order.
+    - lambda: |-
+        battery::mqtt_link().up();
+        // One still on the broker comes again now; one that was withdrawn doesn't.
+        battery::waiting_scoop() = {};
+        get_visit_store().kick();
+    # Battery box: what the checks have been doing, and why it is awake.
+    - script.execute: battery_publish_stats
+    # Is Pet Assistant holding an update?
+    - lambda: 'id(battery_firmware).connected();'
+  on_disconnect:
+    - lambda: 'battery::mqtt_link().down();'
+  on_message:
+    # Our own token back: what was published before it has arrived. Listed
+    # first, so it is subscribed first.
+    - topic: ${mqtt_topic}/cmd/echo
+      qos: 1
+      then:
+        - lambda: |-
+            battery::echo().heard(x.c_str(), x.size());
+            id(battery_firmware).heard(x.c_str(), x.size());
+    # Retained "on": every wake that reaches the broker stays up for
+    # maintenance (OTA, the web page) until it is set back to "off".
+    - topic: ${mqtt_topic}/cmd/maintenance
+      then:
+        - lambda: |-
+            const bool on = x == "on" || x == "ON" || x == "1";
+            if (!on) id(maintenance_hold_spent) = false;
+            if (on && id(maintenance_hold_spent)) {
+              ESP_LOGI("battery", "Not staying awake: it already did for as long as it may");
+              return;
+            }
+            if (on && !id(maintenance_hold)) id(maintenance_hold_ms) = millis();
+            id(maintenance_hold) = on;
+            if (on) id(battery_enter_maintenance).execute();
+    # Retained: the update Pet Assistant is holding for this box. Not logged,
+    # as it holds the download's secret code.
+    - topic: ${mqtt_topic}/cmd/firmware
+      qos: 1
+      then:
+        - lambda: 'id(battery_firmware).notice(x.c_str(), x.size());'
+    # Retained: new values for the settings, and a clean the box did not notice.
+    # See battery_remote.h.
+    - topic: ${mqtt_topic}/cmd/settings
+      qos: 1
+      then:
+        - script.execute:
+            id: battery_take_settings
+            payload: !lambda 'return x;'
+    - topic: ${mqtt_topic}/cmd/clean
+      qos: 1
+      then:
+        - script.execute:
+            id: battery_take_clean
+            payload: !lambda 'return x;'
+
+### wifi
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  # Battery box: off until the boot knows it needs it (an idle check never does).
+  enable_on_boot: false
+  # Straight to the configured network, no scan first.
+  fast_connect: true
+  # No Wi-Fi is no reason to restart: that would lose the wake figures and the
+  # learned offset, and start maintenance again. Every full wake tries anew.
+  reboot_timeout: 0s
+  ap:
+    ssid: "Battery Litter Box Hotspot"
+    password: !secret litterbox_ap_password
+    # Away from home Wi-Fi (the bench): the hotspot comes up this soon.
+    ap_timeout: 20s
+
+### time
+  # Battery box: no Home Assistant API. SNTP sets the clock whenever Wi-Fi is up,
+  # and ESP-IDF keeps it running through deep sleep, so a visit is dated even
+  # on a wake that never reaches Wi-Fi.
+  - platform: sntp
+    timezone: ${timezone}
+    id: sntp_time
+
+### sensor
+# Battery box
+  - platform: max17048
+    id: fuel_gauge
+    # Read by read_battery: once per full wake, and again when the reading
+    # is needed later on. Not on a timer.
+    update_interval: never
+    battery_voltage:
+      id: battery_voltage
+      name: "Battery Voltage"
+    battery_level:
+      id: battery_level
+      name: "Battery Level"
+    # Its own estimate of the charge rate, %/h; above zero is charging.
+    rate:
+      id: battery_rate
+      name: "Battery Charge Rate"
+
+### text_sensor
+  # Battery box: why it is awake, and the wake-check figures (bench).
+  - platform: template
+    id: wake_mode
+    name: "Wake Mode"
+    icon: "mdi:sleep-off"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: check_report
+    name: "Check Report"
+    icon: "mdi:timer-outline"
+    entity_category: diagnostic
+    update_interval: never
+  # Corner calibration: the last snapshot (QUADCAL line) for
+  # tools/quad_cal_fit.py. It is in the log too.
+  - platform: template
+    id: corner_snapshot
+    name: "Corner Snapshot"
+    icon: "mdi:scale-balance"
+    entity_category: diagnostic
+    update_interval: never
+  - platform: template
+    id: warmup_report
+    name: "Warm-up Report"
+    icon: "mdi:thermometer-lines"
+    entity_category: diagnostic
+    update_interval: never
+
+  # Why it is awake, or that it would sleep but for Debug Mode.
+  - platform: template
+    id: sleep_status
+    name: "Sleep Status"
+    icon: "mdi:sleep"
+    entity_category: diagnostic
+    update_interval: never
+
+### number
+  # Battery box settings. They take effect the next time it goes to sleep.
+  - platform: template
+    name: "Check Interval"
+    id: check_interval
+    icon: mdi:timer-sync
+    unit_of_measurement: s
+    entity_category: config
+    optimistic: true
+    min_value: 1
+    max_value: 30
+    step: 1
+    mode: box
+    initial_value: "${check_interval_s}"
+    restore_value: True
+  - platform: template
+    name: "Wake Threshold"
+    id: wake_threshold
+    icon: mdi:scale
+    unit_of_measurement: g
+    entity_category: config
+    optimistic: true
+    min_value: 30
+    max_value: 1000
+    step: 5
+    mode: box
+    initial_value: "${wake_threshold_g}"
+    restore_value: True
+  - platform: template
+    name: "Heartbeat Interval"
+    id: heartbeat_interval
+    icon: mdi:heart-pulse
+    unit_of_measurement: min
+    entity_category: config
+    optimistic: true
+    min_value: 5
+    max_value: 720
+    step: 5
+    mode: box
+    initial_value: "${heartbeat_min}"
+    restore_value: True
+  - platform: template
+    name: "Maintenance Time"
+    id: maintenance_minutes
+    icon: mdi:wrench-clock
+    unit_of_measurement: min
+    entity_category: config
+    optimistic: true
+    min_value: 1
+    max_value: 120
+    step: 1
+    mode: box
+    initial_value: "${maintenance_min}"
+    restore_value: True
+  - platform: template
+    name: "Bench Log Every"
+    id: bench_log_every_n
+    icon: mdi:console
+    unit_of_measurement: checks
+    entity_category: config
+    optimistic: true
+    min_value: 0
+    max_value: 100
+    step: 1
+    mode: box
+    initial_value: "${bench_log_every}"
+    restore_value: True
+  # Corner cells: multipliers from tools/quad_cal_fit.py. Calibrate Scale
+  # again (empty, then a known weight) after changing them.
+  - platform: template
+    name: "Cell 1 Trim"
+    disabled_by_default: true
+    id: cell1_trim
+    icon: mdi:tune-variant
+    entity_category: config
+    optimistic: true
+    min_value: -3
+    max_value: 3
+    step: 0.0001
+    mode: box
+    initial_value: "1"
+    restore_value: True
+    on_value:
+      - lambda: 'id(hx711_analog_value).set_trim(0, x);'
+  - platform: template
+    name: "Cell 2 Trim"
+    disabled_by_default: true
+    id: cell2_trim
+    icon: mdi:tune-variant
+    entity_category: config
+    optimistic: true
+    min_value: -3
+    max_value: 3
+    step: 0.0001
+    mode: box
+    initial_value: "1"
+    restore_value: True
+    on_value:
+      - lambda: 'id(hx711_analog_value).set_trim(1, x);'
+  - platform: template
+    name: "Cell 3 Trim"
+    disabled_by_default: true
+    id: cell3_trim
+    icon: mdi:tune-variant
+    entity_category: config
+    optimistic: true
+    min_value: -3
+    max_value: 3
+    step: 0.0001
+    mode: box
+    initial_value: "1"
+    restore_value: True
+    on_value:
+      - lambda: 'id(hx711_analog_value).set_trim(2, x);'
+  - platform: template
+    name: "Cell 4 Trim"
+    disabled_by_default: true
+    id: cell4_trim
+    icon: mdi:tune-variant
+    entity_category: config
+    optimistic: true
+    min_value: -3
+    max_value: 3
+    step: 0.0001
+    mode: box
+    initial_value: "1"
+    restore_value: True
+    on_value:
+      - lambda: 'id(hx711_analog_value).set_trim(3, x);'
+  # Corner calibration: what is on the scale for the next Corner Snapshot
+  # (0 = empty, for the baseline).
+  - platform: template
+    name: "Snapshot Weight"
+    id: snapshot_weight
+    icon: mdi:weight-gram
+    unit_of_measurement: g
+    entity_category: config
+    optimistic: true
+    min_value: 0
+    max_value: 20000
+    step: 0.1
+    mode: box
+    initial_value: "0"
+    restore_value: True
+  # The mains box sets these through its API action set_cat_weight; the battery box has no API.
+  # Visits refine them afterwards, as on the mains box. 0 clears a cat.
+  - platform: template
+    name: "${cats[0]} Known Weight"
+    icon: "mdi:scale-bathroom"
+    unit_of_measurement: kg
+    entity_category: config
+    min_value: 0
+    max_value: 20
+    step: 0.01
+    mode: box
+    update_interval: 5s
+    lambda: 'return id(cat_weights)[0];'
+    set_action:
+      - lambda: 'id(cat_weights)[0] = x;'
+  - platform: template
+    name: "${cats[1]} Known Weight"
+    icon: "mdi:scale-bathroom"
+    unit_of_measurement: kg
+    entity_category: config
+    min_value: 0
+    max_value: 20
+    step: 0.01
+    mode: box
+    update_interval: 5s
+    lambda: 'return id(cat_weights)[1];'
+    set_action:
+      - lambda: 'id(cat_weights)[1] = x;'
+
+### button
+  # Battery box
+  - platform: template
+    name: "Sleep Now"
+    icon: mdi:sleep
+    entity_category: config
+    on_press:
+      - switch.turn_off: debug_mode
+      - script.execute:
+          id: battery_sleep
+          reason: "Sleep Now"
+  - platform: template
+    name: "Stay Awake"
+    icon: mdi:sleep-off
+    entity_category: config
+    on_press:
+      - script.execute: battery_enter_maintenance
+  # Bench: warmup_trace_wait_min of idle checks, then a wake that logs how the
+  # reading settles after power-up. Leave the box untouched throughout.
+  - platform: template
+    name: "Warm-up Trace"
+    icon: mdi:thermometer-lines
+    entity_category: config
+    on_press:
+      - switch.turn_off: debug_mode
+      - lambda: |-
+          battery::state().since_warm_ms = 0;
+          battery::state().trace_after_ms = ${warmup_trace_wait_min} * 60000UL;
+          ESP_LOGI("battery", "Warm-up trace in %d min", ${warmup_trace_wait_min});
+      - script.execute:
+          id: battery_sleep
+          reason: "warm-up trace"
+  # Corner calibration: average each cell over a few seconds with Snapshot
+  # Weight on the scale. Keep hands off and the box still while it runs.
+  - platform: template
+    name: "Corner Snapshot"
+    icon: mdi:camera-timer
+    entity_category: config
+    on_press:
+      - lambda: |-
+          id(hx711_analog_value).start_snapshot(${snapshot_samples}, id(snapshot_weight).state);
+          id(corner_snapshot).publish_state("running...");
+  - platform: template
+    name: "Clear Check Stats"
+    icon: mdi:delete-sweep
+    entity_category: diagnostic
+    on_press:
+      - lambda: |-
+          battery::clear_stats();
+          id(check_report).publish_state("cleared");
+
+### interval
+  # Battery box: back to sleep once there is nothing left to stay awake for.
+  - interval: 1s
+    then:
+      - lambda: !lambda |-
+          using battery::Mode;
+          Mode mode = battery::boot().mode;
+          uint32_t now = millis();
+          if (battery::trace_gave_up(${warmup_trace_s})) {
+            id(warmup_report).publish_state(battery::trace().report);
+            id(battery_enter_maintenance).execute();
+            return;
+          }
+          float coef = id(calibration_coefficient);
+          bool calibrated = coef != 1.0f && coef != 0.0f && std::isfinite(coef);
+          float tared = id(weight_value).state;
+          // At rest: no event (or held one), no activity, the box tracker up
+          // to date. A cat lying still keeps the event open and the weight up,
+          // so it never counts. Nor does a scale that gives no usable reading
+          // keep the box awake, or a loose wire would empty the battery.
+          bool visit_open = id(event_open) || id(end_held) || id(suppress_visit);
+          static bool judged = false;
+          if (visit_open) judged = true;
+          auto *cells = id(hx711_analog_value);
+          // Silent also covers one value repeated: no event can open on that.
+          bool answers = !std::isnan(tared) && cells->missing_mask() == 0 && !get_scale_watch().silent() &&
+                         battery::in_scale_range((cells->state - id(calibration_tare)) / coef * 1000.0f);
+          float level_g = (id(tare_value) + id(auto_tare_value) + tared) * 1000.0f;
+          bool active = id(activity_detected).state || !get_box_monitor().ready();
+          battery::missed_event().tick(id(activity_detected).state);
+          // A first state is no on_press either: the timeout would close the
+          // event under a cat that keeps moving. on_release starts it again.
+          if (id(vibration_detected).state && id(event_timeout).is_running()) id(event_timeout).stop();
+          float wake_g = id(wake_threshold).state;
+          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          if (calibrated && battery::event_missing(mode, answers, id(activity_detected).state, judged, tared * 1000.0f, wake_g)) {
+            ESP_LOGI("battery", "%+.0f g on the scale since the start: starting a visit", tared * 1000.0f);
+            judged = true;
+            id(battery_begin_missed_event).execute(NAN, false);
+            return;
+          }
+          static battery::RestTimer rest_timer;
+          battery::Rest rest = battery::rest_of({answers, visit_open, active, judged, tared * 1000.0f, level_g,
+                                           battery::boot().est_warm_g, get_box_monitor().absent()}, ${idle_near_tare_g});
+          // `judged`: a silence closes the event after 10 s, and the cat may
+          // still be in there. Give the readings time to come back.
+          bool idle_long = calibrated && rest_timer.lasted(rest, now, visit_open || judged);
+          bool near_empty = calibrated && rest == battery::Rest::EMPTY;
+          bool maintenance_over = !id(maintenance_hold) && !id(calibration_page).in_use() &&
+                                  now - id(maint_start_ms) > id(maintenance_minutes).state * 60000.0f;
+          // Scooped or topped up by less than wakes the box, or while it was
+          // unplugged: judge it now, like any other change, and tare there.
+          // Otherwise the next visit's waste is off by it.
+          if (idle_long && rest == battery::Rest::MOVED) {
+            if (mode == Mode::HEARTBEAT || mode == Mode::VISIT || (mode == Mode::MAINTENANCE && maintenance_over)) {
+              ESP_LOGI("battery", "The scale stands %+.0f g off its tare: judging what changed", tared * 1000.0f);
+              id(battery_begin_missed_event).execute(NAN, false);
+              return;
+            }
+            idle_long = false;
+          }
+          if (battery::hold_over(id(maintenance_hold), now, id(maintenance_hold_ms), ${maintenance_hold_max_min} * 60000UL)) {
+            ESP_LOGW("battery", "Stay awake is over after ${maintenance_hold_max_min} min: nobody ended it");
+            id(maintenance_hold) = false;
+            id(maintenance_hold_spent) = true;
+          }
+          // What the scale reads becomes the new zero, so only once it is still
+          // and whatever changed has been judged.
+          if (idle_long && near_empty && battery::waiting_scoop().what == battery::Clean::SCOOP) {
+            id(battery_take_scoop).execute();
+            return;
+          }
+          const bool lid_on = std::isnan(id(lid_off_level)) && !get_box_monitor().lid_off();
+          // Not the box and its litter: a level that is held low, a cat that
+          // was zeroed with the box, a known weight.
+          const bool in_doubt = id(low_hold_ms) != 0 || id(load_tared) || id(calibration_page).in_use();
+          const float litter_kg = idle_long && near_empty && lid_on && !in_doubt
+                                      ? battery::litter_by_weight(id(hx711_raw_value).state, id(litterbox_weight).state,
+                                                               id(waste_weight).state)
+                                      : NAN;
+          const float right_kg = battery::corrected_litter(id(litter_weight).state, litter_kg);
+          if (!std::isnan(right_kg)) {
+            ESP_LOGI("litter", "Litter Remaining was %.2f kg, by the weight it is %.2f", id(litter_weight).state, right_kg);
+            id(litter_weight).publish_state(right_kg);
+            id(refill_was)[1] = NAN;  // what it was before the last refill no longer counts
+            if (id(stats_sent)) id(battery_publish_stats).execute();
+          }
+          // Not kept by the broker: an old one would be taken for now.
+          static uint32_t live_ms = 0;
+          if (id(maintenance_hold) && id(mqtt_client).is_connected() && now - live_ms >= 2000) {
+            live_ms = now;
+            char live[64];
+            battery::live_json(live, sizeof(live), answers ? level_g / 1000.0f : NAN, litter_kg);
+            id(mqtt_client).publish("${mqtt_topic}/live", live, strlen(live), 0, false);
+          }
+          // Visits and stats sent, or given up on (no Wi-Fi at the bench).
+          bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);
+          static battery::ShipGrace grace;
+          // An event can't end without readings: don't wait for it.
+          bool event_on = (id(event_open) || id(end_held)) && rest != battery::Rest::SILENT;
+          bool grace_over = grace.over(now, event_on, get_visit_store().pending(),
+                                       ${ship_grace_s} * 1000UL);
+          // Kept awake for long (maintenance, a long visit): check in as often
+          // as a sleeping box does, or the app takes it for offline. Connecting
+          // and going to sleep do it anyway, so an ordinary wake never gets here.
+          if (id(mqtt_client).is_connected() &&
+              battery::check_in_due(now, id(stats_sent_ms), battery::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min}))) {
+            id(read_battery).execute();
+            id(battery_publish_stats).execute();
+          }
+          // An update from Pet Assistant: the last thing before going back to sleep.
+          battery::BoxState box{};
+          box.visit_open = visit_open;
+          box.visits_waiting = get_visit_store().pending();
+          // Nor in the middle of a guided calibration: it would lose a reading.
+          box.near_empty = near_empty && !id(calibration_page).in_use();
+          bool may_start = idle_long && sent && !id(battery_sleep).is_running();
+          // In maintenance the reading can be hours old. On an ordinary wake
+          // the one from the start still counts.
+          if (may_start && now - id(battery_read_ms) >= ${battery_fresh_s} * 1000UL &&
+              id(battery_firmware).battery_decides(box))
+            id(read_battery).execute();
+          box.battery_pct = id(battery_level).state;
+          box.battery_v = id(battery_voltage).state;
+          if (id(battery_firmware).collect(box, may_start)) return;
+          bool network_done = (sent && id(battery_firmware).notice_settled()) || grace_over;
+          const char *why = nullptr;
+          switch (mode) {
+            case Mode::VISIT:
+            case Mode::HEARTBEAT:
+              if (!id(maintenance_hold) && idle_long && network_done) why = "idle";
+              else if (now > ${max_awake_min} * 60000UL) why = "awake too long";
+              break;
+            case Mode::MAINTENANCE:
+              if (maintenance_over && idle_long) why = "maintenance time over";
+              break;
+            default:
+              break;
+          }
+          bool debug = id(debug_mode).state;
+          battery::SleepFacts facts{};
+          facts.debug = debug;
+          facts.would_sleep = why;
+          facts.mode = mode;
+          facts.uploading = ota::UpdateLock::any_held();
+          facts.calibrated = calibrated;
+          facts.held = id(maintenance_hold);
+          facts.cal_page = id(calibration_page).in_use();
+          float left_min = id(maintenance_minutes).state - (now - id(maint_start_ms)) / 60000.0f;
+          facts.maint_left_min = left_min > 0.0f ? static_cast<int>(ceilf(left_min)) : 0;
+          facts.rest = rest;
+          facts.rest_long = idle_long;
+          facts.visit_open = visit_open;
+          facts.active = active;
+          facts.off_g = tared * 1000.0f;
+          facts.missing_mask = cells->missing_mask();
+          facts.wifi = wifi::global_wifi_component->is_connected();
+          facts.broker = id(mqtt_client).is_connected();
+          facts.visits_waiting = get_visit_store().pending();
+          facts.network_done = network_done;
+          char line[160];
+          battery::sleep_status(line, sizeof(line), facts);
+          if (id(sleep_status).state != line) id(sleep_status).publish_state(line);
+          battery::StatusFacts page{};
+          page.kg = tared;
+          page.battery_pct = id(battery_level).state;
+          page.battery_v = id(battery_voltage).state;
+          page.rate = id(battery_rate).state;
+          page.battery_age_s = id(battery_read_ms) != 0 ? static_cast<int>((millis() - id(battery_read_ms)) / 1000) : -1;
+          page.left_min = mode == Mode::MAINTENANCE && !debug && !facts.held && !facts.cal_page ? facts.maint_left_min : 0;
+          page.pending = facts.visits_waiting;
+          page.sleep = line;
+          page.why = facts;
+          char status[battery::STATUS_LEN];
+          battery::status_json(status, sizeof(status), page);
+          id(calibration_page).set_status(status);
+          if (why != nullptr && !debug) id(battery_sleep).execute(why);
+  # Debug Mode keeps the radio and the scale on: some four days of battery.
+  # In maintenance the battery is read again too, so one plugged in after the
+  # start shows up within a minute.
+  - interval: 60s
+    then:
+      - if:
+          condition:
+            lambda: 'return id(debug_mode).state || battery::boot().mode == battery::Mode::MAINTENANCE;'
+          then:
+            - script.execute: read_battery
+      - if:
+          condition:
+            switch.is_on: debug_mode
+          then:
+            - lambda: !lambda |-
+                id(debug_minutes) += 1;
+                if (battery::debug_over(id(debug_minutes), id(battery_voltage).state)) {
+                  ESP_LOGW("battery", "Debug mode turns itself off: 12 h are over, or the battery is low");
+                  id(debug_mode).turn_off();
+                }
+
+### script
+  # Battery box: the start of a wake that stays up (after on_boot's own steps).
+  - id: battery_after_boot
+    then:
+      - lambda: !lambda |-
+          using battery::Mode;
+          battery::Boot &b = battery::boot();
+          id(wake_mode).publish_state(battery::mode_str(b.mode));
+          char buf[256];
+          battery::summary(buf, sizeof(buf));
+          id(check_report).publish_state(buf);
+          ESP_LOGI("battery", "%s", buf);
+          battery::log_ring(8);
+          if (b.mode == Mode::VISIT || b.mode == Mode::HEARTBEAT) {
+            // The tare is where the box stood (warm) when it last went to
+            // sleep, moved by any slow drift the idle checks saw since.
+            float cur_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
+            if (!std::isnan(b.est_warm_g) && fabsf(b.est_warm_g - cur_g) < 50.0f) {
+              id(auto_tare_value) += (b.est_warm_g - cur_g) / 1000.0f;
+              ESP_LOGI("battery", "Tare moved %+.1f g by drift seen while asleep", b.est_warm_g - cur_g);
+            }
+          }
+          if (b.mode == Mode::VISIT)
+            ESP_LOGI("battery", "Woke on %.0f g (baseline %.0f g)", b.wake_reading_g, battery::state().base_g);
+      - if:
+          condition:
+            lambda: 'return battery::boot().mode == battery::Mode::VISIT;'
+          then:
+            - script.execute:
+                id: battery_begin_missed_event
+                slept_g: !lambda 'return battery::boot().est_warm_g;'
+                bump: !lambda 'return !battery::boot().step;'
+      - if:
+          condition:
+            lambda: 'return battery::boot().mode == battery::Mode::MAINTENANCE;'
+          then:
+            - script.execute: battery_enter_maintenance
+      # The warm-up trace keeps the radio off: it is measuring the scale.
+      - if:
+          condition:
+            lambda: 'return battery::boot().mode != battery::Mode::WARMUP_TRACE;'
+          then:
+            - wifi.enable:
+      - delay: 1s
+      - script.execute: read_battery
+
+  # Unknown if the gauge doesn't answer: it would keep its last reading.
+  - id: read_battery
+    then:
+      - lambda: !lambda |-
+          id(fuel_gauge).update();
+          id(battery_read_ms) = millis();
+          if (id(fuel_gauge).status_has_warning()) {
+            id(battery_voltage).publish_state(NAN);
+            id(battery_level).publish_state(NAN);
+            id(battery_rate).publish_state(NAN);
+          }
+          ESP_LOGI("battery", "Battery: %.3f V, %.1f %%, %+.1f %%/h", id(battery_voltage).state, id(battery_level).state,
+                   id(battery_rate).state);
+
+  # The scale changed while nobody was watching: asleep, or during an update.
+  # slept_g: where the box stood before that (NAN: at the tare). bump: it woke
+  # the box, by at least the Wake Threshold.
+  - id: battery_begin_missed_event
+    parameters:
+      slept_g: float
+      bump: bool
+    then:
+      - lambda: !lambda |-
+          // The box tracker learns levels from what it sees, and it missed the
+          // change. Show it a few seconds of the level the box stood at, so
+          // the step (a cat, the lid, a scoop) looks to it as it would on the mains box.
+          battery::prime_box(get_box_monitor(), (id(tare_value) + id(auto_tare_value)) * 1000.0f, slept_g);
+          battery::missed_event().open(bump);
+      # Whatever it is, it is an event, even if nothing moves again (a lid set
+      # aside): the inactivity timeout then closes and judges it.
+      - script.execute: begin_event
+
+  # A new firmware has been accepted. One that Pet Assistant sent needs nobody
+  # here, so no maintenance time: back to sleep once the box is idle.
+  - id: battery_after_update
+    then:
+      - if:
+          condition:
+            lambda: |-
+              return id(battery_firmware).from_app() && battery::calibrated(id(calibration_coefficient)) &&
+                     battery::boot().mode == battery::Mode::MAINTENANCE && !id(maintenance_hold);
+          then:
+            - lambda: !lambda |-
+                // A cat that came during the update stood there from the first
+                // reading on, so nothing has seen a change. The tare, kept in
+                // flash, is what the empty box reads.
+                float off_g = id(weight_value).state * 1000.0f;
+                float wake_g = id(wake_threshold).state;
+                if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+                bool missed = !id(event_open) && fabsf(off_g) >= wake_g;
+                battery::boot().mode = missed || id(event_open) ? battery::Mode::VISIT : battery::Mode::HEARTBEAT;
+                id(wake_mode).publish_state(battery::mode_str(battery::boot().mode));
+                ESP_LOGI("battery", "Updated, scale at %+.0f g: %s", off_g, missed ? "starting a visit" : "nothing missed");
+                if (missed) id(battery_begin_missed_event).execute(NAN, false);
+
+  - id: battery_publish_stats
+    then:
+      - lambda: !lambda |-
+          battery::CheckIn c{};
+          auto now = id(sntp_time).now();
+          c.at = now.is_valid() ? static_cast<uint32_t>(now.timestamp) : 0;
+          c.heartbeat_s = battery::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
+          c.pending = get_visit_store().pending();
+          battery::build_info(c);
+          const auto ota = id(battery_firmware).report();
+          c.ota_send = ota.send_or_null();
+          c.ota_result = battery::result_str(ota.state);
+          c.ota_reason = battery::reason_str(ota.reason);
+          // Back from flash since the start of this wake (restore_totals).
+          c.waste_g = id(waste_weight).state;
+          c.litter_kg = id(litter_weight).state;
+          c.litter_full_kg = id(litter_full_weight).state;
+          c.visits = id(visits).state;
+          c.deep_clean_days = id(litter_change_interval).state;
+          if (id(litter_changed_date) != 0 && c.deep_clean_days > 0)
+            c.deep_clean_due = static_cast<uint32_t>(id(litter_changed_date) + (time_t) (c.deep_clean_days * 86400.0f));
+          static const char *const CATS[] = {"${cats[0]}", "${cats[1]}"};
+          for (int i = 0; i < battery::ORDER_CATS; i++) {
+            c.cat_name[i] = CATS[i];
+            c.cat_kg[i] = id(cat_weights)[i];
+          }
+          if (id(hx711_analog_value).missing_mask() == 0)
+            c.scale_kg = id(tare_value) + id(auto_tare_value) + id(weight_value).state;
+          c.box_g = id(litterbox_weight).state;
+          c.lid_g = id(lid_weight).state;
+          char set_id[9], clean_id[9];
+          c.set_id = battery::order_id_str(id(set_order_id), set_id);
+          c.set_result = battery::order_result_str(id(set_order_result));
+          c.clean_id = battery::order_id_str(id(clean_order_id), clean_id);
+          c.clean_result = battery::order_result_str(id(clean_order_result));
+          char json[battery::STATS_LEN];
+          battery::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
+                           id(battery_rate).state, id(wifi_signal_db).state, c);
+          id(stats_sent) = id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 1, true);
+          if (id(stats_sent)) {
+            id(stats_sent_ms) = millis();
+            id(battery_firmware).told(ota);
+          }
+          id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
+
+  # New values for the settings, all of them or none.
+  - id: battery_take_settings
+    parameters:
+      payload: string
+    then:
+      - lambda: !lambda |-
+          if (payload.empty()) return;  // withdrawn, or cleared once it was dealt with
+          battery::SettingsOrder order;
+          json::parse_json(payload, [&order](JsonObject root) {
+            order.id = battery::order_id(root["id"]);
+            for (JsonPair kv : root) {
+              if (strcmp(kv.key().c_str(), "id") == 0) continue;
+              order.take(kv.key().c_str(), kv.value().is<float>() ? kv.value().as<float>() : NAN);
+            }
+            return true;
+          });
+          if (!battery::is_new_order(order.id, id(set_order_id))) return;
+          const auto result = battery::judge(order);
+          if (result == battery::OrderResult::APPLIED) {
+            if (!std::isnan(order.litter_full_kg)) {
+              auto call = id(litter_full_weight).make_call();
+              call.set_value(order.litter_full_kg);
+              call.perform();
+              id(litter_level).update();
+            }
+            if (!std::isnan(order.deep_clean_days)) {
+              auto call = id(litter_change_interval).make_call();
+              call.set_value(order.deep_clean_days);
+              call.perform();
+              id(litter_life_left).update();
+              id(deep_clean_due).update();
+            }
+            for (int i = 0; i < battery::ORDER_CATS; i++)
+              if (!std::isnan(order.cat_kg[i])) id(cat_weights)[i] = order.cat_kg[i];
+            if (!std::isnan(order.box_g)) {
+              // What the box weighs less, the litter weighs more.
+              const float more_kg = (id(litterbox_weight).state - order.box_g) / 1000.0f;
+              if (id(litterbox_weight).state > 0 && !std::isnan(id(litter_weight).state))
+                id(litter_weight).publish_state(id(litter_weight).state + more_kg);
+              auto call = id(litterbox_weight).make_call();
+              call.set_value(order.box_g);
+              call.perform();
+            }
+            if (!std::isnan(order.lid_g)) {
+              auto call = id(lid_weight).make_call();
+              call.set_value(order.lid_g);
+              call.perform();
+            }
+          }
+          id(set_order_id) = order.id;
+          id(set_order_result) = static_cast<uint8_t>(result);
+          ESP_LOGI("battery", "Settings from Pet Assistant: %s", battery::order_result_str(id(set_order_result)));
+          id(save_soon).execute();
+          id(battery_publish_stats).execute();
+
+  # A clean the box did not notice. A deep clean only sets a date; a scoop waits
+  # for the scale (see the sleep check).
+  - id: battery_take_clean
+    parameters:
+      payload: string
+    then:
+      - lambda: !lambda |-
+          battery::CleanOrder order;
+          if (!payload.empty()) {
+            json::parse_json(payload, [&order](JsonObject root) {
+              order.id = battery::order_id(root["id"]);
+              order.what = battery::clean_of(root["do"]);
+              order.visits = root["visits"].is<float>() ? root["visits"].as<float>() : NAN;
+              order.waste_g = root["waste_g"].is<float>() ? root["waste_g"].as<float>() : NAN;
+              order.at = root["at"].is<uint32_t>() ? root["at"].as<uint32_t>() : 0;
+              return true;
+            });
+          }
+          battery::waiting_scoop() = {};
+          if (!battery::is_new_order(order.id, id(clean_order_id))) return;
+          if (order.what == battery::Clean::SCOOP) {
+            battery::waiting_scoop() = order;
+            return;
+          }
+          auto result = battery::OrderResult::REFUSED;
+          if (order.what == battery::Clean::DEEP_CLEAN) {
+            auto now = id(sntp_time).now();
+            result = battery::judge_deep_clean(order, now.is_valid() ? static_cast<uint32_t>(now.timestamp) : 0,
+                                            static_cast<uint32_t>(id(litter_changed_date)));
+          }
+          if (result == battery::OrderResult::APPLIED) {
+            id(litter_changed_date) = order.at;
+            id(litter_life_left).update();
+            id(deep_clean_due).update();
+          }
+          id(battery_clean_done).execute(order.id, static_cast<int>(result));
+
+  # As Reset Clean does, if nothing has happened in the box since it was asked for.
+  - id: battery_take_scoop
+    then:
+      - lambda: !lambda |-
+          const battery::CleanOrder order = battery::waiting_scoop();
+          battery::waiting_scoop() = {};
+          const auto result = battery::judge_scoop(order, id(visits).state, id(waste_weight).state);
+          if (result == battery::OrderResult::APPLIED) {
+            id(reset_event).execute();
+            id(waste_weight).publish_state(0);
+            id(visits).publish_state(0);
+            id(litter_weight).publish_state(id(hx711_raw_value).state - (id(litterbox_weight).state / 1000.0));
+          }
+          id(battery_clean_done).execute(order.id, static_cast<int>(result));
+
+  - id: battery_clean_done
+    parameters:
+      order: uint32_t
+      result: int
+    then:
+      - lambda: !lambda |-
+          id(clean_order_id) = order;
+          id(clean_order_result) = static_cast<uint8_t>(result);
+          ESP_LOGI("battery", "Clean from Pet Assistant: %s", battery::order_result_str(id(clean_order_result)));
+          id(save_soon).execute();
+          id(battery_publish_stats).execute();
+
+  - id: battery_enter_maintenance
+    then:
+      - lambda: !lambda |-
+          if (battery::boot().mode != battery::Mode::MAINTENANCE) ESP_LOGI("battery", "Maintenance: staying awake");
+          battery::boot().mode = battery::Mode::MAINTENANCE;
+          id(maint_start_ms) = millis();
+          id(wake_mode).publish_state("maintenance");
+      - wifi.enable:
+
+  - id: battery_sleep
+    mode: single
+    parameters:
+      reason: string
+    then:
+      # Nothing puts a new firmware to sleep before it has passed its test:
+      # not Sleep Now, not Max Awake, not the end of maintenance. Nor while one
+      # is being uploaded: the web server takes it in beside the main loop.
+      - if:
+          condition:
+            lambda: 'return battery::may_sleep() && !ota::UpdateLock::any_held();'
+          then:
+            - lambda: !lambda |-
+                // Where the box stands now (warm-up corrected): what the next
+                // checks learn the cold offset against. Taken here, so that a
+                // cat stepping on from now on is a change to them.
+                id(sleep_from_g) = (id(tare_value) + id(auto_tare_value) + id(weight_value).state) * 1000.0f;
+                id(sleep_visit_open) = id(event_open) || id(end_held) || id(suppress_visit);
+                ESP_LOGI("battery", "Going to sleep (%s) after %.1f s awake", reason.c_str(), millis() / 1000.0f);
+                if (id(mqtt_client).is_connected()) {
+                  // Again, now that the battery has been read.
+                  id(battery_publish_stats).execute();
+                  id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
+                }
+            - delay: 300ms
+            - lambda: !lambda |-
+                // One last look: did anything come up while the messages went out?
+                auto *cells = id(hx711_analog_value);
+                float now_g = (cells->state - id(calibration_tare)) / id(calibration_coefficient) * 1000.0f;
+                bool answers = battery::calibrated(id(calibration_coefficient)) && cells->missing_mask() == 0 &&
+                               battery::in_scale_range(now_g);
+                bool visit_open = id(event_open) || id(end_held) || id(suppress_visit);
+                battery::StayUp up = battery::last_look({reason == "awake too long", id(sleep_visit_open), visit_open, answers,
+                                                   id(sleep_from_g), now_g - battery::warmup_correction_g()},
+                                                  ${idle_near_tare_g});
+                // From here on no upload can start; one that just did has the lock.
+                static ota::UpdateLock lock;
+                if (up != battery::StayUp::NO || !lock.try_acquire()) {
+                  ESP_LOGI("battery", "Staying awake after all: %s", up == battery::StayUp::VISIT   ? "a visit began"
+                                                                  : up == battery::StayUp::MOVED ? "the scale moved"
+                                                                                              : "an upload began");
+                  if (id(mqtt_client).is_connected()) id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
+                  return;
+                }
+                battery::Settings set{};
+                set.cal_tare = id(calibration_tare);
+                set.cal_coef = id(calibration_coefficient);
+                set.interval_ms = static_cast<uint32_t>(id(check_interval).state * 1000.0f);
+                if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
+                set.wake_g = id(wake_threshold).state;
+                if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
+                set.heartbeat_s = battery::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
+                float every = id(bench_log_every_n).state;
+                set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
+                set.sps80 = id(check_80sps).state;
+                set.warmup_correction = id(warmup_correction).state;
+                for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
+                // Again: an order from the app may have sent a check-in meanwhile,
+                // and the app takes a box that checks in for awake.
+                if (id(mqtt_client).is_connected()) id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
+                battery::before_sleep(set, id(sleep_from_g));
+                App.run_safe_shutdown_hooks();
+                // Say goodbye to the broker, or it takes the box for lost after
+                // 20 s and replaces "asleep" with "offline".
+                App.teardown_components(2000);
+                battery::enter_sleep(set.interval_ms);
+          else:
+            # Not every time: the sleep check asks again every second.
+            - lambda: |-
+                static uint32_t said_ms = 0;
+                if (said_ms != 0 && millis() - said_ms < 60000) return;
+                said_ms = millis() | 1;
+                ESP_LOGI("battery", "Not going to sleep (%s): %s", reason.c_str(),
+                         battery::may_sleep() ? "an update is coming in" : "new firmware on trial");
+
+  # Bench: one reading of the warm-up trace (kg, absolute, uncorrected).
+  - id: warmup_trace_sample
+    parameters:
+      kg: float
+    then:
+      - lambda: !lambda |-
+          if (battery::trace_sample(kg * 1000.0f, ${warmup_trace_s})) {
+            id(warmup_report).publish_state(battery::trace().report);
+            id(battery_enter_maintenance).execute();
+          }
+
+### tail
+# Battery box: a new firmware is on trial until Wi-Fi, the broker (it echoes a token)
+# and the scale have worked; if that takes over 3 minutes, or it crashes or
+# hangs, the previous one comes back. It also collects new ones from Pet
+# Assistant. See components/battery_ota/battery_ota.h.
+battery_ota:
+  id: battery_firmware
+  scale_id: hx711_analog_value
+  calibration_tare: 'return id(calibration_tare);'
+  calibration_coefficient: 'return id(calibration_coefficient);'
+  # Pet Assistant's address, for example http://pet-assistant.example:3010.
+  app_url: !secret pet_assistant_url
+  on_accepted:
+    - script.execute: battery_after_update
+    # Tell the app now, not at the next check-in.
+    - script.execute: battery_publish_stats
+  on_report:
+    - script.execute: battery_publish_stats
+
+# Battery box: its own pages, at http://192.168.4.1 on the hotspot or on its address
+# at home. / leads to /status; /calibrate is the guided calibration: it measures
+# the four cells, works out trims and scale together and stores them here. The
+# old Calibrate Scale and Cell Trim controls would undo that, so they are hidden
+# on ESPHome's own page (/?all=1, then Show All).
+cal_page:
+  id: calibration_page
+  scale_id: hx711_analog_value
+  weight_id: hx711_value
+  on_active:
+    - script.execute: battery_enter_maintenance
+    - lambda: 'id(calibration_page).set_calibration(id(calibration_coefficient));'
+  on_awake:
+    - script.execute: battery_enter_maintenance
+  on_apply:
+    - script.stop: calibration_tare_expiry
+    - lambda: |-
+        // First calibration: whatever tare was taken in raw counts means nothing.
+        if (id(calibration_coefficient) == 1.0f) {
+          id(tare_value) = 0;
+          id(auto_tare_value) = 0;
+        }
+        auto trim = [](esphome::number::Number *n, float v) { n->make_call().set_value(v).perform(); };
+        trim(id(cell1_trim), x.trim[0]);
+        trim(id(cell2_trim), x.trim[1]);
+        trim(id(cell3_trim), x.trim[2]);
+        trim(id(cell4_trim), x.trim[3]);
+        id(calibration_tare_temp) = 0;
+        id(calibration_tare) = x.tare;
+        id(calibration_coefficient) = x.coef;
+        id(calibration_page).set_calibration(x.coef);
+        // What was measured in the old grams means nothing now, the zero error
+        // above all.
+        id(low_hold_ms) = 0;
+        id(refill_ms) = 0;
+        get_box_monitor().recalibrated((id(tare_value) + id(auto_tare_value)) * 1000.0f);
+        auto now = id(sntp_time).now();
+        id(calibration_timestamp) = now.is_valid() ? now.timestamp : 0;
+        id(calibration_last_performed).update();
+        id(calibration_step).publish_state("Calibrated");
+    # Globals reach the preferences within a second; write them to flash now,
+    # so unplugging right after a save doesn't lose it.
+    - delay: 3s
+    - lambda: |-
+        global_preferences->sync();
+        id(calibration_page).saved();
+
+switch:
+  # Battery box: drive RATE high for the wake check (80 SPS, 50 ms settle). Off =
+  # check at 10 SPS (~400 ms), e.g. to compare.
+  - platform: template
+    name: "Check at 80 SPS"
+    id: check_80sps
+    icon: "mdi:speedometer"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+  # Bench: stays awake whatever the sleep rules say, also after a restart. The
+  # rules keep running, and Sleep Status says when they would have slept. Off by
+  # itself after 12 h or below 3.5 V; Sleep Now and Warm-up Trace turn it off.
+  - platform: template
+    name: "Debug Mode"
+    id: debug_mode
+    icon: "mdi:bug"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_OFF
+    # Both also run at every boot, when the saved state is restored.
+    on_turn_on:
+      - lambda: |-
+          ESP_LOGW("battery", "Debug mode on: no sleep until it is off (%d min used)", id(debug_minutes));
+          global_preferences->sync();  // now, or pulling the power would lose it
+    on_turn_off:
+      - lambda: |-
+          id(debug_minutes) = 0;
+          // In maintenance its time counts from here: the web page doesn't vanish at once.
+          id(maint_start_ms) = millis();
+          if (millis() > 10000) global_preferences->sync();
+  # Battery box: take the learned cold offset off readings in the first minute
+  # after power-up (the mains box's decay curve until the battery box's own is measured).
+  - platform: template
+    name: "Warm-up Correction"
+    id: warmup_correction
+    icon: "mdi:thermometer-chevron-down"
+    entity_category: config
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
