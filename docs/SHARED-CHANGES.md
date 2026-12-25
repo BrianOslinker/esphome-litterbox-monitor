@@ -7,10 +7,10 @@ Two versions, for you to read or take from:
 | [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box, updated 24 December 2026 |
 | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. **It has not passed its bench test** |
 
-**You may use, change and share any of my changes here, under any licence you choose.** No credit needed.
+**You're welcome to use any of my changes here, however you like.** No credit needed.
 
-Written with Claude's help and tried on one box, one lid and two cats. `litterbox-monitor.yaml` on both branches holds my own
-settings: cats, pins, time zone. Leave those out.
+Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
+and, on `share/battery`, `litterbox-2.yaml`: cats, pins, time zone. Leave those out.
 
 ## Already in pull requests
 
@@ -30,7 +30,7 @@ These three apply to your `main` (`e2190b6`), in this order, with no conflicts:
 | `137a324` | A short twitch splits one squat, and a still stretch of exactly 1 s isn't joined back on |
 | `2e8f64d` | Two still periods of the same type are reported as unknown instead of that type |
 
-I replayed recorded visits through the first two. Each changed only the visit it was written for.
+I replayed recorded visits through the first two. Each changed the result of only the visit it was written for.
 
 ## Worth reading, but tied to the rest
 
