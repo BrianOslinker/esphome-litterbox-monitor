@@ -48,6 +48,8 @@ These conflict with your `main`, so use them as descriptions of a problem and on
 
 The last four are new, and mostly tested on a computer so far.
 
+`eef8841` can't see every bad connection. My mains box has one now that reads low without going quiet, and no warning comes on.
+
 `tools/host_sim` runs the real YAML on a computer with a pretend scale, so a scoop, a refill or a power cut can be tested in
 seconds. See its [README](../tools/host_sim/README.md).
 
@@ -58,6 +60,9 @@ logic as the mains box, sends the record over MQTT and goes back to sleep.
 
 - `box2_power.h`: the check, the sleep and the slow drift of a cold scale.
 - `box2_ulp_logic.h`, `box2_ulp.h`, `ulp/`: the same check on the chip's small low-power processor.
+- `box2_remote.h`: settings and missed cleans sent from Pet Assistant. They wait at the broker until the box wakes, and each is carried
+  out once.
+- `state_analyzer.h` on that branch also counts a scoop by the digging: 20 s with the lid off, and at least 5 g lighter.
 - `components/quad_hx711`: one HX711 for each load cell, so a dead or loose cell can be named.
 - `components/box2_ota`: updates fetched from Pet Assistant, tried first and undone if they fail.
 - `components/cal_page`: a guided calibration page served by the box.
@@ -67,6 +72,7 @@ Known problems:
 
 - The level sinks by 20 to 30 g while it sleeps, and I don't know why yet. Don't trust its waste weights.
 - Undoing a bad update has never been tried on the real box.
+- Settings from the app are installed on it since 25 December 2026, but none has been sent to it yet.
 - It does nothing special when the battery runs low.
 - Battery life isn't measured yet.
 
