@@ -9,7 +9,7 @@ come back and carries on, stamping each line with the computer's clock.
 Run with the Device Builder's Python (it has pyserial):
 
   "$HOME/Library/Application Support/io.esphome.builder/python/bin/python3" \
-      tools/box2/serial_log.py --out ~/smart-litterbox/data/recordings/box2-bench-$(date +%F).log
+      tools/box2/serial_log.py --out ~/box2-bench-$(date +%F).log
 
 Lines with "box2" are the wake figures (bench log every N checks, and each
 full wake). Ctrl-C to stop.
