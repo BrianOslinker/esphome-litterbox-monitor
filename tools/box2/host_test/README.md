@@ -17,10 +17,11 @@ long time off the scale, a brief bump, a cat that was there from the start. It
 uses the real box tracker (`state_analyzer.h`). `watchdog_test.cpp` covers the
 watchdog that guards the sleeps of a new firmware, against a model of its
 registers and of what ESP-IDF 6.1.1 does before sleeping. That the chip does the
-same needs a bench test.
+same needs a bench test. `remote_test.cpp` covers what the app may ask of the
+box while it sleeps (`box2_remote.h`).
 
 ```bash
-for t in event_test watchdog_test; do c++ -std=c++17 -Wall -Itools/box2/host_test/stub -I. tools/box2/host_test/$t.cpp -o /tmp/$t && /tmp/$t; done
+for t in event_test watchdog_test remote_test; do c++ -std=c++17 -Wall -Itools/box2/host_test/stub -I. tools/box2/host_test/$t.cpp -o /tmp/$t && /tmp/$t; done
 ```
 Each ends with `ALL OK`.
 

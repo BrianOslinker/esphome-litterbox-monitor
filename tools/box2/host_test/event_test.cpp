@@ -19,7 +19,7 @@ static BoxConfig box_config() {  // as configure_box_monitor, on the battery box
   BoxConfig c{};
   c.box_g = 1680, c.off_tol_g = 100, c.empty_tol_g = 150, c.lift_g = 1000, c.return_tol_g = 100;
   c.top_up_min_g = 300, c.scoop_min_g = 20, c.scoop_min_s = 30, c.settle_s = 30;
-  c.lid_g = 491;
+  c.lid_g = 491, c.dig_s = 20;
   return c;
 }
 /** Hundredths of a gram of noise, so that nothing is unnaturally still. */
@@ -101,6 +101,127 @@ static void test_bump() {
   assert(!box2::event_missing(Mode::MAINTENANCE, true, true, false, 5400, 100) && !box2::event_missing(Mode::WARMUP_TRACE, true, true, false, 5400, 100));
   printf("bump ok\n");
 }
+// 24 Dec, 21:50: it woke with the lid off, and the box was only 9 g lighter in the end.
+static void test_dig() {
+  auto scooped = [](float end_g = -9, int hands_s = 60, bool lid_back = true, int dig_s = 20, bool cat = false) {
+    const float LEVEL = 4597;
+    BoxMonitor m;
+    BoxConfig c = box_config();
+    c.dig_s = dig_s;
+    m.configure(c);
+    box2::prime_box(m, LEVEL, LEVEL);
+    m.begin_event(LEVEL);
+    const float off = LEVEL - 491;
+    feed(m, off, 4);
+    for (int i = 0; i < hands_s * 10; i++) m.process(off + (i % 20 < 10 ? 60 : -70) * float(i % 7) / 3);
+    feed(m, off + end_g, 3);
+    if (lid_back) {
+      for (int i = 0; i < 10; i++) m.process(LEVEL + 2500);
+      feed(m, LEVEL + end_g, 8);
+    }
+    return m.finalize(75, cat).kind == BoxEventKind::SCOOP;
+  };
+  assert(scooped());
+  assert(!scooped(-9, 60, true, 0));         // the mains box goes by the weight only
+  assert(!scooped(-9, 10));                  // a quick look
+  assert(!scooped(5));                       // looked through, nothing taken out
+  assert(!scooped(-9, 60, true, 20, true));  // a cat got in
+  assert(!scooped(-9, 60, false));           // not finished yet
+  assert(scooped(-60, 10));                  // by the weight, as before
+  assert(!scooped(-3));                      // no more than the level wanders
+
+  // A load cell sags by a lid's weight and creeps back: nobody was there.
+  const float LEVEL = 4597;
+  BoxMonitor m;
+  m.configure(box_config());
+  box2::prime_box(m, LEVEL, LEVEL);
+  auto wobble = [&](float g, int s) { for (int i = 0; i < s * 10; i++) m.process(g + (i % 20 < 10 ? 60 : -60)); };
+  auto sag = [&] {
+    m.begin_event(LEVEL);
+    feed(m, LEVEL - 520, 4);
+    wobble(LEVEL - 520, 40);
+    for (int i = 0; i < 25; i++) wobble(LEVEL - 520 + i * 20, 2);
+    feed(m, LEVEL - 9, 8);
+    BoxEvent e = m.finalize(150, false);
+    assert(e.kind == BoxEventKind::NONE && e.lid_healed);
+  };
+  sag();
+  // Hands with the lid on are no digging, nor is what an earlier event saw.
+  auto lid_off_and_on = [&](int hands_s) {
+    feed(m, LEVEL - 491, 4);
+    wobble(LEVEL - 491, hands_s);
+    feed(m, LEVEL - 500, 3);
+    for (int i = 0; i < 10; i++) m.process(LEVEL + 2500);
+    feed(m, LEVEL - 9, 8);
+  };
+  m.begin_event(LEVEL);
+  wobble(LEVEL, 40);
+  feed(m, LEVEL, 4);
+  lid_off_and_on(5);
+  assert(m.finalize(70, false).kind == BoxEventKind::NONE);
+  // The press of an earlier lid says nothing about a sag.
+  m.begin_event(LEVEL);
+  lid_off_and_on(30);
+  assert(m.finalize(60, false).kind == BoxEventKind::SCOOP);
+  sag();
+  // Nor does the lid going back on end a cleaning that began before the event.
+  m.begin_event(LEVEL);
+  feed(m, LEVEL - 491, 5);
+  assert(m.finalize(60, false).lid_off);
+  m.begin_event(LEVEL - 491);
+  lid_off_and_on(30);
+  assert(m.finalize(60, false).kind == BoxEventKind::NONE);
+  // A cat nobody recognised got in while the lid was off.
+  m.begin_event(LEVEL);
+  feed(m, LEVEL - 491, 4);
+  wobble(LEVEL - 491, 30);
+  feed(m, LEVEL - 491, 4);
+  feed(m, LEVEL - 491 + 5400, 10);
+  feed(m, LEVEL - 500, 4);
+  for (int i = 0; i < 10; i++) m.process(LEVEL + 2500);
+  feed(m, LEVEL - 9, 8);
+  assert(m.finalize(90, false).kind != BoxEventKind::SCOOP);
+  printf("digging ok\n");
+}
+// The lid was left off, and the box slept: the tracker starts over.
+static void test_lid_off_asleep() {
+  const float ON = 4597, OFF = ON - 491;
+  auto after_sleep = [&](float lid_off_level, float g) {
+    BoxMonitor m;
+    m.configure(box_config());
+    m.resume_lid_off(lid_off_level);
+    box2::prime_box(m, OFF, OFF);
+    m.begin_event(OFF);
+    feed(m, OFF, 1);
+    if (g > OFF + 200) for (int i = 0; i < 10; i++) m.process(ON + 2500);
+    feed(m, g, 40);
+    return m.finalize(60, false);
+  };
+  // Something moved, and the lid is still off.
+  BoxEvent e = after_sleep(ON, OFF - 5);
+  assert(e.lid_off && e.kind == BoxEventKind::NONE && fabsf(e.level_g - (ON - 5)) < 2);
+  // It went back on: not a refill.
+  e = after_sleep(ON, ON);
+  assert(!e.lid_off && e.kind == BoxEventKind::NONE && fabsf(e.lid_delta_g - 491) < 5);
+  // The tracker on its own takes it for one.
+  assert(after_sleep(NAN, ON).kind == BoxEventKind::TOP_UP);
+  // It was on all along: the box stands where it does with the lid on.
+  BoxMonitor on;
+  on.configure(box_config());
+  on.resume_lid_off(ON);
+  box2::prime_box(on, ON, ON);
+  on.begin_event(ON);
+  feed(on, ON, 40);
+  assert(!on.finalize(40, false).lid_off);
+  // A box without a lid has none to be off.
+  BoxMonitor m;
+  BoxConfig c = box_config();
+  c.lid_g = 0;
+  m.configure(c);
+  m.resume_lid_off(ON);
+  assert(!m.lid_off());
+  printf("lid off through a sleep ok\n");
+}
 static void test_silence() {
   auto feed_until = [](ScaleWatch &w, uint32_t from, uint32_t to) {
     for (uint32_t t = from; t < to; t += 100) { w.check(t); w.reading(100000 + t % 700, t); }
@@ -127,6 +248,8 @@ int main() {
   const char *only = getenv("BOX2_TEST");
   if (!only || !strcmp(only, "box_back")) test_box_back_after_sleep();
   if (!only || !strcmp(only, "bump")) test_bump();
+  if (!only || !strcmp(only, "dig")) test_dig();
+  if (!only || !strcmp(only, "lid")) test_lid_off_asleep();
   if (!only || !strcmp(only, "silence")) test_silence();
   printf("ALL OK\n");
 }

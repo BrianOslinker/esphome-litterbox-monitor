@@ -900,6 +900,29 @@ inline bool event_missing(Mode mode, bool answers, bool active, bool had_event, 
   return (mode == Mode::HEARTBEAT || mode == Mode::VISIT) && answers && active && !had_event && off_g >= wake_g;
 }
 
+// ---------------------------------------------------------------- how much litter is in it
+
+/**
+ * Litter in the box by its weight, in kg: what stands there less the empty box
+ * and the waste in it. NAN if any of them is unknown, or for less than nothing.
+ */
+inline float litter_by_weight(float level_kg, float box_g, float waste_g) {
+  if (!(box_g > 0.0f)) return NAN;
+  const float kg = level_kg - box_g / 1000.0f - waste_g / 1000.0f;
+  return kg > -0.1f ? std::max(kg, 0.0f) : NAN;
+}
+
+/**
+ * The litter weight is worked out at a scoop or a top-up. Something that stood
+ * on the box and was taken for litter would leave it wrong until the next one
+ * (24 Dec: 2 kg too much). NAN = leave it: it is about right, or was unknown,
+ * as after a power cut. The level drifts by tens of grams, so not for less.
+ */
+inline float corrected_litter(float shown_kg, float by_weight_kg) {
+  static const float WRONG_KG = 0.1f;
+  return fabsf(shown_kg - by_weight_kg) > WRONG_KG ? by_weight_kg : NAN;  // false for NAN
+}
+
 // ---------------------------------------------------------------- the last look before sleeping
 
 /** Between deciding to sleep and sleeping, the last messages go out. What has happened meanwhile? */
@@ -1009,6 +1032,16 @@ struct CheckIn {
   float visits = NAN;           // since the last clean
   uint32_t deep_clean_due = 0;  // Unix seconds; 0 = no deep clean seen yet
   float deep_clean_days = NAN;  // Litter Change Interval
+  // The cats by name, and what the box takes them to weigh; 0 = not set.
+  const char *cat_name[2] = {nullptr, nullptr};
+  float cat_kg[2] = {NAN, NAN};
+  float scale_kg = NAN;             // all that stands on the scale
+  float box_g = NAN, lid_g = NAN;  // Empty Box Weight, 0 = not set; Lid Weight, 0 = no lid
+  // The last orders from the app and what came of them (box2_remote.h).
+  const char *set_id = nullptr;
+  const char *set_result = nullptr;
+  const char *clean_id = nullptr;
+  const char *clean_result = nullptr;
 };
 
 /** This build's id: the first 8 hex characters of its ELF's SHA-256. */
@@ -1113,11 +1146,24 @@ inline void status_json(char *buf, size_t len, const StatusFacts &f) {
   jput(p, end, "\"wifi\":%s}", f.why.wifi ? "true" : "false");
 }
 
+/**
+ * What stands on the scale now, for ${mqtt_topic}/live while the app keeps the
+ * box awake. `litter_kg`: NAN unless the box is at rest with its lid on.
+ */
+inline void live_json(char *buf, size_t len, float kg, float litter_kg) {
+  char *p = buf, *end = buf + len - 1;
+  jput(p, end, "{");
+  jnum(p, end, "kg", kg, 3);
+  jnum(p, end, "litter_kg", litter_kg, 3);
+  p[-1] = '}';
+}
+
 /** Holds stats_json() with every field at its longest (host test). */
 static const size_t STATS_LEN = 2048;
 
 /** The check-in as JSON, for ${mqtt_topic}/stats (retained). */
-inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float rssi, const CheckIn &c) {
+inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float batt_rate, float rssi,
+                       const CheckIn &c) {
   State &s = state();
   Boot &b = boot();
   const Stats &st = s.st;
@@ -1159,7 +1205,8 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "interval_s", s.set.interval_ms / 1000.0, 1);
   jnum(p, end, "wake_threshold_g", s.set.wake_g, 0);
   jnum(p, end, "battery_v", batt_v, 3);
-  jnum(p, end, "battery_pct", batt_pct, 1);
+  jnum(p, end, "battery_pct", batt_pct, 2);
+  jnum(p, end, "battery_rate", batt_rate, 1);  // %/h, below zero is draining
   jnum(p, end, "rssi", rssi, 0);
   jnum(p, end, "waste_g", c.waste_g, 0);
   jnum(p, end, "litter_kg", c.litter_kg, 3);
@@ -1167,6 +1214,17 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "visits_since_clean", c.visits, 0);
   jnum(p, end, "deep_clean_due", c.deep_clean_due ? static_cast<double>(c.deep_clean_due) : NAN, 0);
   jnum(p, end, "deep_clean_days", c.deep_clean_days, 0);
+  jstr(p, end, "cat1", c.cat_name[0]);
+  jnum(p, end, "cat1_kg", c.cat_kg[0] > 0 ? c.cat_kg[0] : NAN, 2);
+  jstr(p, end, "cat2", c.cat_name[1]);
+  jnum(p, end, "cat2_kg", c.cat_kg[1] > 0 ? c.cat_kg[1] : NAN, 2);
+  jnum(p, end, "box_g", c.box_g > 0 ? c.box_g : NAN, 0);
+  jnum(p, end, "lid_g", c.lid_g, 0);
+  jnum(p, end, "scale_kg", c.scale_kg, 3);
+  jstr(p, end, "set_id", c.set_id);
+  jstr(p, end, "set_result", c.set_result);
+  jstr(p, end, "clean_id", c.clean_id);
+  jstr(p, end, "clean_result", c.clean_result);
 #if BOX2_ULP
   jstr(p, end, "checker", s.ulp.failed >= ulp::GIVE_UP_AFTER ? "main" : "ulp");
   jnum(p, end, "ulp_traps", s.ulp.traps, 0);

@@ -186,6 +186,13 @@ substitutions:
   wake_threshold_g: "100"
   heartbeat_min: "60"
   maintenance_min: "10"
+  # The app's "stay awake" lasts at most this long, if nobody ends it: battery guard.
+  maintenance_hold_max_min: "60"
+  # Hands at work this long with the lid off, the lid back on and the box no
+  # heavier: a scoop, however little it took out. This box's level sinks and
+  # creeps by up to 30 g, which can hide a clump (24 Dec: 33 g out read as 9).
+  # The quickest of 38 recorded scoops took 17 s; those over 20 g need none.
+  dig_time: "20" # seconds
   # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
   # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
   # (not counted in the figures).
@@ -226,6 +233,45 @@ globals:
   - id: maintenance_hold
     type: bool
     initial_value: "false"
+  # millis() when that "on" was first obeyed.
+  - id: maintenance_hold_ms
+    type: uint32_t
+    initial_value: "0"
+  # It lasted maintenance_hold_max_min: not obeyed again until an "off". Saved,
+  # as the topic still says "on" at the next wake.
+  - id: maintenance_hold_spent
+    type: bool
+    restore_value: True
+    initial_value: "false"
+  # The last event ended with the lid off: where the box would stand with it on,
+  # in g. NAN = the lid is on. Saved, as the box tracker starts over after a sleep.
+  - id: lid_off_level
+    type: float
+    restore_value: True
+    initial_value: "NAN"
+  # The scale was zeroed with something heavy on it that may be a cat.
+  - id: load_tared
+    type: bool
+    restore_value: True
+    initial_value: "false"
+  # The last orders from Pet Assistant that this box has dealt with, and what
+  # came of them (box2_remote.h). Saved: the broker sends them at every wake.
+  - id: set_order_id
+    type: uint32_t
+    restore_value: True
+    initial_value: "0"
+  - id: set_order_result
+    type: uint8_t
+    restore_value: True
+    initial_value: "0"
+  - id: clean_order_id
+    type: uint32_t
+    restore_value: True
+    initial_value: "0"
+  - id: clean_order_result
+    type: uint8_t
+    restore_value: True
+    initial_value: "0"
   # millis() when maintenance (re)started; Maintenance Time counts from it.
   - id: maint_start_ms
     type: uint32_t
@@ -442,6 +488,7 @@ esphome:
     - scale_watch.h
     - box2_ota_logic.h
     - box2_power.h
+    - box2_remote.h
   project:
     name: "CristianChelu.LitterboxMonitor"
     version: "esp32s3.quadhx711.battery"
@@ -466,6 +513,10 @@ esphome:
       then:
 
       - script.execute: configure_box_monitor
+      - lambda: |-
+          // After a power cut nobody knows, and the litter weight is unknown too.
+          if (esp_reset_reason() == ESP_RST_POWERON || esp_reset_reason() == ESP_RST_BROWNOUT) id(lid_off_level) = NAN;
+          get_box_monitor().resume_lid_off(id(lid_off_level));
       - text_sensor.template.publish:
           id: calibration_step
           state: "Ready to tare"
@@ -591,6 +642,8 @@ mqtt:
     # store may publish: the broker takes them in that order.
     - lambda: |-
         box2::mqtt_link().up();
+        // One still on the broker comes again now; one that was withdrawn doesn't.
+        box2::waiting_scoop() = {};
         get_visit_store().kick();
     # Box 2: what the checks have been doing, and why it is awake.
     - script.execute: box2_publish_stats
@@ -612,14 +665,35 @@ mqtt:
     - topic: ${mqtt_topic}/cmd/maintenance
       then:
         - lambda: |-
-            id(maintenance_hold) = x == "on" || x == "ON" || x == "1";
-            if (id(maintenance_hold)) id(box2_enter_maintenance).execute();
+            const bool on = x == "on" || x == "ON" || x == "1";
+            if (!on) id(maintenance_hold_spent) = false;
+            if (on && id(maintenance_hold_spent)) {
+              ESP_LOGI("box2", "Not staying awake: it already did for as long as it may");
+              return;
+            }
+            if (on && !id(maintenance_hold)) id(maintenance_hold_ms) = millis();
+            id(maintenance_hold) = on;
+            if (on) id(box2_enter_maintenance).execute();
     # Retained: the update Pet Assistant is holding for this box. Not logged,
     # as it holds the download's secret code.
     - topic: ${mqtt_topic}/cmd/firmware
       qos: 1
       then:
         - lambda: 'id(box2_firmware).notice(x.c_str(), x.size());'
+    # Retained: new values for the settings, and a clean the box did not notice.
+    # See box2_remote.h.
+    - topic: ${mqtt_topic}/cmd/settings
+      qos: 1
+      then:
+        - script.execute:
+            id: box2_take_settings
+            payload: !lambda 'return x;'
+    - topic: ${mqtt_topic}/cmd/clean
+      qos: 1
+      then:
+        - script.execute:
+            id: box2_take_clean
+            payload: !lambda 'return x;'
 
   birth_message:
     topic: ${mqtt_topic}/status
@@ -2090,6 +2164,40 @@ interval:
             }
             idle_long = false;
           }
+          if (box2::hold_over(id(maintenance_hold), now, id(maintenance_hold_ms), ${maintenance_hold_max_min} * 60000UL)) {
+            ESP_LOGW("box2", "Stay awake is over after ${maintenance_hold_max_min} min: nobody ended it");
+            id(maintenance_hold) = false;
+            id(maintenance_hold_spent) = true;
+          }
+          // What the scale reads becomes the new zero, so only once it is still
+          // and whatever changed has been judged.
+          if (idle_long && near_empty && box2::waiting_scoop().what == box2::Clean::SCOOP) {
+            id(box2_take_scoop).execute();
+            return;
+          }
+          const bool lid_on = std::isnan(id(lid_off_level)) && !get_box_monitor().lid_off();
+          // Not the box and its litter: a level that is held low, a cat that
+          // was zeroed with the box, a known weight.
+          const bool in_doubt = id(low_hold_ms) != 0 || id(load_tared) || id(calibration_page).in_use();
+          const float litter_kg = idle_long && near_empty && lid_on && !in_doubt
+                                      ? box2::litter_by_weight(id(hx711_raw_value).state, id(litterbox_weight).state,
+                                                               id(waste_weight).state)
+                                      : NAN;
+          const float right_kg = box2::corrected_litter(id(litter_weight).state, litter_kg);
+          if (!std::isnan(right_kg)) {
+            ESP_LOGI("litter", "Litter Remaining was %.2f kg, by the weight it is %.2f", id(litter_weight).state, right_kg);
+            id(litter_weight).publish_state(right_kg);
+            id(refill_was)[1] = NAN;  // what it was before the last refill no longer counts
+            if (id(stats_sent)) id(box2_publish_stats).execute();
+          }
+          // Not kept by the broker: an old one would be taken for now.
+          static uint32_t live_ms = 0;
+          if (id(maintenance_hold) && id(mqtt_client).is_connected() && now - live_ms >= 2000) {
+            live_ms = now;
+            char live[64];
+            box2::live_json(live, sizeof(live), answers ? level_g / 1000.0f : NAN, litter_kg);
+            id(mqtt_client).publish("${mqtt_topic}/live", live, strlen(live), 0, false);
+          }
           // Visits and stats sent, or given up on (no Wi-Fi at the bench).
           bool sent = id(mqtt_client).is_connected() && get_visit_store().pending() == 0 && id(stats_sent);
           static box2::ShipGrace grace;
@@ -2323,15 +2431,148 @@ script:
           c.deep_clean_days = id(litter_change_interval).state;
           if (id(litter_changed_date) != 0 && c.deep_clean_days > 0)
             c.deep_clean_due = static_cast<uint32_t>(id(litter_changed_date) + (time_t) (c.deep_clean_days * 86400.0f));
+          static const char *const CATS[] = {"${cats[0]}", "${cats[1]}"};
+          for (int i = 0; i < box2::ORDER_CATS; i++) {
+            c.cat_name[i] = CATS[i];
+            c.cat_kg[i] = id(cat_weights)[i];
+          }
+          if (id(hx711_analog_value).missing_mask() == 0)
+            c.scale_kg = id(tare_value) + id(auto_tare_value) + id(weight_value).state;
+          c.box_g = id(litterbox_weight).state;
+          c.lid_g = id(lid_weight).state;
+          char set_id[9], clean_id[9];
+          c.set_id = box2::order_id_str(id(set_order_id), set_id);
+          c.set_result = box2::order_result_str(id(set_order_result));
+          c.clean_id = box2::order_id_str(id(clean_order_id), clean_id);
+          c.clean_result = box2::order_result_str(id(clean_order_result));
           char json[box2::STATS_LEN];
           box2::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
-                           id(wifi_signal_db).state, c);
+                           id(battery_rate).state, id(wifi_signal_db).state, c);
           id(stats_sent) = id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 1, true);
           if (id(stats_sent)) {
             id(stats_sent_ms) = millis();
             id(box2_firmware).told(ota);
           }
           id(mqtt_client).publish("${mqtt_topic}/status", "online", 6, 1, true);
+
+  # New values for the settings, all of them or none.
+  - id: box2_take_settings
+    parameters:
+      payload: string
+    then:
+      - lambda: !lambda |-
+          if (payload.empty()) return;  // withdrawn, or cleared once it was dealt with
+          box2::SettingsOrder order;
+          json::parse_json(payload, [&order](JsonObject root) {
+            order.id = box2::order_id(root["id"]);
+            for (JsonPair kv : root) {
+              if (strcmp(kv.key().c_str(), "id") == 0) continue;
+              order.take(kv.key().c_str(), kv.value().is<float>() ? kv.value().as<float>() : NAN);
+            }
+            return true;
+          });
+          if (!box2::is_new_order(order.id, id(set_order_id))) return;
+          const auto result = box2::judge(order);
+          if (result == box2::OrderResult::APPLIED) {
+            if (!std::isnan(order.litter_full_kg)) {
+              auto call = id(litter_full_weight).make_call();
+              call.set_value(order.litter_full_kg);
+              call.perform();
+              id(litter_level).update();
+            }
+            if (!std::isnan(order.deep_clean_days)) {
+              auto call = id(litter_change_interval).make_call();
+              call.set_value(order.deep_clean_days);
+              call.perform();
+              id(litter_life_left).update();
+              id(deep_clean_due).update();
+            }
+            for (int i = 0; i < box2::ORDER_CATS; i++)
+              if (!std::isnan(order.cat_kg[i])) id(cat_weights)[i] = order.cat_kg[i];
+            if (!std::isnan(order.box_g)) {
+              // What the box weighs less, the litter weighs more.
+              const float more_kg = (id(litterbox_weight).state - order.box_g) / 1000.0f;
+              if (id(litterbox_weight).state > 0 && !std::isnan(id(litter_weight).state))
+                id(litter_weight).publish_state(id(litter_weight).state + more_kg);
+              auto call = id(litterbox_weight).make_call();
+              call.set_value(order.box_g);
+              call.perform();
+            }
+            if (!std::isnan(order.lid_g)) {
+              auto call = id(lid_weight).make_call();
+              call.set_value(order.lid_g);
+              call.perform();
+            }
+          }
+          id(set_order_id) = order.id;
+          id(set_order_result) = static_cast<uint8_t>(result);
+          ESP_LOGI("box2", "Settings from Pet Assistant: %s", box2::order_result_str(id(set_order_result)));
+          id(save_soon).execute();
+          id(box2_publish_stats).execute();
+
+  # A clean the box did not notice. A deep clean only sets a date; a scoop waits
+  # for the scale (see the sleep check).
+  - id: box2_take_clean
+    parameters:
+      payload: string
+    then:
+      - lambda: !lambda |-
+          box2::CleanOrder order;
+          if (!payload.empty()) {
+            json::parse_json(payload, [&order](JsonObject root) {
+              order.id = box2::order_id(root["id"]);
+              order.what = box2::clean_of(root["do"]);
+              order.visits = root["visits"].is<float>() ? root["visits"].as<float>() : NAN;
+              order.waste_g = root["waste_g"].is<float>() ? root["waste_g"].as<float>() : NAN;
+              order.at = root["at"].is<uint32_t>() ? root["at"].as<uint32_t>() : 0;
+              return true;
+            });
+          }
+          box2::waiting_scoop() = {};
+          if (!box2::is_new_order(order.id, id(clean_order_id))) return;
+          if (order.what == box2::Clean::SCOOP) {
+            box2::waiting_scoop() = order;
+            return;
+          }
+          auto result = box2::OrderResult::REFUSED;
+          if (order.what == box2::Clean::DEEP_CLEAN) {
+            auto now = id(sntp_time).now();
+            result = box2::judge_deep_clean(order, now.is_valid() ? static_cast<uint32_t>(now.timestamp) : 0,
+                                            static_cast<uint32_t>(id(litter_changed_date)));
+          }
+          if (result == box2::OrderResult::APPLIED) {
+            id(litter_changed_date) = order.at;
+            id(litter_life_left).update();
+            id(deep_clean_due).update();
+          }
+          id(box2_clean_done).execute(order.id, static_cast<int>(result));
+
+  # As Reset Clean does, if nothing has happened in the box since it was asked for.
+  - id: box2_take_scoop
+    then:
+      - lambda: !lambda |-
+          const box2::CleanOrder order = box2::waiting_scoop();
+          box2::waiting_scoop() = {};
+          const auto result = box2::judge_scoop(order, id(visits).state, id(waste_weight).state);
+          if (result == box2::OrderResult::APPLIED) {
+            id(reset_event).execute();
+            id(waste_weight).publish_state(0);
+            id(visits).publish_state(0);
+            id(litter_weight).publish_state(id(hx711_raw_value).state - (id(litterbox_weight).state / 1000.0));
+          }
+          id(box2_clean_done).execute(order.id, static_cast<int>(result));
+
+  - id: box2_clean_done
+    parameters:
+      order: uint32_t
+      result: int
+    then:
+      - lambda: !lambda |-
+          id(clean_order_id) = order;
+          id(clean_order_result) = static_cast<uint8_t>(result);
+          ESP_LOGI("box2", "Clean from Pet Assistant: %s", box2::order_result_str(id(clean_order_result)));
+          id(save_soon).execute();
+          id(box2_publish_stats).execute();
 
   - id: box2_enter_maintenance
     then:
@@ -2399,6 +2640,9 @@ script:
                 set.sps80 = id(check_80sps).state;
                 set.warmup_correction = id(warmup_correction).state;
                 for (int c = 0; c < quadhx::CH; c++) set.trim[c] = id(hx711_analog_value).get_trim(c);
+                // Again: an order from the app may have sent a check-in meanwhile,
+                // and the app takes a box that checks in for awake.
+                if (id(mqtt_client).is_connected()) id(mqtt_client).publish("${mqtt_topic}/status", "asleep", 6, 1, true);
                 box2::before_sleep(set, id(sleep_from_g));
                 App.run_safe_shutdown_hooks();
                 // Say goodbye to the broker, or it takes the box for lost after
@@ -2606,6 +2850,7 @@ script:
           cfg.top_up_min_g = ${min_top_up_weight};
           cfg.scoop_min_g = -(${min_clean_event_weight});
           cfg.scoop_min_s = ${min_clean_event_duration};
+          cfg.dig_s = ${dig_time};
           cfg.settle_s = ${top_up_settle_time};
           cfg.inert_sigma_g = id(still_limit).state;
           float lid_g = id(lid_weight).state;
@@ -2726,6 +2971,8 @@ script:
           if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
           const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
+          id(lid_off_level) = box.lid_off ? box.level_g : NAN;
+          if (!silent) id(load_tared) = false;
           if (silent) box.kind = BoxEventKind::NONE;
           // The scale can come back reading low (a loose wire does that), so
           // only hands seen on the box make it a scoop.
@@ -2879,7 +3126,8 @@ script:
               id(refill_was)[1] = box.scooped ? NAN : id(litter_weight).state;
               id(refill_was)[2] = id(saved_litter_added);
               id(refill_was)[3] = id(refill_was)[4] = NAN;
-              id(litter_weight).publish_state(level_kg - box_kg);
+              id(litter_weight).publish_state(level_kg - box_kg - (box.scooped || std::isnan(id(waste_weight).state)
+                                                                       ? 0.0f : id(waste_weight).state / 1000.0f));
               id(litter_added).publish_state(box.litter_added_g);
               // Scooped out, then topped up, in one go.
               if (box.scooped) {
@@ -2950,6 +3198,7 @@ script:
               ESP_LOGI("SA", "%.2f kg still on the scale, waiting for it to leave", end_tared_kg);
             } else if (heavy) {
               ESP_LOGW("SA", "%.2f kg sat through two timeouts; taring without counting waste", end_tared_kg);
+              id(load_tared) = true;
             } else if (end_tared_kg > 0.0f && (cat_event || continued)) {
               // Waste is what a cat left. Without one the difference is a box
               // nudged or sitting a little differently, not waste. A continued
@@ -3073,6 +3322,7 @@ script:
           get_visit_store().discard();
           id(suppress_visit) = false;
           id(low_hold_ms) = 0;
+          id(load_tared) = false;
           id(refill_ms) = 0;
           id(partly_seen) = false;
           id(cat_detected).publish_state(false);
