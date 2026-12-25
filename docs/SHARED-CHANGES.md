@@ -8,7 +8,7 @@ Two versions, for you to read or take from:
 | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. **It has not passed its bench test** |
 
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
-and, on `share/battery`, `litterbox-2.yaml`: cats, pins, time zone. Leave those out.
+and, on `share/battery`, `litterbox-battery.yaml`: cats, pins, time zone. Leave those out.
 
 ## Already in pull requests
 
@@ -58,15 +58,15 @@ seconds. See its [README](../tools/host_sim/README.md).
 It checks the scale every couple of seconds while asleep and starts fully only when the weight changes. It then runs the same visit
 logic as the mains box, sends the record over MQTT and goes back to sleep.
 
-- `box2_power.h`: the check, the sleep and the slow drift of a cold scale.
-- `box2_ulp_logic.h`, `box2_ulp.h`, `ulp/`: the same check on the chip's small low-power processor.
-- `box2_remote.h`: settings and missed cleans sent from Pet Assistant. They wait at the broker until the box wakes, and each is carried
+- `battery_power.h`: the check, the sleep and the slow drift of a cold scale.
+- `battery_ulp_logic.h`, `battery_ulp.h`, `ulp/`: the same check on the chip's small low-power processor.
+- `battery_remote.h`: settings and missed cleans sent from Pet Assistant. They wait at the broker until the box wakes, and each is carried
   out once.
 - `state_analyzer.h` on that branch also counts a scoop by the digging: 20 s with the lid off, and at least 5 g lighter.
 - `components/quad_hx711`: one HX711 for each load cell, so a dead or loose cell can be named.
-- `components/box2_ota`: updates fetched from Pet Assistant, tried first and undone if they fail.
+- `components/battery_ota`: updates fetched from Pet Assistant, tried first and undone if they fail.
 - `components/cal_page`: a guided calibration page served by the box.
-- `tools/box2`: the generator for `litterbox-2.yaml`, and tests that need no hardware.
+- `tools/battery`: the generator for `litterbox-battery.yaml`, and tests that need no hardware.
 
 Known problems:
 
