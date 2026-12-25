@@ -95,6 +95,7 @@ once('''  name: litterbox
     - scale_watch.h
     - box2_ota_logic.h
     - box2_power.h
+    - box2_remote.h
 ''')
 once('''    version: "esp32.hx711"
   on_boot:
@@ -224,6 +225,43 @@ once('''          BoxEvent box = get_box_monitor().finalize(duration, cat_event 
           if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
           const int box_duration = box2::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
+          id(lid_off_level) = box.lid_off ? box.level_g : NAN;
+          if (!silent) id(load_tared) = false;
+''')
+once('''two timeouts; taring without counting waste", end_tared_kg);
+''', '''two timeouts; taring without counting waste", end_tared_kg);
+              id(load_tared) = true;
+''')
+once('''          id(low_hold_ms) = 0;
+          id(refill_ms) = 0;
+''', '''          id(low_hold_ms) = 0;
+          id(load_tared) = false;
+          id(refill_ms) = 0;
+''')
+
+# --- the box tracker starts over at every wake: tell it the lid was off
+once('''      - script.execute: configure_box_monitor
+      - text_sensor.template.publish:
+''', '''      - script.execute: configure_box_monitor
+      - lambda: |-
+          // After a power cut nobody knows, and the litter weight is unknown too.
+          if (esp_reset_reason() == ESP_RST_POWERON || esp_reset_reason() == ESP_RST_BROWNOUT) id(lid_off_level) = NAN;
+          get_box_monitor().resume_lid_off(id(lid_off_level));
+      - text_sensor.template.publish:
+''')
+
+# --- a top-up on top of waste: the waste is not litter
+once('''              id(refill_was)[3] = id(refill_was)[4] = NAN;
+              id(litter_weight).publish_state(level_kg - box_kg);
+''', '''              id(refill_was)[3] = id(refill_was)[4] = NAN;
+              id(litter_weight).publish_state(level_kg - box_kg - (box.scooped || std::isnan(id(waste_weight).state)
+                                                                       ? 0.0f : id(waste_weight).state / 1000.0f));
+''')
+
+# --- its level drifts more than box 1's: a scoop also counts by the digging
+once('''          cfg.scoop_min_s = ${min_clean_event_duration};
+''', '''          cfg.scoop_min_s = ${min_clean_event_duration};
+          cfg.dig_s = ${dig_time};
 ''')
 
 # --- a wake from deep sleep is not a power cut
