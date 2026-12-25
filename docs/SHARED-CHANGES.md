@@ -12,23 +12,25 @@ and, on `share/battery`, `litterbox-2.yaml`: cats, pins, time zone. Leave those 
 
 ## Already in pull requests
 
-8 (box tracking), 9 (buttons for the empty box and full litter weights) and 10 (lid weight). This branch has two later fixes
-that are not in them yet:
+8 (box tracking), 9 (buttons for the empty box and full litter weights) and 10 (lid weight). On 25 December 2026, 9 and 10 each
+got one later fix from this branch:
 
-- `7fd8843`, for 10: a 1 kg press counts as the lid going on. A gentle press after a refill was missed at 1.5 kg.
-- `93c99e6`, for 9: the buttons sit under Controls, like Calibrate Scale.
+- 9: the buttons sit under Controls, like Calibrate Scale.
+- 10: a 1 kg press counts as the lid going on. A gentle press after a refill was missed at 1.5 kg.
 
 ## Easy to take
 
-These three apply to your `main` (`e2190b6`), in this order, with no conflicts:
+Each of these is a branch with one commit on your `main` (`e2190b6`). They merge without conflicts, in any order, also with
+8, 9 and 10. Each compiles on your version, but I have only run them on my box as part of `share/mains`.
 
-| Commit | What goes wrong without it |
+| Branch | What goes wrong without it |
 | --- | --- |
-| `81d9959` | Something put on the box after the event starts, like the lid after a scoop, is counted as part of the cat |
-| `137a324` | A short twitch splits one squat, and a still stretch of exactly 1 s isn't joined back on |
-| `2e8f64d` | Two still periods of the same type are reported as unknown instead of that type |
+| [`fix/pre-entry-baseline`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/pre-entry-baseline) | Something put on the box after the event starts, like the lid after a scoop, is counted as part of the cat |
+| [`fix/merge-1s-fragment`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/merge-1s-fragment) | A still stretch of exactly 1 s after a short twitch isn't joined back on, so its time doesn't count |
+| [`fix/same-type-periods`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/same-type-periods) | Two still periods of the same type are reported as unknown instead of that type |
 
-I replayed recorded visits through the first two. Each changed the result of only the visit it was written for.
+I replayed recorded visits through the first two, on my build. Each changed the result of only the visit it was written for.
+For the second, that visit's stretches add up to 5.2 s: enough on my build, but still under your 8 s minimum.
 
 ## Worth reading, but tied to the rest
 
