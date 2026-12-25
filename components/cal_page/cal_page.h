@@ -2,7 +2,7 @@
 // The box's own two pages, on the web_server's port and login. ESPHome's page
 // with every setting is at /?all=1; plain / leads to /status.
 //   GET  /status               weight, battery and sleep at a glance (status.html)
-//   GET  /status/state         what it shows (JSON from box2::status_json)
+//   GET  /status/state         what it shows (JSON from battery::status_json)
 //   POST /status/awake         stay awake for another Maintenance Time
 // Looking at /status doesn't keep the box awake.
 //

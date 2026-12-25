@@ -1,0 +1,12 @@
+# Battery box (Seeed XIAO ESP32-S3, 8 MB flash). Fresh device, so no old layout to
+# keep (the mains box's partitions.csv explains why it has to keep its nvs in place).
+# Same order as the mains box: two app slots for OTA, the visit journal at the full
+# 1 MB visit_store.h can index (MAX_SECTORS 256), then nvs. ~2.9 MB unused.
+#
+# Name,    Type, SubType,   Offset,   Size
+otadata,   data, ota,       0x9000,   0x2000
+phy_init,  data, phy,       0xB000,   0x1000
+app0,      app,  ota_0,     0x10000,  0x1F0000
+app1,      app,  ota_1,     0x200000, 0x1F0000
+visits,    data, undefined, 0x3F0000, 0x100000
+nvs,       data, nvs,       0x4F0000, 0x20000

@@ -1,7 +1,7 @@
 #pragma once
 // Four HX711s, one per load cell, sharing one PD_SCK line.
 //
-// Plain ESP-IDF, no ESPHome, so box2_power.h can read the scale before ESPHome
+// Plain ESP-IDF, no ESPHome, so battery_power.h can read the scale before ESPHome
 // has set anything up. The ESPHome sensor (quad_hx711.h) uses the same code.
 //
 // Why the chips are read together, and what can go wrong:
@@ -14,7 +14,7 @@
 //   and reports the ones that weren't (`late`). The caller discards the whole
 //   sample then. A chip with a loose DOUT wire fails the same check.
 // - A power-down (PD_SCK high > 60 us) and power-up restarts all four at the
-//   same moment, so right after power-up (box 2's wake checks) they are in step.
+//   same moment, so right after power-up (the battery box's wake checks) they are in step.
 // If the bench shows many late samples, the fallback is one PD_SCK per chip.
 
 #include <cstdint>
