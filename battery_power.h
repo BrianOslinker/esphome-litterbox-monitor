@@ -107,7 +107,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52007 + (BATTERY_ULP ? 0x02000000 : 0);  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52008 + (BATTERY_ULP ? 0x02000000 : 0);  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -142,6 +142,8 @@ struct State {
   float cold_off_g;    // learned: idle check minus warm level; NAN = not yet
   float learn_sum;
   uint16_t learn_n;
+  bool learn_offset;  // this sleep follows a quiet check-in: its cold offset counts
+  bool offset_sure;   // cold_off_g was learned in such a sleep
   uint32_t since_warm_ms;  // asleep and checking since the last warm level
   uint32_t since_hb_ms;
   uint32_t trace_after_ms;  // > 0: wake into WARMUP_TRACE this long after the last warm level
@@ -183,7 +185,8 @@ struct Boot {
   float wake_reading_g = NAN;
   float est_warm_g = NAN;  // drift-corrected warm level at wake, NAN if unknown
   bool step = false;       // VISIT: for a small change that lasts (STEP_CHECKS), not for one over the Wake Threshold
-  bool step_from_start = false;  // ... there from the first check on: it may be the cold offset that is wrong
+  bool visit_seen = false;  // a visit was open at some point in this wake
+  bool step_from_start = false;  // ... there from the first check on
 #if BATTERY_ULP
   uint32_t powered_before_us = 0;  // the ULP had the HX711s on this long before powerup_us
   bool ulp_checked = false;        // the ULP made checks in this sleep: State::last_check_g is its last
@@ -365,8 +368,8 @@ inline void clear_stats() {
 
 /**
  * How much heavier the scale reads `t_s` after the HX711 powered up, as a share
- * of the full cold offset. Mains box, drift test: +14 -> +6 (5 s) -> +3
- * (20 s) -> +0.7 (45 s) -> 0 (60 s). The battery box's own curve: WARMUP_TRACE.
+ * of the full cold offset. The mains box's curve (docs/BATTERY-TUNING-NOTES.md,
+ * "Warm-up"); this box's own still has to be measured: WARMUP_TRACE.
  */
 inline float warmup_share(float t_s) {
   static const float T[] = {0.0f, 5.0f, 20.0f, 45.0f, 60.0f};
@@ -406,8 +409,9 @@ static const uint16_t LEARN_N = 8;
 // Idle checks within this of the baseline move it (slow temperature drift).
 static const float TRACK_G = 30.0f;
 static constexpr float TRACK_ALPHA = 0.2f;
-// The drift-corrected warm level is trusted this far from the last warm one.
-static const float DRIFT_MAX_G = 50.0f;
+// The drift-corrected warm level is trusted this far from the last warm one. After a
+// heavy cat it sank 46 g; past the limit the zero is wrong by all of it.
+static const float DRIFT_MAX_G = 100.0f;
 // A change too small to wake the box at once (a small scoop) does so once it has
 // lasted this many checks: until it is judged, the next visit is measured from
 // the wrong level.
@@ -440,6 +444,17 @@ inline float drift_corrected_warm_g(const State &s) {
     if (fabsf(est - s.warm_g) < DRIFT_MAX_G) return est;
   }
   return s.warm_g;
+}
+
+/**
+ * LEARN_N checks against the warm level are in: is their mean the cold offset?
+ * For hours after a visit the level may still sink, which would pass for one
+ * (docs/BATTERY-TUNING-NOTES.md). Until a quiet sleep has given one, any will do.
+ */
+inline void learned_offset(State &s) {
+  if (!s.learn_offset && s.offset_sure) return;
+  s.cold_off_g = s.learn_sum / LEARN_N;
+  s.offset_sure = s.learn_offset;
 }
 
 /** What an idle box should read now. NAN if unknown. */
@@ -641,7 +656,7 @@ inline Mode early_check(const Pins &p) {
     if (!std::isnan(s.warm_g) && s.since_warm_ms >= LEARN_AFTER_MS && s.learn_n < LEARN_N) {
       if (near) {
         s.learn_sum += g - s.warm_g;
-        if (++s.learn_n == LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
+        if (++s.learn_n == LEARN_N) learned_offset(s);
       } else {
         // Scooped or moved, by less than wakes the box: that is no offset.
         s.learn_sum = 0.0f;
@@ -716,15 +731,21 @@ inline void before_sleep(const Settings &set, float warm_g) {
   Boot &b = boot();
   s.set = set;
   if (!std::isnan(warm_g)) {
-    // A new warm level (readings awake are warm-up corrected): the cold
-    // offset is learned again from it, and until then a visit's tare is this
-    // level (est_warm_g).
+    // A new warm level (readings awake are warm-up corrected): until LEARN_N
+    // checks have been held against it, a visit's tare is this level (est_warm_g).
     s.warm_g = warm_g;
     s.base_g = NAN;
+    // A check-in can come right after a visit, with the level still sinking.
+    const bool settled = s.since_warm_ms >= 2 * LEARN_AFTER_MS;
     s.since_warm_ms = 0;
     s.learn_sum = 0.0f;
     s.learn_n = 0;
-    if (b.step_from_start) s.cold_off_g = NAN;
+    // Off from the first check on: the offset is wrong, or it sank after a visit.
+    if (b.step_from_start && (s.learn_offset || !s.offset_sure)) {
+      s.cold_off_g = NAN;
+      s.offset_sure = false;
+    }
+    s.learn_offset = b.mode == Mode::HEARTBEAT && !b.visit_seen && settled;
   }
   s.step_n = 0;
   s.missing_mask = 0;  // this wake has told; a cell still missing is found again
@@ -914,9 +935,9 @@ inline float litter_by_weight(float level_kg, float box_g, float waste_g) {
 
 /**
  * The litter weight is worked out at a scoop or a top-up. Something that stood
- * on the box and was taken for litter would leave it wrong until the next one
- * (once 2 kg too much). NAN = leave it: it is about right, or was unknown,
- * as after a power cut. The level drifts by tens of grams, so not for less.
+ * on the box and was taken for litter would leave it wrong until the next one.
+ * NAN = leave it: it is about right, or was unknown, as after a power cut. The
+ * level drifts by tens of grams, so not for less.
  */
 inline float corrected_litter(float shown_kg, float by_weight_kg) {
   static const float WRONG_KG = 0.1f;

@@ -376,6 +376,39 @@ static void test_visit() {
   printf("visit ok\n");
 }
 
+/** The main CPU sleeps after a wake of this kind until the check-in; the ULP's checks read `checks_g`. */
+static void sleep_to_check_in(Mode after, bool visit_seen, double checks_g) {
+  battery::boot().mode = after;
+  battery::boot().visit_seen = visit_seen;
+  battery::state().since_hb_ms = 0;
+  g.counts = [=](int, int) { return g_to_counts(checks_g); };
+  fall_asleep(5000, settings());
+  assert(run_until_up() == Mode::HEARTBEAT && battery::state().learn_n == battery::LEARN_N);
+}
+
+/** A level that still sinks after a visit is no cold offset, whoever makes the checks. */
+static void test_offset_only_after_check_in() {
+  battery::State &s = battery::state();
+  for (bool ulp : {false, true}) {
+    reset_world(false, ulp);
+    s.cold_off_g = NAN;
+    auto is = [&](float offset, float est) {
+      return std::fabs(s.cold_off_g - offset) < 0.1 && std::fabs(battery::boot().est_warm_g - est) < 0.2;
+    };
+    sleep_to_check_in(Mode::VISIT, true, 4986);  // unknown: learned from whatever comes first, until a quiet check-in
+    assert(is(-14, 5000));
+    sleep_to_check_in(Mode::HEARTBEAT, false, 5006);
+    assert(is(6, 5000));
+    sleep_to_check_in(Mode::VISIT, true, 4986);
+    assert(is(6, 4980));
+    sleep_to_check_in(Mode::HEARTBEAT, true, 4986);
+    assert(is(6, 4980));
+    sleep_to_check_in(Mode::HEARTBEAT, false, 5008);
+    assert(is(8, 5000));
+  }
+  printf("offset only after a check-in ok\n");
+}
+
 static void test_heartbeat_and_trace() {
   battery::State &s = battery::state();
   for (uint32_t ms : {1000u, 2000u, 30000u}) {
@@ -878,6 +911,7 @@ int main() {
 #define RUN(name) run(#name, test_##name)
   RUN(visit);
   RUN(heartbeat_and_trace);
+  RUN(offset_only_after_check_in);
   RUN(fault);
   RUN(cut_off);
   RUN(trouble);

@@ -1020,6 +1020,7 @@ static void test_learning_disturbed() {
   g_cause = ESP_SLEEP_WAKEUP_TIMER;
   auto cold = [](int i) { return i < 12 ? 7 + 8 * i / 12.0f : 15.0f; };
   for (float step : {-34.0f, 34.0f, -60.0f, 80.0f}) {
+    battery::boot().mode = Mode::HEARTBEAT;
     sleep_from_firmware(5000);
     s.fault_told = false;
     s.since_hb_ms = 0;
@@ -1200,6 +1201,8 @@ static void test_plausible_coef() {
 /** 40 quiet checks: warm at 5000 g, a cold offset of 15 g learned. */
 static void quiet_night() {
   battery::state().step_wakes = 0;
+  battery::boot().mode = battery::Mode::HEARTBEAT;
+  battery::state().since_warm_ms = 3600000;  // an hour asleep before this check-in
   sleep_from_firmware(5000);
   battery::state().fault_told = false;
   battery::state().since_hb_ms = 0;
@@ -1262,6 +1265,7 @@ static void test_first_check_off() {
   auto &s = battery::state();
   g_cause = ESP_SLEEP_WAKEUP_TIMER;
   quiet_night();
+  battery::boot().mode = Mode::HEARTBEAT;
   sleep_from_firmware(5000);
   for (int i = 1; i < battery::STEP_CHECKS; i++) {
     assert(run_boot(4940 + 10) == Mode::CHECK);
@@ -1300,6 +1304,109 @@ static void test_mended_cell() {
   printf("mended cell ok\n");
 }
 
+/** The firmware goes to sleep after a wake of this kind, and checks 40 times. */
+static void sleep_and_check(battery::Mode after, bool visit_seen, float warm_g, float checks_g) {
+  battery::boot().mode = after;
+  battery::boot().visit_seen = visit_seen;
+  sleep_from_firmware(warm_g);
+  battery::state().since_hb_ms = 0;
+  battery::state().fault_told = false;
+  for (int i = 0; i < 40; i++) assert(run_boot(checks_g) == battery::Mode::CHECK);
+}
+// A level that still sinks after a visit is no cold offset.
+static void test_offset_only_after_check_in() {
+  using battery::Mode;
+  auto &s = battery::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  auto offset_is = [&](float g) { return std::fabs(s.cold_off_g - g) < 0.1; };
+  auto est_is = [&](float g) { return std::fabs(battery::boot().est_warm_g - g) < 0.1; };
+  // Unknown, as after a power cut: learned from whatever comes first, and again until a quiet check-in.
+  s.cold_off_g = NAN;
+  s.offset_sure = false;
+  sleep_and_check(Mode::VISIT, true, 5000, 4986);
+  assert(offset_is(-14));
+  sleep_and_check(Mode::VISIT, true, 5000, 5004);
+  assert(offset_is(4) && est_is(5000));
+  sleep_and_check(Mode::HEARTBEAT, false, 5000, 5006);
+  assert(offset_is(6));
+  // After a visit the level sinks 20 g: the offset stays, and the zero follows the level.
+  sleep_and_check(Mode::VISIT, true, 5000, 4986);
+  assert(offset_is(6) && est_is(4980));
+  // A visit that began during a check-in is a visit.
+  sleep_and_check(Mode::HEARTBEAT, true, 5000, 4986);
+  assert(offset_is(6) && est_is(4980));
+  // After a quiet check-in it is learned again.
+  sleep_and_check(Mode::HEARTBEAT, false, 5000, 5008);
+  assert(offset_is(8) && est_is(5000));
+  // Maintenance is no check-in: somebody was at the box.
+  sleep_and_check(Mode::MAINTENANCE, false, 5000, 4990);
+  assert(offset_is(8));
+  // Not after one that came right after a visit: the level still sinks.
+  for (int checks : {6, 30}) {  // 30 s, 2.5 min
+    battery::boot().mode = Mode::VISIT;
+    battery::boot().visit_seen = true;
+    sleep_from_firmware(5000);
+    for (int i = 0; i < checks; i++) assert(run_boot(4995) == Mode::CHECK);
+    sleep_and_check(Mode::HEARTBEAT, false, 4990, 4980);
+    assert(offset_is(8));
+  }
+  // Too short a sleep to learn from changes nothing.
+  battery::boot().mode = Mode::HEARTBEAT;
+  sleep_from_firmware(5000);
+  for (int i = 0; i < 5; i++) assert(run_boot(5020) == Mode::CHECK);
+  assert(offset_is(8));
+  printf("offset only after a check-in ok\n");
+}
+// However far the level sinks, bit by bit, the zero goes with it.
+static void test_zero_follows_long_sink() {
+  using battery::Mode;
+  auto &s = battery::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  s.cold_off_g = NAN;
+  sleep_and_check(Mode::VISIT, true, 5000, 5006);
+  sleep_and_check(Mode::HEARTBEAT, false, 5000, 5006);
+  assert(s.offset_sure);
+  battery::boot().mode = Mode::VISIT;
+  battery::boot().visit_seen = true;
+  sleep_from_firmware(5000);
+  s.since_hb_ms = 0;
+  for (int i = 1; i <= 300; i++) assert(run_boot(5006 - 60 * (1 - std::exp(-i / 60.0f))) == Mode::CHECK);
+  assert(std::fabs(battery::boot().est_warm_g - 4940) < 1);
+  printf("zero follows a long sink ok\n");
+}
+// 35 g of sinking looks like a step from the first check on. It wakes the box, but says nothing about the offset.
+static void test_sinking_step_keeps_offset() {
+  using battery::Mode;
+  auto &s = battery::state();
+  g_cause = ESP_SLEEP_WAKEUP_TIMER;
+  auto step_after = [&](Mode after) {
+    s.cold_off_g = NAN;
+    s.step_wakes = 0;
+    sleep_and_check(Mode::VISIT, true, 5000, 5006);
+    sleep_and_check(Mode::HEARTBEAT, false, 5000, 5006);
+    battery::boot().mode = after;
+    battery::boot().visit_seen = after == Mode::VISIT;
+    sleep_from_firmware(5000);
+    for (int i = 1; i < battery::STEP_CHECKS; i++) assert(run_boot(4965) == Mode::CHECK);
+    assert(run_boot(4965) == Mode::VISIT && battery::boot().step_from_start);
+    sleep_from_firmware(4965);
+  };
+  step_after(Mode::VISIT);
+  assert(std::fabs(s.cold_off_g - 6) < 0.1);
+  step_after(Mode::HEARTBEAT);
+  assert(std::isnan(s.cold_off_g));
+  // One that no quiet sleep has confirmed is not worth keeping.
+  sleep_and_check(Mode::VISIT, true, 5000, 5006);
+  s.step_wakes = 0;
+  battery::boot().visit_seen = true;
+  sleep_from_firmware(5000);
+  for (int i = 0; i < battery::STEP_CHECKS; i++) run_boot(4965);
+  assert(battery::boot().step_from_start);
+  sleep_from_firmware(4965);
+  assert(std::isnan(s.cold_off_g));
+  printf("sinking keeps the offset ok\n");
+}
+
 int main() {
   using battery::Mode;
   // BATTERY_TEST=<name>: only that one, of those that need nothing from the rest.
@@ -1308,6 +1415,9 @@ int main() {
     run_boot(5000);
     if (!strcmp(only, "step_asleep")) return test_step_asleep(), 0;
     if (!strcmp(only, "first_check_off")) return test_first_check_off(), 0;
+    if (!strcmp(only, "offset")) return test_offset_only_after_check_in(), 0;
+    if (!strcmp(only, "long_sink")) return test_zero_follows_long_sink(), 0;
+    if (!strcmp(only, "sinking")) return test_sinking_step_keeps_offset(), 0;
     if (!strcmp(only, "mended_cell")) return test_mended_cell(), 0;
     return 2;
   }
@@ -1405,6 +1515,9 @@ int main() {
   test_sleep_status();
   test_status_page();
   test_learning_disturbed();
+  test_offset_only_after_check_in();
+  test_sinking_step_keeps_offset();
+  test_zero_follows_long_sink();
   test_rest();
   test_clock();
   test_last_look();

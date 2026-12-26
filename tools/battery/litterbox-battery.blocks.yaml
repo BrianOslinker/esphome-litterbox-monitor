@@ -51,8 +51,7 @@
   i2c_scl_pin: "6"      # D5
 
   # First values of the settings on the web page; they live in flash after.
-  # None of 163 recorded pees and poops was missed at any rest from 1 to 5 s;
-  # 5 s would use about half the power of 2 s (an estimate).
+  # A longer Check Interval saves battery: docs/BATTERY-TUNING-NOTES.md.
   check_interval_s: "2"
   wake_threshold_g: "100"
   heartbeat_min: "60"
@@ -61,8 +60,7 @@
   maintenance_hold_max_min: "60"
   # Hands at work this long with the lid off, the lid back on and the box no
   # heavier: a scoop, however little it took out. This box's level sinks and
-  # creeps by up to 30 g, which can hide a clump (once 33 g out read as 9).
-  # The quickest of 38 recorded scoops took 17 s; those over 20 g need none.
+  # creeps, which can hide a clump. docs/BATTERY-TUNING-NOTES.md, "Small scoops".
   dig_time: "20" # seconds
   # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
   # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
@@ -652,7 +650,7 @@ wifi:
           // keep the box awake, or a loose wire would empty the battery.
           bool visit_open = id(event_open) || id(end_held) || id(suppress_visit);
           static bool judged = false;
-          if (visit_open) judged = true;
+          if (visit_open) judged = battery::boot().visit_seen = true;
           auto *cells = id(hx711_analog_value);
           // Silent also covers one value repeated: no event can open on that.
           bool answers = !std::isnan(tared) && cells->missing_mask() == 0 && !get_scale_watch().silent() &&
@@ -845,7 +843,7 @@ wifi:
             // The tare is where the box stood (warm) when it last went to
             // sleep, moved by any slow drift the idle checks saw since.
             float cur_g = (id(tare_value) + id(auto_tare_value)) * 1000.0f;
-            if (!std::isnan(b.est_warm_g) && fabsf(b.est_warm_g - cur_g) < 50.0f) {
+            if (!std::isnan(b.est_warm_g) && fabsf(b.est_warm_g - cur_g) < battery::DRIFT_MAX_G) {
               id(auto_tare_value) += (b.est_warm_g - cur_g) / 1000.0f;
               ESP_LOGI("battery", "Tare moved %+.1f g by drift seen while asleep", b.est_warm_g - cur_g);
             }

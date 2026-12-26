@@ -388,16 +388,11 @@ class WeightBuffer {
 
 class StateAnalyzer {
  public:
-  // Local: judge one cat by how long it holds still instead of by wobble.
-  // Some cats' pees hold still for only 3-9 s at std dev 3-7 g, so the wobble
-  // rule missed them or called them poops; their poops held still 14-20 s.
-  // For that cat only: a still stretch counts from min_still_s when it left
-  // >= 10 g, the longest stretch decides (<= pee_max_s pee, longer poop) and
-  // nothing left behind (<= 0 g) is no elimination - lying or standing on
-  // the lid reads as long, very still stretches. cat < 0 turns it off.
-  // With less than 10 g left a stretch needs min_still_low_s (others: 7 s):
-  // one pee held still 6.1 s and left only ~1 g.
-  // Kept across init(); the other cats keep the wobble rule.
+  // Local: judge one cat by how long it holds still instead of by wobble. A still
+  // stretch counts from min_still_s if it left >= 10 g, else from min_still_low_s;
+  // the longest one decides (<= pee_max_s pee, longer poop); nothing left behind
+  // (<= 0 g) is no elimination. cat < 0 turns it off. Kept across init().
+  // Why: docs/TUNING-NOTES.md, "One cat judged by stillness".
   void set_duration_rule(int cat, float pee_max_s, float min_still_s, float min_still_low_s = 5.0f) {
     rule_cat_ = cat;
     rule_pee_max_ = static_cast<int>(lroundf(pee_max_s * HZ));
@@ -430,15 +425,10 @@ class StateAnalyzer {
 
     current_weight_g_ = weight;
     current_sample_ = index;
-    // Local: drop single garbled HX711 reads. One under the 4 kg spike filter
-    // (−2 kg once; 1–3 a day) breaks a still stretch for a
-    // second, enough to cut a 5–8 s squat short. Judge each reading one
-    // sample late: if it sits far from both neighbours while they agree, use
-    // their mean instead. Only true one-sample glitches change — a plain
-    // median of three also smooths a cat's wobble, makes it look still for
-    // longer and shifted 6 of 181 replayed verdicts (thresholds were tuned
-    // on raw readings). The buffer still records the raw reading, so replays
-    // filter the same way. 100 ms of delay.
+    // Local: drop single garbled HX711 reads. Judged one sample (100 ms) late: far from
+    // both neighbours while they agree, their mean is used instead. Not a median of
+    // three: that makes a wobbling cat look still. The buffer keeps the raw reading, so
+    // replays filter the same way. docs/TUNING-NOTES.md, "Single bad readings".
     {
       float g = weight;
       if (std::isnan(prev1_)) {
@@ -555,9 +545,7 @@ class StateAnalyzer {
             transition_to(AnalyzerState::ENTERING);
           }
         } else if (gap_cnt_ > REENTRY_WIN) {
-          // Median of the last second: one garbled HX711 read must not
-          // decide the waste (a -2010 g read turned a pee
-          // into -184 g and no elimination).
+          // Median of the last second: one garbled HX711 read must not decide the waste.
           waste_weight_ = window_.median();
           waste_set_ = true;
           return;
@@ -665,13 +653,11 @@ class StateAnalyzer {
   static constexpr int HZ = 10;
   /** sqrt(250) — TS compares sqrt(sample var) to this (not variance to 250). */
   static constexpr float STABLE_VARIANCE_SQRT = 15.811388f;
-  // Local: 3 s (upstream 1.5 s). One poop held
-  // still for 1-4 s at a time with 2-3 s jolts between, so no piece reached
-  // the 7 s minimum. 2.5-5 s changes no other journaled visit.
+  // Local: 3 s (upstream 1.5 s), for a cat that jolts in the middle of a poop.
+  // docs/TUNING-NOTES.md, "Merging still stretches".
   static constexpr float STABLE_MERGE_GAP = 3.0f * HZ;
   // A merged period that moves this much is not a cat holding still (real
-  // eliminating periods measure < 10 g); without it a 3 s gap bridged a
-  // 5.8 s, 158 g period into another visit and made it "unknown".
+  // eliminating periods measure < 10 g). Needed because of the 3 s gap above.
   static constexpr float ELIM_MAX_STD_DEV = 20.0f;
   static constexpr float ENTRY_DELTA_MIN = 1200.0f;
   static constexpr float ENTRY_DELTA_FRAC = 0.22f;
@@ -876,15 +862,10 @@ class StateAnalyzer {
       }
     }
 
-    // Downgrade short ELIMINATING periods. 8 s matches cat-health's
-    // StateAnalyzer (re-tuned on 1818 visits); at 5 s a cat
-    // holding still for a few seconds while exploring read as an elimination.
-    // Local: 7 s. A small pee held still for 7.0 s and
-    // was dropped at 8 s; replaying the journal at 7 s changed no other visit.
-    // A 5-7 s period is kept when the cat left weight behind: One visit
-    // held still for 6.8 s and left +37 g. Exploring cats that hold
-    // still ~5 s leave nothing, so they still read as no elimination.
+    // Downgrade short ELIMINATING periods: under 7 s (upstream 8 s), or under 5 s if
+    // the cat left weight behind. Exploring cats hold still for ~5 s and leave nothing.
     // The duration-rule cat: rule_min_still_low_ (5 s) - see set_duration_rule.
+    // docs/TUNING-NOTES.md, "Shortest elimination".
     const int min_elim = duration_rule ? rule_min_still_low_ : 7 * HZ;
     const int min_elim_with_waste = duration_rule ? rule_min_still_ : 5 * HZ;
     const float min_elim_waste_g = 10.0f;
@@ -940,18 +921,13 @@ class StateAnalyzer {
 
   /**
    * Local: the cat's weight averaged over its time on the box (OCCUPIED and
-   * ELIMINATING samples), rather than the mean of its steadiest stretch,
-   * which for one cat is the squat and reads heavy (once 5.92 vs 5.83
-   * kg). The four corner cells disagree by up to ~7 % (bottle tests), so one
-   * posture is position-biased; averaging spreads it out. Over 56 visits it
-   * cut one cat's visit-to-visit scatter from 72 to 48 g.
-   * Robust and in fixed memory: 10 %-trimmed mean of 1 s medians. The deposit (waste)
-   * is subtracted as it builds up: from nothing at the first eliminating
-   * period's start to all of it at the last one's end. Under SA_AVG_MIN_S of settled samples: the steadiest-stretch
-   * weight. Mean and median of the 1 s medians more than SA_AVG_STEP_G apart:
-   * part of the weight was held off mid-visit, no weight.
-   * Same rules as visit-logger's _inbox_kg (ha-stack bca7eee), which trims
-   * 10 % of the sorted samples themselves (no room for that here).
+   * ELIMINATING samples): the 10 %-trimmed mean of 1 s medians, in fixed memory.
+   * The deposit (waste) is subtracted as it builds up: from nothing at the first
+   * eliminating period's start to all of it at the last one's end.
+   * Under SA_AVG_MIN_S of settled samples: the steadiest-stretch weight. Mean and
+   * median of the 1 s medians more than SA_AVG_STEP_G apart: part of the weight was
+   * held off mid-visit, no weight. Keep in step with visit-logger's _inbox_kg.
+   * Why: docs/TUNING-NOTES.md, "Weight averaged over the visit".
    */
   void inbox_average(const WeightBuffer &buf) {
     StateResult &r = result_;
@@ -996,9 +972,8 @@ class StateAnalyzer {
       r.weight_method = WeightMethod::FALLBACK;
       return;
     }
-    // Trimmed mean (10 % off each end) of the 1 s medians: a cat with its
-    // front paws on the rim for a few seconds (once 14 s at 4-6 kg)
-    // drags a plain mean 265 g low.
+    // Trimmed mean (10 % off each end) of the 1 s medians: a few seconds with the
+    // front paws on the rim would drag a plain mean low.
     std::sort(med, med + nmed);
     int trim = nmed / 10;
     float sum = 0.0f;
@@ -1044,7 +1019,7 @@ class StateAnalyzer {
 // stood with the lid on, so the lid is off once a level holds a lid's weight
 // below that (or one step of about its weight goes down). It is back on when
 // the level rises after a hard press — seating a lid pushes 2-8 kg for a
-// moment, a cat landing overshoots its weight by about 1 kg at most — and
+// moment, a cat landing overshoots its weight by up to 1.3 kg — and
 // either the rise is about its weight or the box then goes dead still.
 // Litter pours in as a ramp with no press. Nothing is decided with a cat on
 // the box. Levels measured with the lid off count as if it were on, and the
@@ -1142,8 +1117,8 @@ class BoxMonitor {
     inert_max_ = 0;
     ev_lid_off_ = lid_off_;
     // Only a lid that comes off or goes on in this event waives the scoop
-    // minimum: one left off from before says nothing about this event (once,
-    // with the lid taken for off, 8 s sags of 50-150 g were scoops).
+    // minimum: one left off from before says nothing about this event.
+    // docs/TUNING-NOTES.md, "Lid".
     lid_opened_ = false;
     lid_on_step_g_ = cfg_.lid_g;
     // With the lid on, the tare is where the box stands: anything a lid's
@@ -1394,10 +1369,9 @@ class BoxMonitor {
       if (lvl - from >= cfg_.top_up_min_g && monotonic_from(ls)) lid_off_filled_ = true;
     }
     // The lid is "off" but the box stands where it did with the lid on, and
-    // nothing went in: the lid never came off (or went back on unseen). With
-    // it off the box sits a lid's weight lower, and nothing a cat does lifts
-    // it back. Without this a missed lid-on stays wrong until the next
-    // cleaning (once off for hours with the box back at its level).
+    // nothing went in: the lid never came off (or went back on unseen). Without
+    // this a missed lid-on stays wrong until the next cleaning.
+    // docs/TUNING-NOTES.md, "Lid".
     if (cfg_.lid_g > 0.0f && lid_off_ && !absent_ && !deep_clean_ && !std::isnan(lid_ref_g_)) {
       float actual = pl_count_ > 0 ? pl_[pl_count_ - 1].mean_g : win_.mean();
       // Unless it was topped up while off (scooped, then refilled, lid still
@@ -1412,10 +1386,9 @@ class BoxMonitor {
     BoxEvent &r = result_;
     r.kind = BoxEventKind::NONE;
     r.level_g = pl_count_ > 0 ? level(pl_count_ - 1) : with_lid(win_.mean(), lid_off_);
-    // Ended the moment the lid went back on (take_lid_back): the box has held
-    // still at its new level for only a second or so, too short to close as
-    // a plateau, and the last closed one is from before the lid went on and
-    // the last scoopful came out (once 105 g low). Take the new level.
+    // Ended the moment the lid went back on (take_lid_back): too soon for the new
+    // level to close as a plateau, and the last closed one is from before the lid
+    // went on and the last scoopful came out. Take the new level.
     if (!ended_stable && pl_n_ >= LID_HOLD && lid_level_ok_ && !pl_cat_ && !lid_off_)
       r.level_g = with_lid(static_cast<float>(pl_mean_), pl_lid_off_);
     r.litter_added_g = 0.0f;
@@ -1477,10 +1450,11 @@ class BoxMonitor {
       r.kind = BoxEventKind::SCOOP;
       return r;
     }
-    // A scale that sinks and creeps can hide a small clump. Only looked into,
-    // the box came back level or a few grams up (32 and 34 s of hands).
+    // A scale that sinks and creeps can hide a small clump: long enough at work with
+    // the lid off is a scoop too, if the box ends at least DIG_MIN_G lighter.
     // A lid only found on after all must have been pressed on: a scale that
     // sags by a lid's weight and creeps back never reads above the box.
+    // docs/BATTERY-TUNING-NOTES.md, "Small scoops".
     const bool lid_put_back = lid_opened_ && !ev_lid_off_ && !lid_off_ &&
                               (!lid_healed_ || lid_off_max_ >= base + LID_PRESS_G);
     if (!cat_event && cfg_.dig_s > 0 && dig_n_ >= cfg_.dig_s * HZ && lid_put_back && !hold_broken_ &&
@@ -1517,19 +1491,16 @@ class BoxMonitor {
   static constexpr float LID_SCOOP_G = 150.0f;
   /**
    * Straight down from the lid-on level in one step, the lid plus at most
-   * this: a first scoopful can be out before the box first holds still (the
-   * biggest single scoop on record took 236 g), but a 1092 g weight lifted
-   * off the lid is not the lid.
+   * this: room for a first scoopful, but not for a weight lifted off the lid.
+   * docs/TUNING-NOTES.md, "Lid".
    */
   static constexpr float LID_FIRST_SCOOP_G = 400.0f;
   /** A lid lifted off for a moment holds still for only a second or two. */
   static constexpr int LID_HOLD = HZ;
   /**
-   * Seating a lid presses 1.9-8.3 kg above the level it leaves (17 of 17
-   * recorded), but a gentle seating pressed only 1.2 kg and the
-   * lid was missed. A cat landing overshoots its own weight by up to 1.3 kg
-   * (54 recorded), but that never gets here: a cat is caught before the lid
-   * is judged, and a step that isn't lid-sized still needs the box dead still.
+   * Seating a lid presses at least this far above the level it leaves. A cat
+   * landing can too, but is caught before the lid is judged, and a step that
+   * isn't lid-sized still needs the box dead still. docs/TUNING-NOTES.md, "Lid".
    */
   static constexpr float LID_PRESS_G = 1000.0f;
   /** Digging that leaves the box less lighter than this took nothing out (the two missed scoops: 8 and 9 g). */
@@ -1682,11 +1653,9 @@ class BoxMonitor {
       bool step = d <= -(cfg_.lid_g - tol) && d >= -(cfg_.lid_g + tol + LID_SCOOP_G);
       // The first level may still have the lid resting on the box or a hand
       // on it; once one holds a lid's weight below the start, it is off.
-      // Straight down from the lid-on level in one step, only a lid's worth
-      // (plus a first scoopful, LID_FIRST_SCOOP_G) counts: more than that at once is something
-      // else coming off, such as a weight set on the lid and lifted away
-      // again (once 1092 g off read as lid off + scoop). Via a level in
-      // between (a hand still on the box) it can be any amount.
+      // Straight down from the lid-on level in one step, only a lid's worth plus
+      // LID_FIRST_SCOOP_G counts: more at once is something else coming off. Via a
+      // level in between (a hand still on the box) it can be any amount.
       bool from_ref = !std::isnan(lid_ref_g_) && std::abs(last_level_g_ - lid_ref_g_) <= LEVEL_TOL;
       bool below = !std::isnan(lid_ref_g_) && g <= lid_ref_g_ - (cfg_.lid_g - tol) &&
                    (!from_ref || g >= lid_ref_g_ - (cfg_.lid_g + tol + LID_FIRST_SCOOP_G));

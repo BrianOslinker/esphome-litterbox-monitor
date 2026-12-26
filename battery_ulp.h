@@ -237,7 +237,7 @@ inline Woke collect(uint64_t tick_now) {
     s.base_g = l.has_base ? q_to_g(set, l.base) : NAN;
     s.learn_n = l.learn_n;
     s.learn_sum = q_to_diff_g(set, l.learn_sum);
-    if (learned < LEARN_N && s.learn_n >= LEARN_N) s.cold_off_g = s.learn_sum / LEARN_N;
+    if (learned < LEARN_N && s.learn_n >= LEARN_N) learned_offset(s);
     s.faults_in_row = l.faults_in_row;
     s.fault_told = l.fault_told;
     s.missing_mask = l.missing;

@@ -1,7 +1,6 @@
 # The battery box with the idle check on the ULP: litterbox-battery.yaml, which stays as it is,
-# plus the ULP program. EXPERIMENTAL, never run on hardware. The main CPU sleeps
-# through the checks and wakes for a change, a new scale fault, the check-in and
-# the BOOT button. See battery_ulp.h.
+# plus the ULP program. The main CPU sleeps through the checks and wakes for a
+# change, a new scale fault, the check-in and the BOOT button. See battery_ulp.h.
 #
 # Same node and build folder as litterbox-battery.yaml: whichever was compiled last is
 # what `upload` sends.
