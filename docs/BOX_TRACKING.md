@@ -113,8 +113,8 @@ default, is no lid). Empty Box Weight is then the box with its lid on.
   first level after lifting it is often short, with the lid still touching
   the box or a hand on it; the later one counts.
 - **On:** the level rises after a hard press. Seating a lid pushes 2-8 kg
-  for a moment; a cat landing overshoots its own weight by about 1 kg at
-  most, and poured litter has no press. The rise must be about the lid's
+  for a moment; a cat landing overshoots its own weight by up to
+  1.3 kg, and poured litter has no press. The rise must be about the lid's
   weight, or, when a scoop went with it, at least 200 g with the box going
   dead still (1 s under 1 g) within 9 s. A lid set down gently, with no
   press, still counts if the rise is about its weight, takes under 2.5 s

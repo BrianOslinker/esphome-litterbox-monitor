@@ -19,16 +19,13 @@ substitutions:
   ## Modify these only if you know what you're doing
 
   # Local: one cat judged by how long it holds still rather than by how much
-  # it wobbles (Elimination Std Dev). For a cat whose pees are short and not
-  # very still: a still stretch of duration_rule_min_still seconds counts if
-  # the cat left >= 10 g (duration_rule_min_still_low seconds otherwise), the longest one up to duration_rule_pee_max seconds
-  # is a pee and anything longer a poop, and nothing left behind is no
-  # elimination. The other cats keep the std dev rule.
+  # it wobbles (Elimination Std Dev), for a cat whose pees are short and not
+  # very still. See docs/TUNING-NOTES.md, "One cat judged by stillness".
   # Slot = position in the cats list above, from 0; -1 turns it off.
   duration_rule_cat: "0"
   duration_rule_pee_max: "10" # seconds
-  duration_rule_min_still: "3" # seconds
-  duration_rule_min_still_low: "5" # seconds; a pee can leave about 1 g
+  duration_rule_min_still: "3" # seconds, for a stretch that left >= 10 g
+  duration_rule_min_still_low: "5" # seconds, for a stretch that left < 10 g
 
   # Minimum duration of a clean event to be considered valid and automatically
   # reset the waste and visits counters. Used to distinguish small bumps
@@ -38,6 +35,11 @@ substitutions:
 
   #  Minimum weight threshold to consider a clean event valid.
   min_clean_event_weight: "-20" # g
+
+  # Hands at work this long with the lid off, the lid back on and the box at
+  # least 5 g lighter: a scoop too, for one small clump.
+  # docs/TUNING-NOTES.md, "Small scoops".
+  dig_time: "20" # seconds
 
   # Duration of no vibration detected before vibration sensor is considered off.
   vibration_off_delay: "4" # seconds
@@ -84,11 +86,9 @@ substitutions:
   lid_tolerance: "30" # g
   # A visit that ends this far below where it started, with no lid, scoop or
   # lift to explain it, had part of the box's weight held off the load cells:
-  # the visit isn't counted. The scale is zeroed where it now reads, so the
-  # next visits are weighed right, but for up to low_end_hold_s the old zero
-  # is remembered: when the reading comes back up to it, that is the box
-  # recovering, not waste or litter. Real visits end at most a few grams low
-  # (worst of 68 journaled: -184 g, one glitched read).
+  # the visit isn't counted and the scale is zeroed where it now reads. Coming
+  # back up to the old zero within low_end_hold_s is the box recovering, not
+  # waste or litter. See docs/TUNING-NOTES.md, "Visits that end too light".
   low_end_weight: "0.3" # kg
   low_end_hold_s: "1800"
 
@@ -109,9 +109,9 @@ substitutions:
   min_top_up_weight: "300" # g
 
   # A refill is taken back if the same weight, within the tolerance, comes off
-  # again this soon: something stood on the box (once 2 kg for a minute).
-  # Smallest refill less the tolerance stays above the biggest scoop on record
-  # (236 g), so a scoop after a small refill still counts.
+  # again this soon: something stood on the box. min_top_up_weight less the
+  # tolerance must stay above the biggest scoop (236 g on record), or a scoop
+  # after a small refill undoes it. See docs/TUNING-NOTES.md, "Refills".
   refill_undo_s: "7200"
   refill_undo_tolerance: "50" # g
 
@@ -458,10 +458,9 @@ mqtt:
 ota:
   - platform: esphome
     encryption:
-    # Off: an upload can't rewrite the partition table. It was on only for
-    # the one-off move to upstream #12's journal table. To change
-    # the table again, add `allow_partition_access: true`, install that build,
-    # then run `esphome upload --partition-table`.
+    # Uploads can't rewrite the partition table. To change it, add
+    # `allow_partition_access: true`, install that build, then run
+    # `esphome upload --partition-table`.
 
 wifi:
   ssid: !secret wifi_ssid
@@ -1624,6 +1623,7 @@ script:
           cfg.top_up_min_g = ${min_top_up_weight};
           cfg.scoop_min_g = -(${min_clean_event_weight});
           cfg.scoop_min_s = ${min_clean_event_duration};
+          cfg.dig_s = ${dig_time};
           cfg.settle_s = ${top_up_settle_time};
           cfg.inert_sigma_g = id(still_limit).state;
           float lid_g = id(lid_weight).state;
@@ -1753,15 +1753,11 @@ script:
           bool lid_before_cat = pre_entry_g * box.lid_delta_g > 0.0f &&
                                 fabsf(pre_entry_g) >= fabsf(box.lid_delta_g) - ${lid_tolerance};
           if (!lid_before_cat) end_tared_kg -= box.lid_delta_g / 1000.0f;
-          // A visit can't leave the box lighter: the box is closed and a cat
-          // takes nothing out. Ending well below the start with no lid, scoop
-          // or lift to explain it means part of the load was held off the
-          // cells (once a cat read light and was taken for the other,
-          // then the box sat 1.3 kg low for minutes and crept back). The
-          // visit's weights can't be trusted. The scale is zeroed where it
-          // reads now (so the next visit is weighed from there), and the old
-          // zero is kept for low_end_hold_s: coming back up to it is the box
-          // recovering, not waste or litter (21:43 counted 1.3 kg of waste).
+          // A visit can't leave the box lighter. Ending well below the start with
+          // no lid, scoop or lift to explain it means part of the load was held off
+          // the cells, so the visit's weights can't be trusted. Zero the scale where
+          // it reads now, and keep the old zero for low_end_hold_s: coming back up to
+          // it is the box recovering. docs/TUNING-NOTES.md, "Visits that end too light".
           bool held_low = id(low_hold_ms) != 0 && millis() - id(low_hold_ms) < ${low_end_hold_s} * 1000UL;
           if (id(low_hold_ms) != 0 && !held_low) {
             ESP_LOGI("SA", "Low hold expired: the lower level stands");

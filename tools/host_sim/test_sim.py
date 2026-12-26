@@ -66,6 +66,23 @@ class Normal(SimTest):
         r = Run(QUIET + "40 3700 80\n60 3850\n")
         self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
 
+    @staticmethod
+    def dug(end_g, hands_s=30):
+        """Lid off, hands in the litter, lid pressed on again."""
+        return Run(QUIET + f"5 3509\n{hands_s} 3520 60\n4 {3509 + end_g}\n2 6000 300\n150 {4000 + end_g}\n")
+
+    def test_small_scoop(self):
+        """15 g came out and the scoop was missed"""
+        r = self.dug(-15)
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+        self.assertEqual(r.records[0]["box"]["kind"], "scoop")
+        self.near(r.end["tare_g"], 3985, 3)
+
+    def test_nothing_scooped(self):
+        for end_g, hands_s in ((3, 30), (-2, 30), (-15, 8)):  # looked through, wandered, a quick look
+            r = self.dug(end_g, hands_s)
+            self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90), (end_g, hands_s))
+
 
 class Silent(SimTest):
     """yaml3 control7"""

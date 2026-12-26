@@ -4,7 +4,7 @@ Two versions, for you to read or take from:
 
 | Branch | What it is | State |
 | --- | --- | --- |
-| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box, updated 24 December 2026 |
+| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box, updated 26 December 2026 |
 | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. **It has not passed its bench test** |
 
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
@@ -46,7 +46,10 @@ These conflict with your `main`, so use them as descriptions of a problem and on
 | `b2c8d52` | Reports a scale that has gone silent, and doesn't guess what happened while the power was off |
 | `1021bc4` | Keeps a visit in the journal until the broker confirms it, among other fixes |
 
-The last four are new, and mostly tested on a computer so far.
+The last four are new, and mostly tested on a computer so far. So is counting a small scoop by the digging: 20 s of work with the lid off
+counts from 5 g lighter instead of 20 g. It still misses a scoop when the level wanders by as much as was taken out.
+
+Why the numbers are what they are, with the measurements behind them: [TUNING-NOTES.md](TUNING-NOTES.md).
 
 `b2c8d52` can't see every bad connection. My mains box has one now that reads low without going quiet, and no warning comes on.
 
@@ -62,15 +65,17 @@ logic as the mains box, sends the record over MQTT and goes back to sleep.
 - `battery_ulp_logic.h`, `battery_ulp.h`, `ulp/`: the same check on the chip's small low-power processor.
 - `battery_remote.h`: settings and missed cleans sent from Pet Assistant. They wait at the broker until the box wakes, and each is carried
   out once.
-- `state_analyzer.h` on that branch also counts a scoop by the digging: 20 s with the lid off, and at least 5 g lighter.
 - `components/quad_hx711`: one HX711 for each load cell, so a dead or loose cell can be named.
 - `components/battery_ota`: updates fetched from Pet Assistant, tried first and undone if they fail.
 - `components/cal_page`: a guided calibration page served by the box.
 - `tools/battery`: the generator for `litterbox-battery.yaml`, and tests that need no hardware.
 
+The measurements behind its numbers: [BATTERY-TUNING-NOTES.md](https://github.com/BrianOslinker/esphome-litterbox-monitor/blob/share/battery/docs/BATTERY-TUNING-NOTES.md).
+
 Known problems:
 
-- The level sinks by 20 to 40 g while it sleeps, and I don't know why yet. Once that was recorded as a scoop with nobody there, so
+- The level sinks by 20 to 40 g while it sleeps, and I don't know why yet. Since 26 December 2026 it no longer learns that as the cells' cold
+  offset, which had made the starting level after a visit up to 30 g too high. Once that was recorded as a scoop with nobody there, so
   don't trust its waste weights or its scoops.
 - Undoing a bad update has never been tried on the real box.
 - Settings from the app are installed on it since 25 December 2026, but none has been sent to it yet.

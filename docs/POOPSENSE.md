@@ -73,11 +73,14 @@ the cat may urinate, shift, then defecate.
 
 When activity ends, the raw state timeline goes through cleanup:
 
-1. **Merge**: Short `OCCUPIED` blips (< 1.5 s) sandwiched between two
+1. **Merge**: Short `OCCUPIED` blips (< 3 s) sandwiched between two
    `ELIMINATING` periods get absorbed into one continuous elimination --
    these are just transient body shifts, not real state changes.
-2. **Downgrade**: `ELIMINATING` periods shorter than 8 seconds are demoted to
-   `OCCUPIED` -- too brief to be a real elimination event.
+2. **Downgrade**: `ELIMINATING` periods shorter than 7 seconds are demoted to
+   `OCCUPIED` -- too brief to be a real elimination event. If the cat left at
+   least 10 g behind, 5 seconds is enough. A cat judged by stillness
+   (`duration_rule_cat`) has its own limits, 5 and 3 seconds by default.
+   Why: `TUNING-NOTES.md`, "Shortest elimination".
 3. **Collapse**: Consecutive periods of the same state get merged.
 
 ### Standard Deviation Calculation
@@ -118,16 +121,20 @@ unattributed.
 
 ### Visit Weight
 
-Visit weight only considers stable `ELIMINATING` samples, for the same
-reason a kitchen scale has a stability indicator: if the load is still
-moving, the number isn't meaningful yet.  Samples where the cat is
-shifting, digging, or repositioning stay within the 10% identity band
-and count toward the vote, but folding them into a weight average
-degrades the figure over time.
+The visit weight is an average over the cat's whole time on the box, not one
+steady stretch: a cat holding one posture can read heavy or light, depending
+on where it stands.  Computed independently of the identity vote:
 
-Of the qualifying stable periods, the longest continuous stretch is
-selected and its mean reported.  This is computed independently of the
-identity vote.
+1. Take the median of every second in `OCCUPIED` or `ELIMINATING`.  What the
+   cat leaves behind is subtracted as it builds up.
+2. Drop the lowest and highest 10% of those medians and average the rest, so
+   a few seconds with the front paws on the rim don't count.
+3. If that average and the median differ by more than 100 g, part of the cat's
+   weight was held off the scale.  The cat's stored weight is then left as it was.
+
+With under 40 s of samples there is too little to average.  The visit weight
+is then the mean of the longest stable `ELIMINATING` stretch.
+Why: `TUNING-NOTES.md`, "Weight averaged over the visit".
 
 ## Validation
 
@@ -158,8 +165,8 @@ defecation.
 - **Cats of similar weight** (within ~10%) can't be reliably distinguished.
   This is a fundamental limitation of weight-only identification.
 
-- **Very short eliminations** (< 8 s) are filtered out to avoid false
-  positives.  A cat with unusually fast events may occasionally get
+- **Very short eliminations** (< 7 s, or < 5 s if the cat left at least 10 g)
+  are filtered out to avoid false positives.  A cat with unusually fast events may occasionally get
   `no_elimination`.
 
 - **Vigilant cats produce false positives.**  A cat that sits motionless
