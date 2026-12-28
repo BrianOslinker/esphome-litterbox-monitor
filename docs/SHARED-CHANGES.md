@@ -20,17 +20,23 @@ got one later fix from this branch:
 
 ## Easy to take
 
-Each of these is a branch with one commit on your `main` (`e2190b6`). They merge without conflicts, in any order, also with
-8, 9 and 10. Each compiles on your version, but I have only run them on my box as part of `share/mains`.
+Each of these is a branch with one commit. On 29 December 2026 they merged into your `main` (`c89dd09`) without conflicts, one by one and
+all together with 8, 9 and 10. All of them together compile on your version. The first three have only run on my box as part of
+`share/mains`; the last hasn't run on a box yet.
 
 | Branch | What goes wrong without it |
 | --- | --- |
-| [`fix/pre-entry-baseline`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/pre-entry-baseline) | Something put on the box after the event starts, like the lid after a scoop, is counted as part of the cat |
-| [`fix/merge-1s-fragment`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/merge-1s-fragment) | A still stretch of exactly 1 s after a short twitch isn't joined back on, so its time doesn't count |
+| [`fix/pre-entry-baseline-2`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/pre-entry-baseline-2) | Something put on the box after the event starts, like the lid after a scoop, is counted as part of the cat. Replaces `fix/pre-entry-baseline`, which conflicts with your `43df2b1` |
 | [`fix/same-type-periods`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/same-type-periods) | Two still periods of the same type are reported as unknown instead of that type |
+| [`fix/merge-1s-fragment`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/merge-1s-fragment) | A still stretch of exactly 1 s after a short twitch isn't joined back on, so its time doesn't count |
+| [`fix/journal-unmapped`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/fix/journal-unmapped) | If the journal partition is found but can't be mapped, `step()` divides by zero and the box keeps restarting. Found by reading the code |
 
-I replayed recorded visits through the first two, on my build. Each changed the result of only the visit it was written for.
-For the second, that visit's stretches add up to 5.2 s: enough on my build, but still under your 8 s minimum.
+I replayed 1,350 recordings from my boxes, 213 of them with a cat, through your analyzer with and without the first three:
+
+- `fix/pre-entry-baseline-2` changes one cat visit: 5.79 kg and 24 g left, instead of 6.24 kg and 475 g. Without a cat, some waste
+  figures and period counts change.
+- `fix/same-type-periods` turns 5 unknown visits into two pees and three poops.
+- `fix/merge-1s-fragment` changes none. It mattered on my build, where a shorter still time counts than your 8 s.
 
 ## Worth reading, but tied to the rest
 
