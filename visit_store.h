@@ -88,6 +88,7 @@ class VisitStore {
     const void *mapped = nullptr;
     if (esp_partition_mmap(part_, 0, part_->size, ESP_PARTITION_MMAP_DATA, &mapped, &mmap_) != ESP_OK) {
       ESP_LOGE(TAG, "Cannot map '%s'", label);
+      part_ = nullptr;  // as without a journal: step() would divide by no sectors
       return false;
     }
     map_ = static_cast<const uint8_t *>(mapped);
