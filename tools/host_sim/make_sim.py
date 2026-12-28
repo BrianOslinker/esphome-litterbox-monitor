@@ -13,10 +13,12 @@ from pathlib import Path
 HERE = Path(__file__).parent
 REPO = HERE.parent.parent
 
-DROP = {"esp32", "debug", "api", "mqtt", "ota", "wifi", "captive_portal", "web_server", "logger", "time"}
+DROP = {"esp32", "debug", "api", "mqtt", "ota", "wifi", "captive_portal", "web_server", "logger", "time",
+        "external_components", "box_page"}
 
 HEAD = """
 host:
+json:
 logger:
   level: INFO
 time:
@@ -28,6 +30,7 @@ time:
 BOOT = """
       - lambda: !lambda |-
           sim();
+          id(broker_connected).execute();
           if (getenv("SIM_FIRST")) {
             id(calibration_coefficient) = sim_env("SIM_COEF", SIM_COUNTS_PER_KG);
             id(calibration_tare) = sim_env("SIM_CALTARE", 0);
@@ -46,6 +49,13 @@ DUMP = """
             if (!p.done && sim().t() >= p.at) {
               p.done = true;
               for (auto *b : App.get_buttons()) { char n[ENTITY_NAME_BUF_SIZE]; if (p.name == b->get_name_to(n).c_str()) b->press(); }
+            }
+          for (auto &o : sim().orders)
+            if (!o.done && sim().t() >= o.at) {
+              o.done = true;
+              if (o.topic == "settings") id(settings_waiting) = o.text;
+              else if (o.topic == "reconnect") id(broker_connected).execute();
+              else id(take_clean).execute(o.text);
             }
           static std::string prev;
           char s[400];
@@ -89,8 +99,17 @@ def make(out):
     for item in ("- platform: debug", "- platform: wifi_signal", "- platform: restart"):
         text = drop_item(text, item)
     text = sub(text, "    - mqtt_confirm.h\n", "")
+    text = text.replace("id(mqtt_client)", "sim_mqtt()")
+    text = sub(text, "page.wifi = wifi::global_wifi_component->is_connected()", 'page.wifi = getenv("SIM_OFFLINE") == nullptr')
+    text = sub(text, "id(status_page)", "sim_page()")
+    text = re.sub(r"(?m)^ +web_server:\n +sorting_group_id: .*\n +sorting_weight: .*\n", "", text)
+    text = sub(text, "id(reset_reason).state.c_str()", '"Software Reset"')
+    text = sub(text, "id(wifi_signal_db).state", "-60.0f")
     text = sub(text, "    - state_analyzer.h\n", "    - sim.h\n    - state_analyzer.h\n")
     text = re.sub(r"      - lambda: !lambda \|-\n          get_visit_store\(\)\.setup.*?\n          \}\);\n", "", text, flags=re.S)
+    text = sub(text, "const bool clock_ok = ", 'const bool clock_ok = !getenv("SIM_NO_CLOCK") && ')
+    text, n = re.subn(r"  - interval: 1s\n    then:\n      - lambda: !lambda \|-\n          wifi::.*?: 900000\);\n", "", text, flags=re.S)
+    assert n == 1, "Wi-Fi restart"
     text = sub(text, "    then:\n      - script.execute: configure_box_monitor\n",
                "    then:" + BOOT + "      - script.execute: configure_box_monitor\n")
     text = re.sub(r"  - platform: hx711\n    id: hx711_analog_value\n.*?(?=  - platform: copy\n)",

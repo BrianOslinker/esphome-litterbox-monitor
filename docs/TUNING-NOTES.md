@@ -25,18 +25,23 @@ The glitch filter in `process_sample()`.
 - Tried and dropped: a plain median of three. It also smooths a cat's wobble, so the cat
   looks still for longer. It changed 6 of 181 replayed verdicts, and the thresholds were
   tuned on raw readings. The filter in use changes only true one-sample glitches.
+- Replaying 1,393 recordings without the filter, what it replaced decided no verdict, and
+  85 % of it was a cat's own movement. It stays: without it a garbled reading put at random
+  into a real squat changed 1.5 % of one cat's verdicts and 0.4 % of the other's, and losing
+  its 100 ms delay turned one real pee into nothing.
 - The waste is the median of the last second for the same reason: a single
   -2010 g reading turned a pee into -184 g and "no elimination".
 
 ## Merging still stretches
 
-`STABLE_MERGE_GAP` (3 s, upstream 1.5 s) and `ELIM_MAX_STD_DEV` (20 g).
+`STABLE_MERGE_GAP` (3 s, upstream 1.5 s).
 
 - One poop held still for 1-4 s at a time with 2-3 s jolts between,
   so no piece reached the 7 s minimum. Anything from 2.5 to 5 s changed no other
   journaled visit.
-- Without the wobble limit, the 3 s gap bridged a 5.8 s, 158 g period into another
-  visit and made it "unknown". Real eliminating periods measure under 10 g.
+- Tried and dropped: ignoring stretches that wobble over 20 g. The gap once bridged a 5.8 s,
+  158 g one into another visit and made it "unknown". Stretches of the same type now
+  count as one, and replaying 1,393 recordings without the limit changed no verdict.
 
 ## Shortest elimination
 
@@ -71,6 +76,16 @@ The minimum in `post_process()`: 7 s, or 5 s if the cat left at least 10 g.
   for minutes and crept back. That recovery was counted as 1.3 kg of waste.
 - Real visits end at most a few grams low. The worst of 68 journaled ones was -184 g, from
   one glitched reading.
+
+## How still a cat gets
+
+`PRE_LITTER_HOLD` (12 s) in `state_analyzer.h`, `top_up_settle_time` (30 s) in the YAML.
+
+- Longest a cat held a 1 s spread under 2 g: 16.8 s, then 15.2, 15.1 and 13.0 s.
+  Under 1.5 g, after the box tracker's median of three: 15.6 s.
+- `PRE_LITTER_HOLD` stays at 12 s all the same: it stops counting once a cat is recognised.
+  Tried 20 s: no recording changed, but with a made-up refill 13-20 s before 186
+  real visits, no cat's weight came out right. At 12 s all did.
 
 ## Refills
 

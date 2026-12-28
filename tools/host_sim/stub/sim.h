@@ -6,6 +6,8 @@
 //   <seconds> silent              the HX711 gives nothing
 //   <seconds> stuck               the HX711 repeats one value exactly
 //   press <button name>
+//   order <settings|clean> [json]   from the app; without json it is withdrawn
+//   order reconnect                 the broker is back
 // At the end the process stops as SIM_END says: power (nothing flushed) or
 // restart (clean shutdown). SIM_RESET is the reset reason: power or software.
 #include <sys/select.h>
@@ -45,6 +47,8 @@ int select(int, fd_set *r, fd_set *, fd_set *, struct timeval *t) {
   return 0;
 }
 
+inline int64_t esp_timer_get_time() { return sim_ns / 1000; }
+
 enum { ESP_RST_POWERON, ESP_RST_SW, ESP_RST_PANIC, ESP_RST_INT_WDT, ESP_RST_TASK_WDT, ESP_RST_WDT };
 inline int esp_reset_reason() {
   const char *r = getenv("SIM_RESET");
@@ -55,9 +59,11 @@ static const float SIM_COUNTS_PER_KG = 20000.0f;
 
 struct SimStep { double from, to; enum { LEVEL, SILENT, STUCK } kind; float g, noise; };
 struct SimPress { double at; std::string name; bool done; };
+struct SimOrder { double at; std::string topic, text; bool done; };
 struct Sim {
   std::vector<SimStep> steps;
   std::vector<SimPress> presses;
+  std::vector<SimOrder> orders;
   double end = 0;
   uint64_t t0 = sim_ns;
   std::mt19937 rng{1};
@@ -70,6 +76,12 @@ struct Sim {
       std::string a, b;
       if (!(s >> a) || a[0] == '#') continue;
       if (a == "press") { std::getline(s >> std::ws, b); presses.push_back({end, b, false}); continue; }
+      if (a == "order") {
+        s >> a;
+        std::getline(s >> std::ws, b);
+        orders.push_back({end, a, b, false});
+        continue;
+      }
       double d = atof(a.c_str());
       s >> b;
       float noise = 0.5f;
@@ -104,3 +116,18 @@ struct Sim {
 };
 inline Sim &sim() { static Sim s; return s; }
 inline float sim_env(const char *k, float d) { const char *v = getenv(k); return v ? atof(v) : d; }
+
+/** The broker: prints what the box publishes. */
+struct SimMqtt {
+  bool is_connected() const { return getenv("SIM_OFFLINE") == nullptr; }
+  bool publish(const char *topic, const char *text, size_t len, uint8_t qos, bool retain) {
+    printf("PUB %.1f %s %d %d %.*s\n", sim().t(), topic, qos, retain, (int) len, text);
+    return true;
+  }
+};
+/** The box's own page: prints what it is given. */
+struct SimPage {
+  void set_status(const char *json) { printf("PAGE %.1f %s\n", sim().t(), json); }
+};
+inline SimPage &sim_page() { static SimPage p; return p; }
+inline SimMqtt &sim_mqtt() { static SimMqtt m; return m; }

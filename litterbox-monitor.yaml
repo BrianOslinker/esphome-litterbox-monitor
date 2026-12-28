@@ -117,7 +117,7 @@ substitutions:
 
   # Mass that sits this long without a wobble (1 s σ under
   # top_up_still_sigma) is litter, not a cat, whatever it weighs: the stillest
-  # cat on record managed 11 s. Ends a top-up early and is what a rise must do
+  # cat on record managed 16 s. Ends a top-up early and is what a rise must do
   # to count as one.
   top_up_settle_time: "30" # seconds
 
@@ -129,8 +129,17 @@ substitutions:
   # Still Stretch and Measure Scale Noise).
   top_up_still_sigma: "1.5" # g — this board: under 1 g it never held 30 s (16 s max); 143 s under 1.5 g
 
-  # Root of the MQTT topics this device publishes under. Only the visit
-  # record goes over MQTT; everything else stays on the native API.
+  # How far the average weight may wander while a cat is in the box before
+  # the visit counts as wobbly. A healthy scale stays under this in 98 %
+  # of visits. Raise it if Base Stability reports a problem and nothing is
+  # wrong.
+  wobble_threshold: "100" # g
+
+  # The heading of the box's own page.
+  page_title: "Mains Litter Box"
+
+  # Root of the MQTT topics: visit/last, stats, live and status go out,
+  # cmd/settings and cmd/clean come in. The native API works as before.
   mqtt_topic: "cathealth/litterbox"
 
 globals:
@@ -159,6 +168,16 @@ globals:
   # Day the daily counters belong to (year * 1000 + day of year). The
   # counters survive reboots, so the reset has to as well.
   - id: daily_counters_day
+    type: int
+    initial_value: "0"
+    restore_value: True
+  # Doubt about the scale so far, and clean visits since the last wobbly one
+  # (see WobbleMeter). Kept so a reboot doesn't forget a problem.
+  - id: wobble_level
+    type: int
+    initial_value: "0"
+    restore_value: True
+  - id: wobble_clean_run
     type: int
     initial_value: "0"
     restore_value: True
@@ -224,6 +243,27 @@ globals:
   
   ## Scale calibration parameters
   
+  # Pet Assistant's last orders and what came of them (box_orders.h).
+  - id: set_order_id
+    type: uint32_t
+    initial_value: "0"
+    restore_value: True
+  - id: set_order_result
+    type: uint8_t
+    initial_value: "0"
+    restore_value: True
+  - id: clean_order_id
+    type: uint32_t
+    initial_value: "0"
+    restore_value: True
+  - id: clean_order_result
+    type: uint8_t
+    initial_value: "0"
+    restore_value: True
+  # As it came. Taken once no visit is open; empty when taken back.
+  - id: settings_waiting
+    type: std::string
+    restore_value: False
   # millis() when a low-ending visit started the hold; 0 = not holding
   - id: low_hold_ms
     type: uint32_t
@@ -315,12 +355,19 @@ esphome:
   name: litterbox
   friendly_name: Litterbox
   comment: Smart Litterbox
+  # Actions that answer their caller.
+  min_version: 2025.12.0
   includes:
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - visit_time.h
     - mqtt_confirm.h
+    - box_orders.h
+    - box_messages.h
+    - box_build.h
     - scale_watch.h
+    - wobble_meter.h
   project:
     name: "CristianChelu.LitterboxMonitor"
     version: "esp32.hx711"
@@ -346,11 +393,22 @@ esphome:
       - component.update: event_duration_sensor
       - component.update: elimination_std_dev_sensor
       - component.update: elimination_type_sensor
+      # A visit that ends before the time is known waits for it in the journal, a day at
+      # most (see visit_time.h). Its own lambda: tools/host_sim drops the setup below.
+      - lambda: !lambda |-
+          get_visit_store().set_clock([] {
+            auto now = id(homeassistant_time).now();
+            return VisitClock{now.is_valid(), now.timestamp, static_cast<uint64_t>(esp_timer_get_time() / 1000)};
+          }, 24ULL * 3600 * 1000);
       # Visit journal on flash; the shipper task it starts is the only thing
       # that ever publishes a visit record. QoS 1 here (upstream: 0) so the
       # broker can queue visits for the logger while it is down.
       - lambda: !lambda |-
           get_visit_store().setup("visits", [](const char *data, size_t len) {
+            // One block has to hold the whole visit, or it can't be sent.
+            ESP_LOGI("VS", "Sending %u bytes; memory free %u, largest block %u", (unsigned) len,
+                     (unsigned) heap_caps_get_free_size(MALLOC_CAP_8BIT),
+                     (unsigned) heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
             // Local: only the broker's confirmation takes it off the journal.
             return mqtt_publish_confirmed(*id(mqtt_client), "${mqtt_topic}/visit/last", data, len, true);
           });
@@ -386,27 +444,45 @@ api:
   reboot_timeout: 0s
   encryption:
     key: !secret litterbox_api_key
-  # Local choice: 'actions' is ESPHome's current name. Upstream still says
-  # 'services'; ESPHome accepts both, so this difference is deliberate.
   actions:
+    # The cats named above, with the id set_cat_weight takes for each and the
+    # weight stored for it in kg, 0 when none is. match_tolerance is how far
+    # from it, as a share, a reading still counts as that cat.
+    - action: get_cats
+      supports_response: only
+      then:
+        - api.respond:
+            data: !lambda |-
+              const char *const names[] = {R"(${cats | join(')", R"(')})"};
+              root["match_tolerance"] = StateAnalyzer::KNOWN_TOL;
+              JsonArray cats = root["cats"].to<JsonArray>();
+              for (size_t i = 0; i < std::size(names); i++) {
+                if (names[i][0] == '\0') continue;
+                JsonObject cat = cats.add<JsonObject>();
+                cat["id"] = i + 1;
+                cat["name"] = names[i];
+                cat["weight"] = id(cat_weights)[i];
+              }
     - action: set_cat_weight
       variables:
         cat: int
         weight: float
       then:
-        - lambda: !lambda |-
-            if (cat < 1 || cat > 5) {
-              ESP_LOGE("CAT", "Invalid cat index %d. Must be between 1 and 5.", (int) cat);
-              return;
-            }
-            // Negative would make every reading match the cat; grams would
-            // make none; a tiny one makes the waste itself weigh like a cat
-            // that never left. 0 clears the slot.
-            if (!(weight == 0.0f || (weight >= 1.0f && weight <= 20.0f))) {
-              ESP_LOGE("CAT", "Invalid weight %.2f. Must be 1-20 kg (0 clears).", weight);
-              return;
-            }
-            id(cat_weights)[cat - 1] = weight;
+        - if:
+            condition:
+              # Negative would make every reading match the cat; grams would
+              # make none; a tiny one makes the waste itself weigh like a cat
+              # that never left. All 5 are taken, so one no longer named can be
+              # cleared.
+              lambda: 'return cat >= 1 && cat <= 5 && (weight == 0.0f || (weight >= 1.0f && weight <= 20.0f));'
+            then:
+              - lambda: 'id(cat_weights)[cat - 1] = weight;'
+              - api.respond:
+                  success: true
+            else:
+              - api.respond:
+                  success: false
+                  error_message: "cat must be 1-5 and weight 1-20 kg (0 clears)"
     - action: calibration_tare
       then:
         - script.execute: calibrate_tare
@@ -429,7 +505,8 @@ api:
                   tag: calibration
                   format: "Ignored: run calibration_tare first, and pass a known weight of 0.5-40 kg"
 
-# Carries only the visit record (see visit_blob.h). A null topic prefix
+# Carries the visit record (see visit_blob.h), and what Pet Assistant shows of
+# the box (see box_messages.h). A null topic prefix
 # keeps every entity off MQTT — including the 10 Hz raw sensor — and turns
 # off the default birth/will, so presence is set explicitly. The broker is
 # a side channel: losing it must not reboot the device out from under the
@@ -444,8 +521,25 @@ mqtt:
   discover_ip: false
   log_topic: null
   reboot_timeout: 0s
+  # The broker keeps the app's last order anyway. With a kept session it would
+  # also queue the ones taken back while the box was off.
+  clean_session: true
+  # Or the main loop waits while a visit is being sent, and readings are lost.
+  idf_send_async: true
   on_connect:
-    - lambda: 'get_visit_store().kick();'
+    - script.execute: broker_connected
+  # Kept by the broker, so they come again at every connection (box_orders.h).
+  on_message:
+    - topic: ${mqtt_topic}/cmd/settings
+      qos: 1
+      then:
+        - lambda: 'id(settings_waiting) = x;'
+    - topic: ${mqtt_topic}/cmd/clean
+      qos: 1
+      then:
+        - script.execute:
+            id: take_clean
+            payload: !lambda 'return x;'
   birth_message:
     topic: ${mqtt_topic}/status
     payload: online
@@ -475,12 +569,35 @@ captive_portal:
 # the rest can be used from a phone on the fallback hotspot (192.168.4.1)
 # when the scale is away from home Wi-Fi, e.g. at the bench.
 # `local: true` embeds the page's JS, so it works with no internet.
+# / is our own page (box_page, below). This one is at /?all=1, "Advanced".
 web_server:
   port: 80
   # Firmware comes over the encrypted OTA only (or the hotspot's portal).
   ota: false
   version: 3
   local: true
+  # Every row has a place, or it lands under ESPHome's own headings. The last two are for
+  # rows whose home is elsewhere. Don't hide those with disabled_by_default
+  # while Pet Assistant uses the native API: it would lose them.
+  sorting_groups:
+    - id: group_backup
+      name: "If the app is down"
+      sorting_weight: -60
+    - id: group_calibration
+      name: "Calibration"
+      sorting_weight: -50
+    - id: group_detection
+      name: "Visit detection"
+      sorting_weight: -40
+    - id: group_tests
+      name: "Tests"
+      sorting_weight: -30
+    - id: group_status
+      name: "Also on the diagnostics page"
+      sorting_weight: -20
+    - id: group_app
+      name: "Also in the app"
+      sorting_weight: -10
   # It also answers on home Wi-Fi (plain HTTP), so it has its own password
   # rather than the hotspot's. Digest: the password itself isn't sent.
   auth:
@@ -488,7 +605,28 @@ web_server:
     username: admin
     password: !secret litterbox_web_password
 
+external_components:
+  - source:
+      type: local
+      path: components
+    components: [box_page]
+
+box_page:
+  id: status_page
+  on_restart:
+    - delay: 500ms
+    - lambda: 'App.safe_reboot();'
+
 time:
+  # Local: the box knows the time without Home Assistant too. Both set the one
+  # system clock, so everything goes on reading homeassistant_time.
+  - platform: sntp
+    timezone: ${timezone}
+    id: internet_time
+    on_time_sync:
+      - component.update: litter_life_left
+      - script.execute: roll_daily_counters
+      - lambda: 'get_visit_store().kick();'
   - platform: homeassistant
     timezone: ${timezone}
     id: homeassistant_time
@@ -498,6 +636,7 @@ time:
       - component.update: litter_life_left
       # Catch up on a midnight missed while powered off or without a clock.
       - script.execute: roll_daily_counters
+      - lambda: 'get_visit_store().kick();'
     on_time:
       - hours: 0
         minutes: 0
@@ -509,6 +648,9 @@ sensor:
 # Cat sensors
   - platform: template
     name: "${cats[0]} Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 1
     id: cat1_weight_sensor
     icon: "mdi:scale-bathroom"
     device_class: weight
@@ -522,6 +664,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[1]} Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 5
     id: cat2_weight_sensor
     icon: "mdi:scale-bathroom"
     device_class: weight
@@ -533,6 +678,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[2]} Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 9
     id: cat3_weight_sensor
     icon: "mdi:scale-bathroom"
     device_class: weight
@@ -544,6 +692,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[3]} Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 13
     id: cat4_weight_sensor
     icon: "mdi:scale-bathroom"
     device_class: weight
@@ -555,6 +706,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[4]} Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 17
     id: cat5_weight_sensor
     icon: "mdi:scale-bathroom"
     device_class: weight
@@ -566,6 +720,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[0]} Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 2
     id: cat1_daily_visits_sensor
     icon: "mdi:eye-arrow-left"
     state_class: measurement
@@ -575,6 +732,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[1]} Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 6
     id: cat2_daily_visits_sensor
     icon: "mdi:eye-arrow-left"
     state_class: measurement
@@ -584,6 +744,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[2]} Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 10
     id: cat3_daily_visits_sensor
     icon: "mdi:eye-arrow-left"
     state_class: measurement
@@ -593,6 +756,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[3]} Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 14
     id: cat4_daily_visits_sensor
     icon: "mdi:eye-arrow-left"
     state_class: measurement
@@ -602,6 +768,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[4]} Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 18
     id: cat5_daily_visits_sensor
     icon: "mdi:eye-arrow-left"
     state_class: measurement
@@ -611,6 +780,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[0]} Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 3
     id: cat1_daily_pees_sensor
     icon: "mdi:water"
     state_class: measurement
@@ -620,6 +792,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[1]} Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 7
     id: cat2_daily_pees_sensor
     icon: "mdi:water"
     state_class: measurement
@@ -629,6 +804,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[2]} Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 11
     id: cat3_daily_pees_sensor
     icon: "mdi:water"
     state_class: measurement
@@ -638,6 +816,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[3]} Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 15
     id: cat4_daily_pees_sensor
     icon: "mdi:water"
     state_class: measurement
@@ -647,6 +828,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[4]} Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 19
     id: cat5_daily_pees_sensor
     icon: "mdi:water"
     state_class: measurement
@@ -656,6 +840,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[0]} Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 4
     id: cat1_daily_poops_sensor
     icon: "mdi:emoticon-poop"
     state_class: measurement
@@ -665,6 +852,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[1]} Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 8
     id: cat2_daily_poops_sensor
     icon: "mdi:emoticon-poop"
     state_class: measurement
@@ -674,6 +864,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[2]} Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 12
     id: cat3_daily_poops_sensor
     icon: "mdi:emoticon-poop"
     state_class: measurement
@@ -683,6 +876,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[3]} Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 16
     id: cat4_daily_poops_sensor
     icon: "mdi:emoticon-poop"
     state_class: measurement
@@ -692,6 +888,9 @@ sensor:
     update_interval: 1s
   - platform: template
     name: "${cats[4]} Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 20
     id: cat5_daily_poops_sensor
     icon: "mdi:emoticon-poop"
     state_class: measurement
@@ -705,6 +904,9 @@ sensor:
   - platform: hx711
     id: hx711_analog_value
     name: "Analog sensor value"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 8
     dout_pin: GPIO32
     clk_pin: GPIO33
     gain: 128
@@ -809,6 +1011,9 @@ sensor:
   - platform: copy
     id: hx711_unfiltered_value
     name: "Unfiltered Weight"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 7
     icon: "mdi:scale-unbalanced"
     entity_category: diagnostic
     source_id: hx711_value
@@ -827,6 +1032,9 @@ sensor:
     id: hx711_raw_value
     source_id: hx711_value
     name: "Raw Weight"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 1
     icon: "mdi:scale-unbalanced"
     entity_category: diagnostic
     unit_of_measurement: "kg"
@@ -860,6 +1068,9 @@ sensor:
   - platform: template
     id: weight_value
     name: "Tared Weight"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 2
     icon: "mdi:scale"
     entity_category: diagnostic
     unit_of_measurement: "kg"
@@ -887,6 +1098,9 @@ sensor:
   - platform: template
     unit_of_measurement: g
     name: "Waste Weight"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 2
     on_value:
       - lambda: 'if (!std::isnan(x)) id(saved_waste_weight) = x;'
     id: waste_weight
@@ -896,6 +1110,9 @@ sensor:
     unit_of_measurement: kg
     id: litter_weight
     name: "Litter Remaining"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 24
     icon: "mdi:tray-full"
     accuracy_decimals: 2
     # A few grams under zero is two readings of an empty box disagreeing,
@@ -909,6 +1126,9 @@ sensor:
   - platform: template
     id: litter_level
     name: "Litter Level"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 25
     icon: "mdi:tray-full"
     unit_of_measurement: "%"
     state_class: measurement
@@ -927,6 +1147,9 @@ sensor:
     on_value:
       - lambda: 'if (!std::isnan(x)) id(saved_litter_added) = x;'
     name: "Litter Added"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 26
     icon: "mdi:tray-arrow-down"
     unit_of_measurement: "g"
     state_class: measurement
@@ -941,6 +1164,9 @@ sensor:
     on_value:
       - lambda: 'if (!std::isnan(x)) id(saved_measured_box_weight) = x;'
     name: "Measured Box Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 7
     icon: "mdi:scale"
     entity_category: diagnostic
     unit_of_measurement: "g"
@@ -957,6 +1183,9 @@ sensor:
     on_value:
       - lambda: 'if (!std::isnan(x)) id(saved_zero_drift) = x;'
     name: "Zero Drift"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 6
     icon: "mdi:scale-off"
     entity_category: diagnostic
     unit_of_measurement: "g"
@@ -970,6 +1199,9 @@ sensor:
   - platform: template
     id: still_stretch
     name: "Still Stretch"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 8
     icon: "mdi:timer-sand"
     entity_category: diagnostic
     unit_of_measurement: "s"
@@ -981,6 +1213,9 @@ sensor:
   - platform: template
     id: scale_noise
     name: "Scale Noise"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 5
     icon: "mdi:waveform"
     entity_category: diagnostic
     unit_of_measurement: "g"
@@ -989,6 +1224,9 @@ sensor:
   - platform: template
     id: min_still_limit
     name: "Minimum Still Limit"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 6
     icon: "mdi:waveform"
     entity_category: diagnostic
     unit_of_measurement: "g"
@@ -996,6 +1234,9 @@ sensor:
     update_interval: never
   - platform: template
     name: "Visits since clean"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 1
     id: visits
     accuracy_decimals: 0
     update_interval: never
@@ -1009,6 +1250,9 @@ sensor:
   - platform: template
     id: litter_life_left
     name: "Deep Clean Timer"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 27
     icon: mdi:broom
     device_class: duration
     state_class: measurement
@@ -1030,6 +1274,9 @@ sensor:
   - platform: template
     id: deep_clean_due
     name: "Deep Clean Due"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 28
     icon: mdi:broom
     device_class: timestamp
     lambda: !lambda |-
@@ -1042,6 +1289,9 @@ sensor:
   - platform: template
     id: calibration_last_performed
     name: "Calibration Last Performed"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 7
     icon: mdi:calendar-clock
     entity_category: diagnostic
     device_class: timestamp
@@ -1054,6 +1304,9 @@ sensor:
     on_value:
       - lambda: 'id(saved_event_duration) = x;'
     name: "Event Duration"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 7
     icon: mdi:timer-outline
     device_class: duration
     state_class: measurement
@@ -1066,15 +1319,35 @@ sensor:
     on_value:
       - lambda: 'id(saved_elimination_std_dev) = x;'
     name: "Elimination Std Dev"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 10
     icon: mdi:chart-bell-curve
     entity_category: diagnostic
     state_class: measurement
     unit_of_measurement: "g"
     accuracy_decimals: 1
     update_interval: never
+  # How far the average weight wandered during the last visit. Not published
+  # for visits too short to tell.
+  - platform: template
+    id: scale_wobble
+    name: "Scale Wobble"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 5
+    icon: "mdi:scale-unbalanced"
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "g"
+    accuracy_decimals: 0
+    update_interval: never
   - platform: wifi_signal
     id: wifi_signal_db
     name: "WiFi Signal"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 8
     entity_category: diagnostic
     update_interval: 15s
     filters:
@@ -1087,6 +1360,9 @@ sensor:
   - platform: uptime
     id: uptime_sensor
     name: "Uptime"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 9
     disabled_by_default: True
 
 text_sensor:
@@ -1094,7 +1370,11 @@ text_sensor:
   # panic. A crash's backtrace also shows in the log on the first connect.
   - platform: debug
     reset_reason:
+      id: reset_reason
       name: "Reset Reason"
+      web_server:
+        sorting_group_id: group_status
+        sorting_weight: 10
   - platform: template
     id: elimination_type_sensor
     lambda: |-
@@ -1107,11 +1387,17 @@ text_sensor:
             if (x == elimination_type_str(static_cast<EliminationType>(t)))
               id(saved_elimination_type) = t;
     name: "Elimination Type"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 6
     icon: "mdi:toilet"
     update_interval: never
   - platform: template
     id: state_machine_state
     name: "State Machine"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 9
     icon: "mdi:state-machine"
     entity_category: diagnostic
     update_interval: never
@@ -1119,6 +1405,9 @@ text_sensor:
   - platform: template
     id: scale_noise_test
     name: "Scale Noise Test"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 4
     icon: "mdi:waveform"
     entity_category: diagnostic
     update_interval: never
@@ -1127,6 +1416,9 @@ text_sensor:
   - platform: template
     id: box_state
     name: "Box State"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 1
     icon: "mdi:tray"
     entity_category: diagnostic
     update_interval: never
@@ -1134,6 +1426,9 @@ text_sensor:
   - platform: template
     id: calibration_step
     name: "Calibration Step"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 3
     icon: "mdi:scale-balance"
     entity_category: diagnostic
     update_interval: never
@@ -1143,6 +1438,9 @@ event:
   - platform: template
     id: maintenance_event
     name: "Maintenance"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 9
     icon: "mdi:broom"
     event_types:
       - scoop
@@ -1155,6 +1453,9 @@ number:
   # Used for the deep clean reminder.
   - platform: template
     name: "Litter Change Interval"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 23
     id: litter_change_interval
     icon: mdi:broom
     min_value: 7
@@ -1168,6 +1469,9 @@ number:
     entity_category: config
   - platform: template
     name: "Calibration Known Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 1
     id: calibration_known_weight
     icon: mdi:weight-kilogram
     min_value: 1000
@@ -1183,6 +1487,9 @@ number:
     restore_value: True
   - platform: template
     name: "Classification Threshold"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 1
     id: elimination_std_dev_threshold
     icon: "mdi:chart-bell-curve"
     unit_of_measurement: "g"
@@ -1198,6 +1505,9 @@ number:
   # top_up_still_sigma, its first value).
   - platform: template
     name: "Still Limit"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 2
     id: still_limit
     icon: "mdi:waveform"
     unit_of_measurement: "g"
@@ -1213,6 +1523,9 @@ number:
       - script.execute: configure_box_monitor
   - platform: template
     name: "Empty Box Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 4
     id: litterbox_weight
     icon: "mdi:tray"
     device_class: weight
@@ -1231,6 +1544,9 @@ number:
   # isn't a scoop and putting it back isn't waste. 0 = no lid.
   - platform: template
     name: "Lid Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 6
     id: lid_weight
     icon: "mdi:tray-arrow-up"
     device_class: weight
@@ -1248,6 +1564,9 @@ number:
   # What "100%" means for the litter level. 0 leaves that sensor unknown.
   - platform: template
     name: "Full Litter Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 21
     id: litter_full_weight
     icon: "mdi:tray-full"
     device_class: weight
@@ -1267,6 +1586,9 @@ binary_sensor:
   - platform: template
     id: scale_problem
     name: "Scale Problem"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 3
     device_class: problem
     entity_category: diagnostic
     # Not before the first calibration: every reading is out of range then.
@@ -1278,6 +1600,9 @@ binary_sensor:
   - platform: analog_threshold
     sensor_id: weight_value
     name: "Occupancy"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 2
     device_class: occupancy
     entity_category: diagnostic
     id: occupancy_detected
@@ -1287,6 +1612,9 @@ binary_sensor:
       upper: 0.9
   - platform: template
     name: "Activity"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 3
     id: activity_detected
     device_class: motion
     lambda: !lambda return id(cat_detected).state || id(vibration_detected).state || id(occupancy_detected).state;
@@ -1301,6 +1629,9 @@ binary_sensor:
     device_class: vibration
     entity_category: diagnostic
     name: "Vibration"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 4
     id: vibration_detected
     disabled_by_default: True
     filters:
@@ -1315,18 +1646,39 @@ binary_sensor:
     device_class: occupancy
     entity_category: diagnostic
     name: "Cat Event"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 5
     id: cat_detected
     disabled_by_default: True
     filters:
       - delayed_on:
           seconds: 2
 
+  # Recent visits wobbled in a way a cat can't cause: something under the
+  # board, an uneven floor, a bad cell. Only a warning, nothing else reads it.
+  # Experimental.
+  - platform: template
+    device_class: problem
+    name: "Base Stability"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 4
+    id: base_stability
+    lambda: !lambda 'return id(wobble_level) >= WobbleMeter::FULL;'
+
 button:
   - platform: restart
     name: "Restart"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 11
     disabled_by_default: True
   - platform: template
     name: "Reset Deep Clean Timer"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 4
     icon: mdi:reload
     on_press:
       # Unsynced clock reads as seconds-since-boot; stamping that would set
@@ -1344,6 +1696,9 @@ button:
   # clean refines it afterwards (see end_event).
   - platform: template
     name: "Set Empty Box Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 5
     icon: "mdi:tray"
     entity_category: config
     on_press:
@@ -1369,6 +1724,9 @@ button:
   # Take what's in the box now as 100% for Litter Level.
   - platform: template
     name: "Set Full Litter Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 22
     icon: "mdi:tray-full"
     entity_category: config
     on_press:
@@ -1385,6 +1743,9 @@ button:
       - component.update: litter_level
   - platform: template
     name: "Reset Clean"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 3
     icon: mdi:reload
     on_press:
       # What it reads now becomes the new zero, so not while it moves.
@@ -1410,6 +1771,9 @@ button:
   # reads (see Scale Noise and Minimum Still Limit).
   - platform: template
     name: "Measure Scale Noise"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 3
     icon: "mdi:waveform"
     entity_category: config
     on_press:
@@ -1418,6 +1782,9 @@ button:
           id(scale_noise_test).publish_state("Measuring… (5 min, hands off)");
   - platform: template
     name: "Calibrate Scale"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 2
     icon: mdi:scale-bathroom
     entity_category: config
     on_press:
@@ -1443,6 +1810,120 @@ interval:
           WeightBuffer &buf = get_weight_buf();
           store.step(8 + 2 * buf.count());
           buf.set_backing(store.samples_on_flash(), store.samples_written());
+  # Orders from Pet Assistant that had to wait. Settings: a visit stores its
+  # cat's weight when it closes, and after a power cut the totals come back
+  # first. A scoop makes the present reading the zero, so also until nobody is
+  # in there, the scale has stood still, and it isn't known to read low.
+  - interval: 1s
+    then:
+      - lambda: !lambda |-
+          const bool busy = id(event_open) || id(end_held) || id(restore_totals).is_running();
+          if (!id(settings_waiting).empty() && !busy) id(take_settings).execute();
+
+          auto &monitor = get_box_monitor();
+          const bool still = !busy && !get_scale_watch().silent() && !id(vibration_detected).state &&
+                             !id(occupancy_detected).state && monitor.ready() && monitor.state() == BoxState::NORMAL &&
+                             !monitor.absent() && !monitor.lid_off();
+          // An expired hold stays set until the next event ends.
+          const bool held_low = id(low_hold_ms) != 0 && millis() - id(low_hold_ms) < ${low_end_hold_s} * 1000UL;
+          static int still_s = 0;
+          still_s = still ? still_s + 1 : 0;
+          if (still_s >= 3 && !held_low && box::waiting_scoop().what == box::Clean::SCOOP) id(take_scoop).execute();
+  # What Pet Assistant and the box's own page show. QoS 0: mqtt_confirm.h knows only the last
+  # confirmed message, so visits have to be the only ones that ask for it.
+  - interval: 1s
+    then:
+      - lambda: !lambda |-
+          const bool online = id(mqtt_client).is_connected();
+          const bool answers = id(calibration_coefficient) != 1.0f && !get_scale_watch().silent();
+          const float kg = answers ? id(hx711_raw_value).state : NAN;
+          // Occupancy keeps its last state while the scale is silent.
+          const bool cat_inside = answers && id(occupancy_detected).state;
+          const char *state = id(box_state).state.empty() ? nullptr : id(box_state).state.c_str();
+
+          // Not while a visit is being sent: it would fill the queue.
+          if (online && !get_visit_store().sending()) {
+            auto &monitor = get_box_monitor();
+            const bool at_rest = !id(event_open) && !id(vibration_detected).state && monitor.ready() &&
+                                 monitor.state() == BoxState::NORMAL && !monitor.absent() && !monitor.lid_off() &&
+                                 id(low_hold_ms) == 0 && fabsf(id(weight_value).state) < 0.05f;
+            const float litter_kg = at_rest ? box::litter_by_weight(kg, id(litterbox_weight).state, id(waste_weight).state) : NAN;
+            char live[box::MAINS_LIVE_LEN];
+            box::mains_live_json(live, sizeof(live), kg, litter_kg, cat_inside, state);
+            id(mqtt_client).publish("${mqtt_topic}/live", live, strlen(live), 0, false);
+          }
+
+          box::CheckIn c{};
+          auto now = id(homeassistant_time).now();
+          c.at = now.is_valid() ? static_cast<uint32_t>(now.timestamp) : 0;
+          c.heartbeat_s = box::CheckInTimer::EVERY_MS / 1000;
+          c.pending = get_visit_store().pending();
+          box::build_info(c);
+          c.waste_g = id(waste_weight).state;
+          c.litter_kg = id(litter_weight).state;
+          c.litter_full_kg = id(litter_full_weight).state;
+          c.visits = id(visits).state;
+          c.deep_clean_days = id(litter_change_interval).state;
+          if (id(litter_changed_date) != 0 && c.deep_clean_days > 0)
+            c.deep_clean_due = static_cast<uint32_t>(id(litter_changed_date) + (time_t) (c.deep_clean_days * 86400.0f));
+          static const char *const CATS[] = {"${cats[0]}", "${cats[1]}"};
+          for (int i = 0; i < 2; i++) {
+            c.cat_name[i] = CATS[i][0] ? CATS[i] : nullptr;
+            c.cat_kg[i] = id(cat_weights)[i];
+          }
+          c.scale_kg = kg;
+          c.box_g = id(litterbox_weight).state;
+          c.lid_g = id(lid_weight).state;
+          box::MainsFacts facts{};
+          facts.scale_problem = id(scale_problem).state;
+          facts.box_state = state;
+          facts.zero_drift_g = id(zero_drift).state;
+          facts.calibrated_at = static_cast<uint32_t>(id(calibration_timestamp));
+          facts.uptime_s = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
+          facts.reset_reason = id(reset_reason).state.c_str();
+          facts.rssi = id(wifi_signal_db).state;
+          facts.base_unstable = id(base_stability).state;
+          facts.wobble_g = id(scale_wobble).state;
+
+          // The page has to work without the broker too.
+          {
+            box::PageFacts page{};
+            page.name = "${page_title}";
+            page.calibrated = id(calibration_coefficient) != 1.0f;
+            page.cat = cat_inside;
+            page.lid_off = get_box_monitor().lid_off();
+            page.visit = id(event_open);
+            page.held = get_visit_store().held();
+            page.wifi = wifi::global_wifi_component->is_connected();
+            page.broker = online;
+            page.wobble_max_g = ${wobble_threshold};
+            char json[box::MAINS_PAGE_LEN];
+            box::mains_page_json(json, sizeof(json), c, facts, page);
+            id(status_page).set_status(json);
+          }
+          if (!online) return;
+
+          char set_id[9], clean_id[9];
+          c.set_id = box::order_id_str(id(set_order_id), set_id);
+          c.set_result = box::order_result_str(id(set_order_result));
+          c.clean_id = box::order_id_str(id(clean_order_id), clean_id);
+          c.clean_result = box::order_result_str(id(clean_order_result));
+          const uint32_t print = box::fingerprint(c, facts);
+          if (!box::check_in_timer().due(millis(), print)) return;
+          char json[box::MAINS_STATS_LEN];
+          box::mains_stats_json(json, sizeof(json), c, facts);
+          if (id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 0, true))
+            box::check_in_timer().sent(millis(), print);
+  # Wi-Fi's own restart after 15 min offline waits for visits: see RestartHold.
+  # Not a restart from here: ESPHome's spares a phone on the hotspot.
+  - interval: 1s
+    then:
+      - lambda: !lambda |-
+          wifi::global_wifi_component->set_reboot_timeout([] {
+            static RestartHold hold(24ULL * 3600 * 1000);
+            return hold.needed(wifi::global_wifi_component->is_connected(), id(event_open), get_visit_store().held(),
+                               static_cast<uint64_t>(esp_timer_get_time() / 1000));
+          }() ? 0 : 900000);
 
 script:
   # After a reboot, put the running totals back only if nothing can have
@@ -1606,7 +2087,7 @@ script:
           id(daily_counters_day) = today;
 
   # Push the box thresholds into the tracker. Runs at boot and whenever the
-  # Empty Box Weight setting changes.
+  # Empty Box Weight, Lid Weight or Still Limit setting changes.
   - id: configure_box_monitor
     then:
       - lambda: !lambda |-
@@ -1685,7 +2166,10 @@ script:
           id(end_held) = false;
           id(event_open) = false;
 
-          time_t now = id(homeassistant_time).now().timestamp;
+          // Read once: internet time can set the clock at any moment.
+          const auto ended_at = id(homeassistant_time).now();
+          const bool clock_ok = ended_at.is_valid();
+          time_t now = ended_at.timestamp;
           int duration = (millis() - id(event_start)) / 1000;
           int samples = get_sample_idx();
           bool long_enough = duration >= 10 && samples >= 100;
@@ -1694,11 +2178,10 @@ script:
           // A cat was already scored in the event this one continues.
           bool continued = id(suppress_visit);
 
-          // What the analysis is about to run under. Taken now because
-          // finalize updates the cat weights, and the record must carry the
-          // values the verdict was made with.
+          // What the analysis runs under. The cat weights are the ones the
+          // visit started with: set_cat_weight may have changed them since.
           static BlobConfig blob_cfg;
-          for (int i = 0; i < 5; i++) blob_cfg.cat_weights_kg[i] = id(cat_weights)[i];
+          for (int i = 0; i < 5; i++) blob_cfg.cat_weights_kg[i] = get_analyzer().known_weight_g(i) / 1000.0f;
           blob_cfg.sd_threshold_g = id(elimination_std_dev_threshold).state;
           blob_cfg.tare_kg = id(tare_value);
           blob_cfg.auto_tare_kg = id(auto_tare_value);
@@ -1710,7 +2193,7 @@ script:
 
           // Refuse rather than guess: a visit whose early samples are gone
           // (no journal, and longer than the RAM ring) gets no verdict.
-          // Waste, taring and the visit count below still run.
+          // Without one no cat is known either: only the taring below still runs.
           bool complete = get_weight_buf().complete();
           if (long_enough && !complete) {
             ESP_LOGE("SA", "Visit not analysed: %d samples, only the last %d still readable",
@@ -1832,12 +2315,32 @@ script:
               }
             }
 
+            // Judged against the weights the visit started with. A
+            // continued event is only a cat leaving, too little to go by.
+            VisitWobble wobble = score_wobble(get_weight_buf());
+            if (!continued && !std::isnan(wobble.wobble_g)) {
+              const float *known_kg = blob_cfg.cat_weights_kg;
+              float heaviest_g = *std::max_element(known_kg, known_kg + 5) * 1000.0f;
+              bool surely_in = wobble_cat_surely_in(result, wobble.load_g, heaviest_g);
+              WobbleMeter meter = {id(wobble_level), id(wobble_clean_run)};
+              meter.add(wobble.wobble_g > ${wobble_threshold}, surely_in);
+              id(wobble_level) = meter.level;
+              id(wobble_clean_run) = meter.clean_run;
+              id(scale_wobble).publish_state(wobble.wobble_g);
+              ESP_LOGI("WOBBLE", "%.0f g at %.0f g%s, doubt %d/%d", wobble.wobble_g, wobble.load_g,
+                       surely_in ? "" : " (maybe half in)", meter.level, WobbleMeter::FULL);
+            }
+
             if (cat_event && !low_end) {
               int ci = result.detected_cat;
               // The in-box average, not the steadiest stretch (a squat reads
               // heavy). Rejected (weight held off mid-visit): keep the old one.
               if (result.weight_method != WeightMethod::REJECTED && result.cat_weight_avg > 0.0f) {
-                id(cat_weights)[ci] = result.cat_weight_avg / 1000.0f;
+                if (sa_plausible_weight(id(cat_weights)[ci] * 1000.0f, result.cat_weight_avg)) {
+                  id(cat_weights)[ci] = result.cat_weight_avg / 1000.0f;
+                } else {
+                  ESP_LOGW("CAT", "Cat %d read %.0f g: too far off, old weight kept", ci + 1, result.cat_weight_avg);
+                }
               }
               if (!continued) {
                 id(cat_daily_visits)[ci]++;
@@ -1874,7 +2377,7 @@ script:
               id(visits).publish_state(0);
               // Unsynced clock reads as seconds-since-boot; stamping that
               // would put the due date fifty years in the past.
-              if (id(homeassistant_time).now().is_valid()) {
+              if (clock_ok) {
                 id(litter_changed_date) = now;
                 id(litter_life_left).update();
                 id(deep_clean_due).update();
@@ -2027,9 +2530,10 @@ script:
           BlobEnd blob_end;
           // event_start is millis() for timing the event; the id is when it
           // began on the wall clock, which is what the hub dates it by.
-          blob_end.clock_valid = id(homeassistant_time).now().is_valid();
+          blob_end.clock_valid = clock_ok;
           blob_end.id = blob_end.clock_valid ? now - duration : 0;
           blob_end.ended = now;
+          blob_end.hold = !blob_end.clock_valid;
           blob_end.duration_s = duration;
           blob_end.samples = samples;
           blob_end.long_enough = long_enough;
@@ -2047,12 +2551,14 @@ script:
           WeightBuffer &buf = get_weight_buf();
           uint8_t frame_header[8];
           VisitRecorder::header(frame_header, buf.count());
+          const HeldVisit held{VisitRecorder::time_gap(buf.count()),
+                               static_cast<uint64_t>(esp_timer_get_time() / 1000), duration};
           size_t trailer_len = 0;
           bool journaled = store.drain(8 + 2 * buf.count()) &&
                            (trailer_len = get_visit_recorder().write_trailer(
                                 buf, blob_end, blob_cfg,
                                 [&store](const char *d, size_t n) { return store.append(d, n); })) > 0 &&
-                           store.close(frame_header);
+                           store.close(frame_header, blob_end.hold ? &held : nullptr);
           if (journaled) {
             ESP_LOGI("BLOB", "Visit %lld: %d samples, frame %u bytes", (long long) blob_end.id, samples,
                      (unsigned) (8 + 2 * buf.count() + trailer_len));
@@ -2091,6 +2597,118 @@ script:
             id(auto_tare_value) = 0;
           }
           id(event_start) = 0;
+  - id: broker_connected
+    then:
+      - lambda: !lambda |-
+          get_visit_store().kick();
+          box::check_in_timer().connected(millis());
+          // One taken back while the box was offline is simply gone from the
+          // broker. One that still stands comes again after this.
+          id(settings_waiting).clear();
+          box::waiting_scoop() = {};
+
+  # New values for the settings, all of them or none.
+  - id: take_settings
+    then:
+      - lambda: !lambda |-
+          box::SettingsOrder order;
+          json::parse_json(id(settings_waiting), [&order](JsonObject root) {
+            order.id = box::order_id(root["id"]);
+            for (JsonPair kv : root) {
+              if (strcmp(kv.key().c_str(), "id") == 0) continue;
+              order.take(kv.key().c_str(), kv.value().is<float>() ? kv.value().as<float>() : NAN);
+            }
+            return true;
+          });
+          id(settings_waiting).clear();
+          if (!box::is_new_order(order.id, id(set_order_id))) return;
+          const auto result = box::judge(order);
+          if (result == box::OrderResult::APPLIED) {
+            auto set = [](number::Number *to, float value) {
+              if (!std::isnan(value)) to->make_call().set_value(value).perform();
+            };
+            // What the box weighs less, the litter weighs more.
+            const float more_kg = (id(litterbox_weight).state - order.box_g) / 1000.0f;
+            if (!std::isnan(more_kg) && id(litterbox_weight).state > 0 && !std::isnan(id(litter_weight).state))
+              id(litter_weight).publish_state(id(litter_weight).state + more_kg);
+            set(id(litterbox_weight), order.box_g);
+            set(id(lid_weight), order.lid_g);
+            set(id(litter_full_weight), order.litter_full_kg);
+            set(id(litter_change_interval), order.deep_clean_days);
+            for (int i = 0; i < box::ORDER_CATS; i++)
+              if (!std::isnan(order.cat_kg[i])) id(cat_weights)[i] = order.cat_kg[i];
+            id(litter_level).update();
+            id(litter_life_left).update();
+            id(deep_clean_due).update();
+          }
+          id(set_order_id) = order.id;
+          id(set_order_result) = static_cast<uint8_t>(result);
+          ESP_LOGI("orders", "Settings from Pet Assistant: %s", box::order_result_str(id(set_order_result)));
+          id(save_soon).execute();
+
+  # A clean the box did not notice. A deep clean only sets a date; a scoop waits
+  # for the scale. An empty message takes back one that still waits.
+  - id: take_clean
+    parameters:
+      payload: string
+    then:
+      - lambda: !lambda |-
+          box::CleanOrder order;
+          if (!payload.empty()) {
+            json::parse_json(payload, [&order](JsonObject root) {
+              order.id = box::order_id(root["id"]);
+              order.what = box::clean_of(root["do"]);
+              order.visits = root["visits"].is<float>() ? root["visits"].as<float>() : NAN;
+              order.waste_g = root["waste_g"].is<float>() ? root["waste_g"].as<float>() : NAN;
+              order.at = root["at"].is<uint32_t>() ? root["at"].as<uint32_t>() : 0;
+              return true;
+            });
+          }
+          box::waiting_scoop() = {};
+          if (!box::is_new_order(order.id, id(clean_order_id))) return;
+          if (order.what == box::Clean::SCOOP) {
+            box::waiting_scoop() = order;
+            return;
+          }
+          auto result = box::OrderResult::REFUSED;
+          if (order.what == box::Clean::DEEP_CLEAN) {
+            auto now = id(homeassistant_time).now();
+            result = box::judge_deep_clean(order, now.is_valid() ? static_cast<uint32_t>(now.timestamp) : 0,
+                                           static_cast<uint32_t>(id(litter_changed_date)));
+          }
+          if (result == box::OrderResult::APPLIED) {
+            id(litter_changed_date) = order.at;
+            id(litter_life_left).update();
+            id(deep_clean_due).update();
+          }
+          id(clean_done).execute(order.id, static_cast<int>(result));
+
+  # As Reset Clean does, if nothing has happened in the box since it was asked for.
+  - id: take_scoop
+    then:
+      - lambda: !lambda |-
+          const box::CleanOrder order = box::waiting_scoop();
+          box::waiting_scoop() = {};
+          const auto result = box::judge_scoop(order, id(visits).state, id(waste_weight).state);
+          if (result == box::OrderResult::APPLIED) {
+            id(reset_event).execute();
+            id(waste_weight).publish_state(0);
+            id(visits).publish_state(0);
+            id(litter_weight).publish_state(id(hx711_raw_value).state - (id(litterbox_weight).state / 1000.0));
+          }
+          id(clean_done).execute(order.id, static_cast<int>(result));
+
+  - id: clean_done
+    parameters:
+      order: uint32_t
+      result: int
+    then:
+      - lambda: !lambda |-
+          id(clean_order_id) = order;
+          id(clean_order_result) = static_cast<uint8_t>(result);
+          ESP_LOGI("orders", "Clean from Pet Assistant: %s", box::order_result_str(id(clean_order_result)));
+          id(save_soon).execute();
+
   # Settings are written to flash once a minute; pulling the plug sooner would
   # lose the visit just counted and its tare. The globals hand their values
   # over once a second, hence the wait.

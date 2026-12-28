@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Litter Box</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1d2521;--dim:#5d6963;--line:#d5dad6;--go:#176b4d;--goink:#fff;--ok:#1c7a50;--now:#a84b08;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#141816;--card:#1e2421;--ink:#e8ede9;--dim:#9aa8a0;--line:#39423d;--go:#58c496;--goink:#0c1f17;--ok:#58c496;--now:#f29a55;--bad:#ff8a80}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif}
+main{max-width:480px;margin:auto;padding:16px;display:grid;gap:12px}
+p{margin:0}
+header{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:4px 12px}
+h1{font-size:20px;margin:0}
+h2{font-size:15px;margin:0 0 8px;color:var(--dim);font-weight:600}
+#link{font-weight:600;font-size:15px;color:var(--ok)}
+.off #link{color:var(--now)}
+.off .val{opacity:.55}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
+.big{font-size:52px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums;white-space:nowrap}
+.big small{font-size:24px;font-weight:600}
+.dim{color:var(--dim);font-size:15px}
+dl{margin:0;display:grid;grid-template-columns:minmax(110px,auto) 1fr;gap:8px 16px}
+dt{color:var(--dim)}
+dd{margin:0;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+dd span{display:block;font-weight:400}
+#bad{border-color:var(--bad)}
+#bad h2{color:var(--bad)}
+#bad ul{margin:0;padding-left:18px}
+#bad li+li{margin-top:6px}
+#away{border-left:4px solid var(--now);padding:10px 14px;background:var(--card)}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button,.btn{font:inherit;font-weight:600;min-height:48px;padding:11px;border-radius:10px;border:1px solid var(--line);background:var(--card);color:var(--ink);cursor:pointer;text-align:center;text-decoration:none;width:100%}
+.card button,#ask p{margin-top:12px}
+.go{background:var(--go);color:var(--goink);border-color:var(--go)}
+button:disabled{opacity:.6;cursor:default}
+button:focus-visible,a:focus-visible{outline:3px solid var(--now);outline-offset:2px}
+</style>
+</head>
+<body>
+<main>
+<header><h1 id="name">Litter Box</h1><span id="link" role="status">Connecting…</span></header>
+<p id="away" hidden></p>
+<section class="card val" aria-label="Now"><p class="big" id="kg">–</p><p class="dim" id="now">&nbsp;</p></section>
+<section class="card val" id="bad" aria-live="polite" hidden><h2></h2><ul></ul></section>
+<div id="cards" class="val" style="display:grid;gap:12px"></div>
+<div class="row"><a class="btn go" id="cal" href="/?all=1">Calibrate</a><a class="btn" href="/?all=1">Advanced</a></div>
+</main>
+<script>
+/*LOGIC*/
+// One page for every kind of box: a section or row a box doesn't send is left out.
+const count=(n,one,many)=>n+' '+(n===1?one:many||one+'s');
+const span=s=>s<60?'Under a minute':s<3600?Math.floor(s/60)+' min':s<172800?Math.floor(s/3600)+' h':Math.floor(s/86400)+' days';
+const signed=(v,d)=>{const t=Math.abs(v).toFixed(d);return(+t===0?'':v<0?'\u2212':d?'+':'')+t};
+const cells=m=>[1,2,3,4].filter(i=>m>>(i-1)&1);
+function problems(g){
+  const p=[],c=cells(g.miss||0),b=g.batt;
+  if(!g.calibrated)p.push('Not calibrated: it can\u2019t weigh or record visits yet.');
+  if(c.length)p.push((c.length>1?'Cells '+c.slice(0,-1).join(', ')+' and '+c[c.length-1]+' are':'Cell '+c[0]+' is')+' not answering. Check the wiring.');
+  else if(g.problem)p.push('The scale gives no usable readings. Check its wiring.');
+  if(g.unstable)p.push('Recent visits wobbled. Look for litter under the board, or an uneven floor.');
+  // Both take a few seconds after every start.
+  const up=g.uptime>=60;
+  if(up&&!g.broker)p.push('It can\u2019t reach the broker.'+(g.pending?' '+count(g.pending,'visit is','visits are')+' waiting to be sent.':''));
+  if(up&&!g.clock)p.push('It doesn\u2019t know the time yet. Visits wait for it.');
+  if(b&&b.pct!=null&&b.pct<=15&&b.charging!=='yes')p.push('Battery low: charge it soon.');
+  return p;
+}
+function now(g){
+  if(!g.calibrated)return'Not calibrated';
+  if(g.kg==null)return'No reading';
+  if(g.cat)return'Cat inside';
+  if(g.lid_off)return'Lid off';
+  return{normal:'Box in place, nobody inside',lifted:'Box lifted',off:'Box taken off',empty:'Empty box, no litter yet'}[g.box_state]||'Settling';
+}
+/** [{title, rows: [[name, value, more]]}] */
+function sections(g){
+  const s=[],b=g.batt,add=(title,rows)=>s.push({title,rows}),miss=cells(g.miss||0);
+  const scale=[['Calibrated',g.cal_at?new Date(g.cal_at*1000).toLocaleDateString([],{day:'numeric',month:'short',year:'numeric'}):g.calibrated?'Date not known':'Not yet'],
+    ['Zero drift',g.drift==null?'Not known yet':signed(g.drift,0)+' g'],
+    ['Last wobble',g.wobble==null?'None since it started':g.wobble+' g',g.wobble==null?'':g.wobble<=g.wobble_max?'Normal: up to '+g.wobble_max+' g':'High: normal is up to '+g.wobble_max+' g']];
+  if('miss' in g)scale.push(['Cells',miss.length?'Not answering: '+miss.join(', '):'All 4 answering']);
+  add('Scale',scale);
+  if(b){
+    const zz=(b.sleep||'').replace(/^Awake: /,'');
+    add('Power',[['Battery',b.pct!=null?b.pct+'%':b.age==null?'Not read yet':'No reading',b.pct==null?'':b.v.toFixed(2)+' V, read '+span(b.age).toLowerCase()+' ago'],
+      ['Charging',{yes:'Yes',no:'No',unsure:'Unsure'}[b.charging]||'Unknown',b.charging==='unsure'?'About level: full, or only just keeping up':b.rate==null?'':'Estimate: '+signed(b.rate,1)+'% an hour'],
+      ['Sleep',b.left>0?'Awake for '+b.left+' more min':zz?(/^(Debug|Going)/.test(zz)?zz:'Awake: '+zz):'\u2013']]);
+  }
+  add('Connection',[['Wi-Fi',g.rssi==null?'Not connected':g.rssi>=-67?'Good':g.rssi>=-77?'Fair':'Weak',g.rssi==null?'':signed(g.rssi,0)+' dBm'],
+    ['Broker',g.broker?'Connected':'Out of reach'],['Visits waiting',g.pending?String(g.pending):'None'],['Clock',g.clock?'Set':'Not set']]);
+  add('Box',[['Firmware',g.fw||'\u2013'],['Running for',span(g.uptime)],['Last restart',g.reset||'Not known']]);
+  return s;
+}
+/** What a restart would cost right now. */
+const restartNote=g=>(g.visit?'A visit or cleaning is going on and would be cut short. ':'')+(g.held?count(g.held,'visit','visits')+' would lose the time. ':'');
+const away=g=>g&&g.batt?'The box is probably asleep, which is normal. Press BOOT on its board to wake it, and check this phone is on the same Wi-Fi or its hotspot.':
+  'Check that the box has power, and that this phone is on the same Wi-Fi or its hotspot.';
+/*END LOGIC*/
+const $=s=>document.querySelector(s),wait=ms=>new Promise(r=>setTimeout(r,ms));
+const el=(tag,text,cls)=>{const e=document.createElement(tag);if(text)e.textContent=text;if(cls)e.className=cls;return e};
+let got=null,at=0,lost=0,shape='',restarting=0;
+async function call(path,post){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),5000);
+  try{const r=await fetch(path,{method:post?'POST':'GET',cache:'no-store',signal:c.signal});if(!r.ok)throw Error(r.status);return post||await r.json()}
+  finally{clearTimeout(t)}
+}
+/** Presses, says what came of it for 4 s, then is itself again. */
+function press(b,path,done){
+  const was=b.textContent;b.disabled=true;
+  return call(path,true).then(()=>{b.textContent=done;return true},()=>{b.textContent='That did not reach the box. Try again.';return false})
+    .then(async ok=>{await wait(4000);b.textContent=was;b.disabled=lost>2;return ok});
+}
+function awake(){const b=el('button','Stay awake');b.onclick=()=>press(b,'/status/awake','Staying awake');return b}
+function restart(){
+  const w=el('div'),b=el('button','Restart'),ask=el('div'),q=el('p'),r=el('div','','row'),no=el('button','Cancel'),yes=el('button','Yes, restart');
+  q.id='why';for(const b of [no,yes])b.setAttribute('aria-describedby','why');
+  ask.id='ask';ask.hidden=true;r.append(no,yes);ask.append(q,r);w.append(b,ask);
+  const close=()=>{ask.hidden=true;b.hidden=false;b.focus()};
+  b.onclick=()=>{q.textContent=restartNote(got)+'Restart the box?';b.hidden=true;ask.hidden=false;no.focus()};
+  no.onclick=close;
+  yes.onclick=()=>{close();restarting=Date.now();draw();press(b,'/status/restart','Restarting\u2026').then(ok=>{if(!ok)restarting=0;draw()})};
+  return w;
+}
+// Buttons stay the same elements while the figures change around them.
+function cards(list){
+  const want=list.map(s=>s.title).join();
+  if(want!==shape){
+    shape=want;
+    $('#cards').replaceChildren(...list.map(s=>{
+      const c=el('section','','card');c.append(el('h2',s.title),el('dl'));
+      if(s.title==='Power')c.append(awake());
+      if(s.title==='Box')c.append(restart());
+      return c}));
+  }
+  list.forEach((s,i)=>$('#cards').children[i].querySelector('dl').replaceChildren(...s.rows.flatMap(([k,v,more])=>{
+    const d=el('dd',v);if(more)d.append(el('span',more,'dim'));return[el('dt',k),d]})));
+}
+function draw(){
+  const off=lost>2,back=restarting&&Date.now()-restarting<60000;
+  document.body.className=off?'off':'';
+  // Only when it changes, or a screen reader says it every time.
+  const link=back&&lost?'Restarting\u2026':off?'Out of reach':got?'Live':'Connecting\u2026';
+  if($('#link').textContent!==link)$('#link').textContent=link;
+  $('#away').hidden=!off||back;
+  $('#away').textContent=off?(got?'Last heard from at '+new Date(at).toLocaleTimeString([],{hour:'2-digit',minute:'2-digit'})+', so these are old readings. ':'')+away(got):'';
+  for(const b of document.querySelectorAll('#cards button'))if(off)b.disabled=true;
+  if(!got||off)return;
+  const g=got,kg=$('#kg');
+  if(restarting&&g.uptime*1000<Date.now()-restarting)restarting=0;
+  document.title=$('#name').textContent=g.name;
+  $('#cal').href=g.cal||'/?all=1';
+  kg.textContent=g.kg==null?'\u2013':(Math.abs(g.kg)<.005?0:g.kg).toFixed(2);
+  if(g.kg!=null)kg.append(el('small',' kg'));
+  $('#now').textContent=now(g);
+  const p=problems(g),said=p.join('\n');
+  if($('#bad').dataset.said!==said){
+    $('#bad').dataset.said=said;$('#bad').hidden=!p.length;
+    $('#bad h2').textContent=count(p.length,'problem');
+    $('#bad ul').replaceChildren(...p.map(t=>el('li',t)));
+  }
+  cards(sections(g));
+}
+async function poll(){for(;;){
+  if(!document.hidden){
+    const was=lost;
+    try{got=await call('/status/state');at=Date.now();lost=0}catch(e){lost++}
+    draw();
+    if(was>2&&!lost)for(const b of document.querySelectorAll('#cards button'))b.disabled=false;
+  }
+  await wait(document.hidden?1000:2000);
+}}
+draw();poll();
+</script>
+</body>
+</html>
