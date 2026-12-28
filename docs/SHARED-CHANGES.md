@@ -4,7 +4,7 @@ Two versions, for you to read or take from:
 
 | Branch | What it is | State |
 | --- | --- | --- |
-| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box, updated 26 December 2026 |
+| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box since 29 December 2026, with your `main` up to `ea34d52` merged in |
 | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. **It has not passed its bench test** |
 
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
@@ -21,8 +21,8 @@ got one later fix from this branch:
 ## Easy to take
 
 Each of these is a branch with one commit. On 29 December 2026 they merged into your `main` (`c89dd09`) without conflicts, one by one and
-all together with 8, 9 and 10. All of them together compile on your version. The first three have only run on my box as part of
-`share/mains`; the last hasn't run on a box yet.
+all together with 8, 9 and 10. All of them together compile on your version. They have only run on my box as part of
+`share/mains`, the last one since 29 December.
 
 | Branch | What goes wrong without it |
 | --- | --- |
@@ -52,8 +52,23 @@ These conflict with your `main`, so use them as descriptions of a problem and on
 | `b2c8d52` | Reports a scale that has gone silent, and doesn't guess what happened while the power was off |
 | `1021bc4` | Keeps a visit in the journal until the broker confirms it, among other fixes |
 
-The last four are new, and mostly tested on a computer so far. So is counting a small scoop by the digging: 20 s of work with the lid off
+The last four are from late December, and mostly tested on a computer so far. So is counting a small scoop by the digging: 20 s of work with the lid off
 counts from 5 g lighter instead of 20 g. It still misses a scoop when the level wanders by as much as was taken out.
+
+### New on 29 December 2026
+
+These are on `share/mains` only, as one commit on top of your `ea34d52`. The host tests, the simulated box and a test against a real
+Mosquitto with a pretend box pass. On my own box they had run for less than a day when I wrote this, so the visits and orders below are untested there.
+
+| Where | What it does |
+| --- | --- |
+| `visit_time.h`, `visit_store.h` | A visit that ends before the box knows the time waits in the journal, for a day at most, and is then dated. The time comes from the internet too, not only from Home Assistant |
+| `box_messages.h` | Sends the box's readings and warnings over MQTT as `stats` and `live`, for Pet Assistant. The native API works as before |
+| `box_orders.h` | Takes settings and missed cleans from the app over MQTT. Each is carried out once, after an open visit has ended |
+| `components/box_page` | The box's own page: what is wrong, if anything. It works without the broker. ESPHome's page is behind "Advanced", with every row under a heading |
+| `state_analyzer.h` | A weight more than 8 % off a cat's own isn't stored: a cat half out of the box was stored too light, and its next visit matched no cat |
+| `state_analyzer.h` | A cat that gets in right after the box was put back is counted. It was filed as the box being lifted |
+| `scale_watch.h` | A blocked main loop is no longer taken for a silent scale |
 
 Why the numbers are what they are, with the measurements behind them: [TUNING-NOTES.md](TUNING-NOTES.md).
 
