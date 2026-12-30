@@ -15,15 +15,15 @@ the shapes unambiguous where event-relative deltas aren't:
 | absolute reading | meaning |
 |---|---|
 | below -1 kg | whole monitor is in the air (frame hanging from the cells) |
-| within 300 g of zero, stable | bare board, box is off |
+| within 100 g of zero, stable | bare board, box is off |
 | within 150 g of Empty Box Weight, stable, after the box was off | box came back empty |
 | rising in steps, then dead still | litter poured in |
 
 The other trick is telling litter from a cat without knowing what either
 weighs: **nothing alive holds a 1 s standard deviation under 1 g for 30 s**.
-The stillest cat in the recorded visits managed 11 s. Poured litter holds it
-forever. So a rise that stays inert for 30 s is litter, even if the bag
-happens to weigh exactly what your cat does.
+The stillest cat in the recorded visits managed 11 s (16 s under 1.5 g).
+Poured litter holds it forever. So a rise that stays inert for 30 s is litter,
+even if the bag happens to weigh exactly what your cat does.
 
 That 1 g is `top_up_still_sigma`, and it suits a quiet board. On a noisier
 one the reading never holds it for 30 s, and top-ups go unrecognised: they
@@ -65,8 +65,10 @@ When an event ends, before the tare moves, the first rule that fits wins:
    → `deep_clean`. Litter weight becomes whatever has gone in since, waste
    and visits reset, deep-clean timer restarts, and Empty Box Weight is
    updated to what the box just weighed.
-3. **Monitor lifted and set back** within 100 g of where it was → `lifted`.
-4. **Box off and back** between -20 g and +100 g of where it was → `lifted`.
+3. **Monitor lifted and set back** within 100 g of where it was, no cat matched
+   → `lifted`.
+4. **Box off and back** between -20 g and +100 g of where it was, no cat
+   matched → `lifted`.
 5. **Plateaus never drop** (by more than 50 g) from the lowest point of the
    event, at least 300 g gained, last 30 s inert → `top_up`, measured from
    that lowest point. If the lowest point is a scoop's worth below where the
@@ -89,7 +91,7 @@ for the inactivity timeout.
 Whenever the box is off and the bare board holds stable for 3 s, whatever it
 reads is drift, and it gets folded into the calibration offset. Published as
 "Zero Drift". Only the zero moves, the span still comes from calibration. A
-board more than 300 g from zero is left alone on the assumption something
+board more than 100 g from zero is left alone on the assumption something
 is wedged under it.
 
 ### Boxes with a lid
@@ -157,6 +159,46 @@ All thresholds are substitutions at the top of the YAML:
 `lid_tolerance`, `lid_hold_time`, plus `min_clean_event_weight` and `min_clean_event_duration`
 for scoops.
 
+## Base stability
+
+*Experimental: tuned on recordings and new on real boxes, so the limits may
+still change.*
+
+A cat that is fully in the box weighs the same wherever it stands. Digging
+shakes the reading hard, but evenly up and down, so a 10 s average hardly
+moves. When that average does wander, the four cells aren't adding up to the real
+weight. Litter wedged under the board carries part of the load past them. On
+an uneven floor the base twists as the cat moves and one foot half lifts, so
+its cell reads wrong. Or one cell simply reads differently from the others.
+
+**Scale Wobble** is how far the average wandered over the longest stretch with
+the cat fully in, leaving out the most extreme 3 % at each end. In 29 months
+of recorded visits with the cat fully in and the scale healthy, half were
+under 40 g and 98 % under 100 g. Anything over `wobble_threshold` (100 g)
+counts as wobbly. Visits with less than about 25 s at full weight get no
+score.
+
+One wobbly visit proves little, so **Base Stability** waits for a pattern:
+
+| visit | doubt, out of 8 |
+|---|---|
+| wobbly, cat surely in | +4 |
+| wobbly, cat maybe half in | +1 |
+| clean | -1 |
+
+It turns on at 8 and off after two clean visits in a row. A cat with its back
+legs on the floor shifts its weight constantly, which looks like a bad scale
+and isn't, hence the +1. "Surely in" means the cat peed or pooped, left 15 g
+or more, or reached the weight of the heaviest cat you have set.
+
+Replayed over those 29 months, it caught all 13 stretches where the scale was
+off, typically 13 hours after they began, and came on 7 times without one. The
+limits were picked on the same recordings, from one household with two cats,
+so expect somewhat worse elsewhere.
+
+It can't see a fault while nobody is in the box. A loose wire that makes an
+empty box read kilograms off goes unnoticed until a cat steps in.
+
 ## Troubleshooting
 
 Most of these come down to the tracker only having one signal to work with.
@@ -219,8 +261,14 @@ read "empty" before refilling keeps them apart.
 the time (the log says "Deep clean not stamped"). Counters still reset,
 only the date is skipped.
 
+**Base Stability reports a problem.** Look under the board for litter,
+check that it stands level and nothing touches the box, then let two visits
+go by. A foot that isn't quite touching can need no more than a 2 mm shim. If
+it comes back with nothing underneath, compare the cells: put the same weight
+on each corner in turn, and the Raw Weight should agree.
+
 **Zero Drift jumps around.** The zero check fires whenever the bare board
-holds still within 300 g, and it takes whatever is there as the new zero. A
+holds still within 100 g, and it takes whatever is there as the new zero. A
 lid, a mat or a hand resting on the board while the box is off gets folded
 into the offset. If it has drifted, re-running calibration resets it.
 

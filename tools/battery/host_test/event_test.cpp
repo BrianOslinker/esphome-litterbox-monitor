@@ -236,6 +236,14 @@ static void test_silence() {
   assert(!blocked.check(26000));
   feed_until(blocked, 26000, 30000);
   assert(!blocked.check(30000) && !blocked.was_silent());
+  // The same, but the overdue reading comes in before the look at it, as ESPHome runs them.
+  for (uint32_t stall : {2100u, 3000u, 9000u, 21000u}) {
+    ScaleWatch overdue;
+    feed_until(overdue, 1000, 5000);
+    overdue.reading(4950, 4950);
+    overdue.reading(1, 4950 + stall);
+    assert(!overdue.check(4950 + stall) && !overdue.check(5050 + stall));
+  }
   // It stood still, and the scale is silent as well.
   ScaleWatch both;
   feed_until(both, 1000, 5000);

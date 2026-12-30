@@ -740,6 +740,50 @@ static void test_ulp_frozen() {
   printf("ULP frozen ok\n");
 }
 
+/** Given up for misreading, it is tried again: a day later, and later each time it is still wrong. */
+static void test_ulp_retry() {
+  battery::State &s = battery::state();
+  const int64_t DAY = 24 * 3600 * SEC;
+  auto check_ins_until = [&](int64_t t, bool stop_on_ulp) {
+    while (g.ns < t && !(stop_on_ulp && s.ulp.failed < battery::ulp::GIVE_UP_AFTER)) {
+      assert(run_until_up() == Mode::HEARTBEAT);
+      battery::boot().mode = Mode::HEARTBEAT;
+      fall_asleep(5000, settings());
+    }
+  };
+  for (bool mended : {true, false}) {
+    reset_world(false, true);
+    bool off = true;
+    g.counts = [&](int, int) { return g_to_counts(5000 + (off && ulp_reads() ? 300 : 0)); };
+    fall_asleep(5000, settings());
+    const int64_t t0 = g.ns;
+    check_ins_until(t0 + 23 * 3600 * SEC, false);
+    assert(s.ulp.failed == battery::ulp::GIVE_UP_AFTER && s.ulp.wrong == 3 && s.ulp.retries == 0);
+    off = !mended;
+    check_ins_until(t0 + DAY + 3 * 3600 * SEC, false);
+    assert(s.ulp.retries == 1 && s.st.visit_wakes == 0);
+    if (mended) {
+      assert(s.ulp.failed == 0 && s.ulp.wrong == 3 && g.ulp_timer);
+    } else {
+      assert(s.ulp.failed == battery::ulp::GIVE_UP_AFTER && s.ulp.wrong == 4);  // one wrong check was enough
+      check_ins_until(t0 + 2 * DAY + 20 * 3600 * SEC, false);
+      assert(s.ulp.retries == 1);
+      check_ins_until(t0 + 3 * DAY + 4 * 3600 * SEC, false);
+      assert(s.ulp.retries == 2 && s.ulp.wrong == 5);
+    }
+    const int64_t cat = g.ns + 60 * SEC;
+    g.counts = [&, cat](int, int) { return g_to_counts((g.ns >= cat ? 9000 : 5000) + (off && ulp_reads() ? 300 : 0)); };
+    assert(run_until_up() == Mode::VISIT && g.ns < cat + 6 * SEC);
+  }
+  // Not one whose calls nobody hears: each try could miss a cat.
+  reset_world(false, true);
+  s.ulp.failed = battery::ulp::GIVE_UP_AFTER;
+  fall_asleep(5000, settings());
+  check_ins_until(g.ns + 2 * DAY, false);
+  assert(s.ulp.failed == battery::ulp::GIVE_UP_AFTER && s.ulp.retries == 0);
+  printf("ULP tried again ok\n");
+}
+
 /** A real fault, reported once. Mended, but the ULP stays blind: found out at the check-ins. */
 static void test_ulp_blind_after_fault() {
   battery::State &s = battery::state();
@@ -891,6 +935,13 @@ static void test_report() {
   c.waste_g = c.litter_kg = c.visits = c.deep_clean_days = F;
   c.litter_full_kg = -F;
   c.deep_clean_due = UINT32_MAX;
+  c.cat_name[0] = c.cat_name[1] = "0123456789012345678901234567890";
+  c.cat_kg[0] = c.cat_kg[1] = -F;
+  c.box_g = c.lid_g = -F;
+  c.scale_kg = F;
+  c.set_id = c.clean_id = "ffffffff";
+  c.set_result = c.clean_result = "applied";
+  c.chip_temp_c = F;
   battery::stats_json(js, sizeof js, F, F, F, F, c);
   printf("longest stats: %zu of %zu bytes\n", strlen(js), sizeof js);
   assert(js[strlen(js) - 1] == '}' && strstr(js, "ulp_wrong") && strlen(js) < sizeof js - 1);
@@ -920,6 +971,7 @@ int main() {
   RUN(ulp_off);
   RUN(ulp_frozen);
   RUN(ulp_blind_after_fault);
+  RUN(ulp_retry);
   RUN(ulp_bump);
   RUN(step);
   RUN(mended);

@@ -66,6 +66,61 @@ class Normal(SimTest):
         r = Run(QUIET + "40 3700 80\n60 3850\n")
         self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
 
+    @staticmethod
+    def dug(end_g, hands_s=30):
+        """Lid off, hands in the litter, lid pressed on again."""
+        return Run(QUIET + f"5 3509\n{hands_s} 3520 60\n4 {3509 + end_g}\n2 6000 300\n150 {4000 + end_g}\n")
+
+    def test_small_scoop(self):
+        """15 g came out and the scoop was missed"""
+        r = self.dug(-15)
+        self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 0, 0))
+        self.assertEqual(r.records[0]["box"]["kind"], "scoop")
+        self.near(r.end["tare_g"], 3985, 3)
+
+    def test_nothing_scooped(self):
+        for end_g, hands_s in ((3, 30), (-2, 30), (-15, 8)):  # looked through, wandered, a quick look
+            r = self.dug(end_g, hands_s)
+            self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90), (end_g, hands_s))
+
+
+class BoxPutBack(SimTest):
+    CAT_SOON = "3 4000\n" + CAT_IN + "60 4030\n"
+
+    def counted(self, away):
+        r = Run(QUIET + away + self.CAT_SOON)
+        self.assertEqual((r.records[-1]["box"]["kind"], r.records[-1]["visit"]["cat"]), ("none", 0))
+        self.assertEqual((r.end["daily"], r.end["visits"], r.end["open"]), ([1, 0], 4, 0))
+        self.near(r.end["waste"], 120)
+
+    def test_cat_gets_in_right_after(self):
+        self.counted("10 0\n")
+
+    def test_cat_gets_in_right_after_the_monitor_was_moved(self):
+        self.counted("10 -3000\n")
+
+    def test_no_cat(self):
+        r = Run(QUIET + "10 0\n60 4000\n")
+        self.assertEqual((r.records[-1]["box"]["kind"], r.end["visits"], r.end["waste"]), ("lifted", 3, 90))
+
+
+class StoredWeight(SimTest):
+    """analyzer6: the weight a cat is known by, 5.4 kg"""
+
+    @staticmethod
+    def cat(g):
+        return f"15 {4000 + g} 60\n20 {4000 + g} 3\n10 {4000 + g} 60\n90 4000\n"
+
+    def test_half_out_is_not_its_weight(self):
+        r = Run(QUIET + "8 9400 40\n40 8600 40\n90 4000\n" + self.cat(5400))
+        self.assertEqual([x["visit"]["cat"] for x in r.records], [0, 0])
+        self.assertEqual(r.end["daily"], [2, 0])
+        self.near(r.end["kg"][0] * 1000, 5400, 15)
+
+    def test_real_change_is_kept(self):
+        for g in (5000, 5800):
+            self.near(Run(QUIET + self.cat(g)).end["kg"][0] * 1000, g, 15)
+
 
 class Silent(SimTest):
     """yaml3 control7"""
@@ -239,6 +294,37 @@ class FalseRefill(SimTest):
         self.undone(r)
 
 
+class Provenance(SimTest):
+    """What a recording says of the scale and firmware it was made with."""
+
+    def test_visit(self):
+        r = Run(QUIET + CAT_IN + "60 4030\n", SIM_CALTARE="1000", SIM_CAL_AT="1790000000", SIM_DRIFT="-12.5")
+        rec = r.records[-1]
+        self.assertIsNotNone(rec["visit"])
+        self.assertEqual(rec["calibration"], {"coefficient": 20000, "tare": 1000, "at": 1790000000, "zero_drift": -12.5})
+
+    def test_scoop(self):
+        r = Run(QUIET + "40 3900 100\n60 3900\n")
+        self.assertEqual(r.records[-1]["box"]["kind"], "scoop")
+        self.assertEqual(r.records[-1]["calibration"]["coefficient"], 20000)
+
+    def test_unknown_is_null(self):
+        """`nan` isn't JSON: the app would refuse the whole recording"""
+        cal = Run(QUIET + CAT_IN + "60 4030\n").records[-1]["calibration"]
+        self.assertEqual((cal["at"], cal["zero_drift"]), (None, None))
+
+    def test_visit_that_corrects_the_zero(self):
+        """The bare board reads 50 g: the tare is corrected after it, the recording keeps the one it was weighed with"""
+        r = Run(QUIET + "3 2000 800\n40 50\n3 3000 800\n60 4050\n")
+        self.near(r.end["caltare"], 1000, 60)
+        self.assertEqual(r.records[0]["calibration"]["tare"], 0)
+
+    def test_calibrating_forgets_the_old_drift(self):
+        r = Run(Minor.CALIBRATE + CAT_IN + "60 4030\n", SIM_DRIFT="-12.5")
+        self.assertIn("New coefficient", r.log)
+        self.assertNotEqual(r.records[-1]["calibration"]["zero_drift"], -12.5)
+
+
 class Minor(SimTest):
     # Quick enough that one event spans it: box off, tare, 1 kg on, weigh, box back.
     CALIBRATE = (QUIET + "3 2000 800\n5 0\npress Calibrate Scale\n2 0\n5 1000\npress Calibrate Scale\n2 1000\n"
@@ -353,6 +439,36 @@ class PowerUp(SimTest):
     def test_unknown_totals_come_back_with_a_scoop(self):
         r = Run("30 4060\n40 3700 80\n60 3850\n", reset="power")
         self.assertEqual((r.end["visits"], r.end["waste"]), (0, 0))
+
+
+class Lid(SimTest):
+    """Lid taken off, box moved off the plate, and returned with the lid back on or still off."""
+
+    LID_OFF = "2 6000 300\n20 3509\n"
+
+    def after(self, away_s, back, visits, waste, litter, tare_g):
+        r = Run(QUIET + self.LID_OFF + f"{away_s} 0\n5 1500 300\n" + back)
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["open"]), (visits, waste, 0), away_s)
+        self.near(r.end["litter"], litter, 0.02)
+        self.near(r.end["tare_g"], tare_g)
+
+    def test_back_with_lid_on(self):
+        for away_s in (20, 180):  # in the same event, and after it ended
+            self.after(away_s, "60 4000\n", 3, 90, 2.0, 4000)
+
+    def test_back_with_lid_on_then_lifted(self):
+        self.after(20, "60 4000\n2 6000 300\n300 3509\n", 3, 90, 2.0, 3509)
+
+    def test_scooped_back_with_lid_on(self):
+        for away_s in (20, 180):
+            self.after(away_s, "60 3850\n", 0, 0, 2.17, 3850)
+
+    def test_back_without_lid(self):
+        for away_s in (20, 180):
+            self.after(away_s, "60 3509\n", 3, 90, 2.0, 3509)
+
+    def test_cat_after_back_with_lid_on(self):
+        self.after(180, "120 4000\n" + CAT_IN + "200 4030\n", 4, 120, 2.0, 4030)
 
 
 def build():

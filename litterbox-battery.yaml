@@ -58,6 +58,11 @@ substitutions:
   #  Minimum weight threshold to consider a clean event valid.
   min_clean_event_weight: "-20" # g
 
+  # Hands at work this long with the lid off, the lid back on and the box at
+  # least 5 g lighter: a scoop too, for one small clump.
+  # docs/TUNING-NOTES.md, "Small scoops".
+  dig_time: "20" # seconds
+
   # Duration of no vibration detected before vibration sensor is considered off.
   vibration_off_delay: "4" # seconds
 
@@ -134,7 +139,7 @@ substitutions:
 
   # Mass that sits this long without a wobble (1 s σ under
   # top_up_still_sigma) is litter, not a cat, whatever it weighs: the stillest
-  # cat on record managed 11 s. Ends a top-up early and is what a rise must do
+  # cat on record managed 16 s. Ends a top-up early and is what a rise must do
   # to count as one.
   top_up_settle_time: "30" # seconds
 
@@ -145,6 +150,12 @@ substitutions:
   # Limit setting, which you can change from Home Assistant afterwards (see
   # Still Stretch and Measure Scale Noise).
   top_up_still_sigma: "1.5" # g — this board: under 1 g it never held 30 s (16 s max); 143 s under 1.5 g
+
+  # How far the average weight may wander while a cat is in the box before
+  # the visit counts as wobbly. A healthy scale stays under this in 98 %
+  # of visits. Raise it if Base Stability reports a problem and nothing is
+  # wrong.
+  wobble_threshold: "100" # g
 
   # Root of the MQTT topics this device publishes under. Battery box: its own root
   # beside the mains box's cathealth/litterbox. The visit record (same format as the
@@ -182,10 +193,6 @@ substitutions:
   maintenance_min: "10"
   # The app's "stay awake" lasts at most this long, if nobody ends it: battery guard.
   maintenance_hold_max_min: "60"
-  # Hands at work this long with the lid off, the lid back on and the box no
-  # heavier: a scoop, however little it took out. This box's level sinks and
-  # creeps, which can hide a clump. docs/BATTERY-TUNING-NOTES.md, "Small scoops".
-  dig_time: "20" # seconds
   # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
   # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
   # (not counted in the figures).
@@ -313,6 +320,16 @@ globals:
   # Day the daily counters belong to (year * 1000 + day of year). The
   # counters survive reboots, so the reset has to as well.
   - id: daily_counters_day
+    type: int
+    initial_value: "0"
+    restore_value: True
+  # Doubt about the scale so far, and clean visits since the last wobbly one
+  # (see WobbleMeter). Kept so a reboot doesn't forget a problem.
+  - id: wobble_level
+    type: int
+    initial_value: "0"
+    restore_value: True
+  - id: wobble_clean_run
     type: int
     initial_value: "0"
     restore_value: True
@@ -478,7 +495,9 @@ esphome:
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - visit_time.h
     - scale_watch.h
+    - wobble_meter.h
     - battery_ota_logic.h
     - battery_power.h
     - battery_remote.h
@@ -543,6 +562,9 @@ esphome:
           // soon after. Wait (on the store's task) for the broker to have the
           // visit; without that it stays in the journal and goes out again,
           // and the app drops repeats by record id.
+          // Only try to send once on_connect has finished subscribing; mqtt_link
+          // is atomic and avoids the gap between is_connected() and on_connect.
+          get_visit_store().set_can_send([] { return battery::mqtt_link().id() != 0; });
           get_visit_store().setup("visits", [](const char *data, size_t len) {
             uint32_t link = battery::mqtt_link().id();
             return link != 0 && id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true) &&
@@ -625,6 +647,8 @@ mqtt:
   broker: !secret mqtt_broker
   username: !secret litterbox2_mqtt_username
   password: !secret litterbox2_mqtt_password
+  # A cancelled order must not be carried out on the next wake.
+  clean_session: true
   topic_prefix: null
   discovery: false
   discover_ip: false
@@ -798,6 +822,13 @@ sensor:
       web_server:
         sorting_group_id: group_now
         sorting_weight: 5
+  # Read once in battery_after_boot, before Wi-Fi heats the chip. Not on a timer,
+  # and not from the ULP (ESP-IDF has no ULP driver for it).
+  - platform: internal_temperature
+    id: chip_temp
+    name: "Chip Temperature"
+    entity_category: diagnostic
+    update_interval: never
 
 # Cat sensors
   - platform: template
@@ -1417,6 +1448,17 @@ sensor:
     unit_of_measurement: "g"
     accuracy_decimals: 1
     update_interval: never
+  # How far the average weight wandered during the last visit. Not published
+  # for visits too short to tell.
+  - platform: template
+    id: scale_wobble
+    name: "Scale Wobble"
+    icon: "mdi:scale-unbalanced"
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "g"
+    accuracy_decimals: 0
+    update_interval: never
   - platform: wifi_signal
     id: wifi_signal_db
     name: "WiFi Signal"
@@ -1909,6 +1951,15 @@ binary_sensor:
       - delayed_on:
           seconds: 2
 
+  # Recent visits wobbled in a way a cat can't cause: something under the
+  # board, an uneven floor, a bad cell. Only a warning, nothing else reads it.
+  # Experimental.
+  - platform: template
+    device_class: problem
+    name: "Base Stability"
+    id: base_stability
+    lambda: !lambda 'return id(wobble_level) >= WobbleMeter::FULL;'
+
 button:
   # Battery box
   - platform: template
@@ -2109,7 +2160,7 @@ interval:
             return;
           }
           float coef = id(calibration_coefficient);
-          bool calibrated = coef != 1.0f && coef != 0.0f && std::isfinite(coef);
+          const bool calibrated = battery::calibrated(coef);
           float tared = id(weight_value).state;
           // At rest: no event (or held one), no activity, the box tracker up
           // to date. A cat lying still keeps the event open and the weight up,
@@ -2128,8 +2179,7 @@ interval:
           // A first state is no on_press either: the timeout would close the
           // event under a cat that keeps moving. on_release starts it again.
           if (id(vibration_detected).state && id(event_timeout).is_running()) id(event_timeout).stop();
-          float wake_g = id(wake_threshold).state;
-          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          const float wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
           if (calibrated && battery::event_missing(mode, answers, id(activity_detected).state, judged, tared * 1000.0f, wake_g)) {
             ESP_LOGI("battery", "%+.0f g on the scale since the start: starting a visit", tared * 1000.0f);
             judged = true;
@@ -2343,6 +2393,9 @@ script:
           condition:
             lambda: 'return battery::boot().mode != battery::Mode::WARMUP_TRACE;'
           then:
+            # Read once per wake before Wi-Fi heats the chip; long maintenance
+            # or debug wakes keep this cool boot reading on purpose.
+            - component.update: chip_temp
             - wifi.enable:
       - delay: 1s
       - script.execute: read_battery
@@ -2394,8 +2447,7 @@ script:
                 // reading on, so nothing has seen a change. The tare, kept in
                 // flash, is what the empty box reads.
                 float off_g = id(weight_value).state * 1000.0f;
-                float wake_g = id(wake_threshold).state;
-                if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+                const float wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
                 bool missed = !id(event_open) && fabsf(off_g) >= wake_g;
                 battery::boot().mode = missed || id(event_open) ? battery::Mode::VISIT : battery::Mode::HEARTBEAT;
                 id(wake_mode).publish_state(battery::mode_str(battery::boot().mode));
@@ -2437,6 +2489,7 @@ script:
           c.set_result = battery::order_result_str(id(set_order_result));
           c.clean_id = battery::order_id_str(id(clean_order_id), clean_id);
           c.clean_result = battery::order_result_str(id(clean_order_result));
+          c.chip_temp_c = id(chip_temp).state;
           char json[battery::STATS_LEN];
           battery::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
                            id(battery_rate).state, id(wifi_signal_db).state, c);
@@ -2613,6 +2666,7 @@ script:
                 // From here on no upload can start; one that just did has the lock.
                 static ota::UpdateLock lock;
                 if (up != battery::StayUp::NO || !lock.try_acquire()) {
+                  battery::state().trace_after_ms = 0;  // or the next sleep would be the warm-up trace's
                   ESP_LOGI("battery", "Staying awake after all: %s", up == battery::StayUp::VISIT   ? "a visit began"
                                                                   : up == battery::StayUp::MOVED ? "the scale moved"
                                                                                               : "an upload began");
@@ -2624,8 +2678,7 @@ script:
                 set.cal_coef = id(calibration_coefficient);
                 set.interval_ms = static_cast<uint32_t>(id(check_interval).state * 1000.0f);
                 if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
-                set.wake_g = id(wake_threshold).state;
-                if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
+                set.wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
                 set.heartbeat_s = battery::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
                 float every = id(bench_log_every_n).state;
                 set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
@@ -2644,6 +2697,7 @@ script:
           else:
             # Not every time: the sleep check asks again every second.
             - lambda: |-
+                battery::state().trace_after_ms = 0;
                 static uint32_t said_ms = 0;
                 if (said_ms != 0 && millis() - said_ms < 60000) return;
                 said_ms = millis() | 1;
@@ -2825,7 +2879,7 @@ script:
           id(daily_counters_day) = today;
 
   # Push the box thresholds into the tracker. Runs at boot and whenever the
-  # Empty Box Weight setting changes.
+  # Empty Box Weight, Lid Weight or Still Limit setting changes.
   - id: configure_box_monitor
     then:
       - lambda: !lambda |-
@@ -2913,11 +2967,10 @@ script:
           // A cat was already scored in the event this one continues.
           bool continued = id(suppress_visit);
 
-          // What the analysis is about to run under. Taken now because
-          // finalize updates the cat weights, and the record must carry the
-          // values the verdict was made with.
+          // What the analysis runs under. The cat weights are the ones the
+          // visit started with: set_cat_weight may have changed them since.
           static BlobConfig blob_cfg;
-          for (int i = 0; i < 5; i++) blob_cfg.cat_weights_kg[i] = id(cat_weights)[i];
+          for (int i = 0; i < 5; i++) blob_cfg.cat_weights_kg[i] = get_analyzer().known_weight_g(i) / 1000.0f;
           blob_cfg.sd_threshold_g = id(elimination_std_dev_threshold).state;
           blob_cfg.tare_kg = id(tare_value);
           blob_cfg.auto_tare_kg = id(auto_tare_value);
@@ -2926,10 +2979,17 @@ script:
           blob_cfg.activity_off_s = ${activity_off_delay};
           blob_cfg.event_timeout_s = ${event_timeout};
           blob_cfg.box = get_box_monitor().config();
+          // Before the zero correction below: what this visit was weighed with.
+          blob_cfg.calibration.coefficient = id(calibration_coefficient);
+          blob_cfg.calibration.tare = id(calibration_tare);
+          blob_cfg.calibration.at = id(calibration_timestamp);
+          blob_cfg.calibration.zero_drift_g = id(saved_zero_drift);
+          blob_cfg.calibration.trims = id(hx711_analog_value).trims();
+          blob_cfg.calibration.trim_count = quadhx::CH;
 
           // Refuse rather than guess: a visit whose early samples are gone
           // (no journal, and longer than the RAM ring) gets no verdict.
-          // Waste, taring and the visit count below still run.
+          // Without one no cat is known either: only the taring below still runs.
           bool complete = get_weight_buf().complete();
           if (long_enough && !complete) {
             ESP_LOGE("SA", "Visit not analysed: %d samples, only the last %d still readable",
@@ -2959,8 +3019,7 @@ script:
           // What happened to the box, judged on the absolute level. A
           // continued event is a cat leaving, never a scoop.
           // Battery box: nor is a bump that woke it and was over by the first reading.
-          float wake_g = id(wake_threshold).state;
-          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          const float wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
           const int box_duration = battery::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
           id(lid_off_level) = box.lid_off ? box.level_g : NAN;
@@ -3057,12 +3116,32 @@ script:
               }
             }
 
+            // Judged against the weights the visit started with. A
+            // continued event is only a cat leaving, too little to go by.
+            VisitWobble wobble = score_wobble(get_weight_buf());
+            if (!continued && !std::isnan(wobble.wobble_g)) {
+              const float *known_kg = blob_cfg.cat_weights_kg;
+              float heaviest_g = *std::max_element(known_kg, known_kg + 5) * 1000.0f;
+              bool surely_in = wobble_cat_surely_in(result, wobble.load_g, heaviest_g);
+              WobbleMeter meter = {id(wobble_level), id(wobble_clean_run)};
+              meter.add(wobble.wobble_g > ${wobble_threshold}, surely_in);
+              id(wobble_level) = meter.level;
+              id(wobble_clean_run) = meter.clean_run;
+              id(scale_wobble).publish_state(wobble.wobble_g);
+              ESP_LOGI("WOBBLE", "%.0f g at %.0f g%s, doubt %d/%d", wobble.wobble_g, wobble.load_g,
+                       surely_in ? "" : " (maybe half in)", meter.level, WobbleMeter::FULL);
+            }
+
             if (cat_event && !low_end) {
               int ci = result.detected_cat;
               // The in-box average, not the steadiest stretch (a squat reads
               // heavy). Rejected (weight held off mid-visit): keep the old one.
               if (result.weight_method != WeightMethod::REJECTED && result.cat_weight_avg > 0.0f) {
-                id(cat_weights)[ci] = result.cat_weight_avg / 1000.0f;
+                if (sa_plausible_weight(id(cat_weights)[ci] * 1000.0f, result.cat_weight_avg)) {
+                  id(cat_weights)[ci] = result.cat_weight_avg / 1000.0f;
+                } else {
+                  ESP_LOGW("CAT", "Cat %d read %.0f g: too far off, old weight kept", ci + 1, result.cat_weight_avg);
+                }
               }
               if (!continued) {
                 id(cat_daily_visits)[ci]++;
@@ -3213,7 +3292,8 @@ script:
           if (box.absent) {
             // Whatever comes back gets judged against the level before the
             // lift, so a scoop split across two events keeps its delta.
-            id(tare_value) -= zero_kg;
+            // Follow the lid too, or the next event's ev_base() counts it twice.
+            id(tare_value) += box.lid_delta_g / 1000.0f - zero_kg;
             id(suppress_visit) = false;
             ESP_LOGI("BOX", "Box away, tare held");
           } else if (silent) {
@@ -3270,6 +3350,7 @@ script:
           blob_end.box = &box;
           blob_end.project = ESPHOME_PROJECT_NAME;
           blob_end.version = ESPHOME_PROJECT_VERSION;
+          blob_end.build = battery::running_build();
           VisitStore &store = get_visit_store();
           WeightBuffer &buf = get_weight_buf();
           uint8_t frame_header[8];
@@ -3422,6 +3503,8 @@ script:
                 id(low_hold_ms) = 0;
                 id(refill_ms) = 0;
                 get_box_monitor().recalibrated(id(tare_value) * 1000.0f);
+                id(saved_zero_drift) = NAN;
+                id(zero_drift).update();
 
                 id(calibration_tare) = id(calibration_tare_temp);
                 id(calibration_coefficient) = new_coefficient;
@@ -3516,6 +3599,8 @@ cal_page:
         id(low_hold_ms) = 0;
         id(refill_ms) = 0;
         get_box_monitor().recalibrated((id(tare_value) + id(auto_tare_value)) * 1000.0f);
+        id(saved_zero_drift) = NAN;
+        id(zero_drift).update();
         auto now = id(sntp_time).now();
         id(calibration_timestamp) = now.is_valid() ? now.timestamp : 0;
         id(calibration_last_performed).update();

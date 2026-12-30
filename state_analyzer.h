@@ -388,6 +388,9 @@ class WeightBuffer {
 
 class StateAnalyzer {
  public:
+  /** How far from a cat's known weight a reading may be and still be that cat, as a share of it. */
+  static constexpr float KNOWN_TOL = 0.1f;
+
   // Local: judge one cat by how long it holds still instead of by wobble. A still
   // stretch counts from min_still_s if it left >= 10 g, else from min_still_low_s;
   // the longest one decides (<= pee_max_s pee, longer poop); nothing left behind
@@ -640,6 +643,8 @@ class StateAnalyzer {
   }
 
   AnalyzerState current_state() const { return state_; }
+  /** A known cat has been on in this event. */
+  bool cat_seen() const { return cat_seen_; }
 
   /**
    * Level the visit was measured from, relative to the event's tare: the
@@ -649,6 +654,9 @@ class StateAnalyzer {
    */
   float pre_entry_g() const { return pre_entry_g_; }
 
+  /** The weight the visit is judged by for a cat (g), as init() was given it; 0 when it had none. */
+  float known_weight_g(int cat) const { return slot_g_[cat]; }
+
  private:
   static constexpr int HZ = 10;
   /** sqrt(250) — TS compares sqrt(sample var) to this (not variance to 250). */
@@ -656,9 +664,6 @@ class StateAnalyzer {
   // Local: 3 s (upstream 1.5 s), for a cat that jolts in the middle of a poop.
   // docs/TUNING-NOTES.md, "Merging still stretches".
   static constexpr float STABLE_MERGE_GAP = 3.0f * HZ;
-  // A merged period that moves this much is not a cat holding still (real
-  // eliminating periods measure < 10 g). Needed because of the 3 s gap above.
-  static constexpr float ELIM_MAX_STD_DEV = 20.0f;
   static constexpr float ENTRY_DELTA_MIN = 1200.0f;
   static constexpr float ENTRY_DELTA_FRAC = 0.22f;
   static constexpr float PRESENCE_FRAC = 0.28f;
@@ -666,7 +671,6 @@ class StateAnalyzer {
   static constexpr int REENTRY_WIN = 15 * HZ;
   /** At 10 Hz, 36000 samples = 1 h — matches SA_MAX_SAMPLES. */
   static constexpr int MAX_SESSION = 60 * 60 * HZ;
-  static constexpr float KNOWN_TOL = 0.1f;
   static constexpr int WINDOW = 10;
   // set_duration_rule; off by default.
   int rule_cat_ = -1;
@@ -683,7 +687,8 @@ class StateAnalyzer {
   static constexpr float PRE_STILL_G = 2.0f;
   static constexpr int PRE_HOLD = 3 * HZ;
   static constexpr float PRE_MAX_G = 600.0f;
-  /** Further off than that it is fresh litter, once still for longer than any cat (11 s at most). */
+  /** Further off than that it is fresh litter, once still this long. Cats have managed 17 s, but once
+   *  recognised they are out of it. docs/TUNING-NOTES.md, "How still a cat gets". */
   static constexpr int PRE_LITTER_HOLD = 12 * HZ;
 
   AnalyzerState state_ = AnalyzerState::EMPTY;
@@ -896,8 +901,7 @@ class StateAnalyzer {
     StatePeriod *elim = period_scratch_;
     int ec = 0;
     for (int i = 0; i < count; i++) {
-      if (p[i].state == AnalyzerState::ELIMINATING && p[i].std_dev >= 0.0f &&
-          p[i].std_dev < ELIM_MAX_STD_DEV)
+      if (p[i].state == AnalyzerState::ELIMINATING && p[i].std_dev >= 0.0f)
         elim[ec++] = p[i];
     }
 
@@ -1109,7 +1113,6 @@ class BoxMonitor {
     saw_off_ = false;
     began_absent_ = absent_;
     deep_clean_ = false;
-    empty_pl_ = -1;
     zero_valid_ = false;
     zero_error_g_ = 0.0f;
     box_measured_g_ = 0.0f;
@@ -1152,6 +1155,15 @@ class BoxMonitor {
     last_level_g_ = box_level_g_ = NAN;
     lid_ref_g_ = lid_off_ ? NAN : base_g;
     ref_stale_ = true;
+  }
+
+  /**
+   * Between events, from someone who knows: the box stands at `level_g` with its lid on. The
+   * lid can go back on while the box is off the board, and then the tracker doesn't see it.
+   */
+  void lid_is_on(float level_g) {
+    lid_off_ = pl_lid_off_ = ev_lid_off_ = lid_on_pending_ = lid_off_filled_ = false;
+    lid_ref_g_ = level_g;
   }
 
   /**
@@ -1303,7 +1315,6 @@ class BoxMonitor {
         last_level_g_ = box_level_g_ = static_cast<float>(pl_mean_);
         ref_stale_ = false;
         box_measured_g_ = with_lid(static_cast<float>(pl_mean_), no_lid);
-        empty_pl_ = pl_count_;  // the open plateau closes into this slot
         absent_ = false;
       }
     } else {
@@ -1352,9 +1363,9 @@ class BoxMonitor {
 
   /**
    * Classify the event. Call once, at event end, before taring.
-   * `cat_event`: the analyzer saw a known cat during this event. Only scoops
-   * defer to it; a rise that went inert is litter whatever the analyzer
-   * matched it to, and the caller drops the visit.
+   * `cat_event`: the analyzer saw a known cat during this event. Scoops defer
+   * to it, and so does a box lifted and put back; a rise that went inert is
+   * litter whatever the analyzer matched it to, and the caller drops the visit.
    */
   const BoxEvent &finalize(int duration_s, bool cat_event) {
     bool ended_stable = pl_n_ >= MIN_PLATEAU;
@@ -1420,12 +1431,12 @@ class BoxMonitor {
     }
     // The whole monitor went up and came back down: a few grams of settling
     // is not a scoop, the box was never opened.
-    if (saw_lifted_ && std::abs(delta) < cfg_.return_tol_g) {
+    if (!cat_event && saw_lifted_ && std::abs(delta) < cfg_.return_tol_g) {
       r.kind = BoxEventKind::LIFTED;
       return r;
     }
     // The box went off and came back with nothing taken out or put in.
-    if ((saw_off_ || began_absent_) && delta > -cfg_.scoop_min_g &&
+    if (!cat_event && (saw_off_ || began_absent_) && delta > -cfg_.scoop_min_g &&
         delta < cfg_.return_tol_g) {
       r.kind = BoxEventKind::LIFTED;
       return r;
@@ -1454,7 +1465,7 @@ class BoxMonitor {
     // the lid off is a scoop too, if the box ends at least DIG_MIN_G lighter.
     // A lid only found on after all must have been pressed on: a scale that
     // sags by a lid's weight and creeps back never reads above the box.
-    // docs/BATTERY-TUNING-NOTES.md, "Small scoops".
+    // docs/TUNING-NOTES.md, "Small scoops".
     const bool lid_put_back = lid_opened_ && !ev_lid_off_ && !lid_off_ &&
                               (!lid_healed_ || lid_off_max_ >= base + LID_PRESS_G);
     if (!cat_event && cfg_.dig_s > 0 && dig_n_ >= cfg_.dig_s * HZ && lid_put_back && !hold_broken_ &&
@@ -1503,7 +1514,7 @@ class BoxMonitor {
    * isn't lid-sized still needs the box dead still. docs/TUNING-NOTES.md, "Lid".
    */
   static constexpr float LID_PRESS_G = 1000.0f;
-  /** Digging that leaves the box less lighter than this took nothing out (the two missed scoops: 8 and 9 g). */
+  /** Digging that leaves the box less lighter than this took nothing out (the missed scoops: 8, 9 and 15 g). */
   static constexpr float DIG_MIN_G = 5.0f;
   /** A lid going on that also had a scoop come out still adds at least this. */
   static constexpr float LID_ON_MIN_G = 200.0f;
@@ -1556,7 +1567,6 @@ class BoxMonitor {
   bool saw_off_ = false;
   bool began_absent_ = false;
   bool deep_clean_ = false;
-  int empty_pl_ = -1;
   float box_measured_g_ = 0.0f;
   float zero_error_g_ = 0.0f;
   bool zero_valid_ = false;
@@ -1621,7 +1631,13 @@ class BoxMonitor {
     pl_lid_off_ = lid_off_;
     int trans_len = pl_start_ - last_level_end_n_;
     if (ref_stale_ && !below_box(g)) {
-      // Back from being away: start over from here, lid as it was.
+      // Back from being away: start over from here, lid as it was — unless the lid
+      // was marked off and the box returned near its lid-on level with nothing added.
+      if (cfg_.lid_g > 0.0f && lid_off_ && !lid_off_filled_ && !std::isnan(lid_ref_g_) &&
+          g >= lid_ref_g_ - (cfg_.lid_g - cfg_.lid_tol_g) && g <= lid_ref_g_ + cfg_.top_up_min_g) {
+        lid_off_ = pl_lid_off_ = lid_on_pending_ = false;
+        lid_healed_ = true;
+      }
       ref_stale_ = false;
       lid_ref_g_ = with_lid(g, lid_off_);
       last_level_g_ = box_level_g_ = g;
@@ -1777,6 +1793,14 @@ inline const char *analyzer_state_str(AnalyzerState s) {
     case AnalyzerState::GAP:         return "gap";
   }
   return "unknown";
+}
+
+/**
+ * Whether a visit's weight can be the new weight its cat is known by. Further off, part of
+ * the cat was outside; stored, that would be too far off for the next visit to match (10 %).
+ */
+inline bool sa_plausible_weight(float known_g, float visit_g) {
+  return std::abs(visit_g - known_g) <= 0.08f * known_g;
 }
 
 inline const char *weight_method_str(WeightMethod m) {

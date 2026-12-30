@@ -79,12 +79,16 @@ once('''    initial_value: "{0.0, NAN, NAN, NAN, NAN}"
 once('''  name: litterbox
   friendly_name: Litterbox
   comment: Smart Litterbox
+  # Actions that answer their caller.
+  min_version: 2025.12.0
   includes:
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - visit_time.h
     - mqtt_confirm.h
     - scale_watch.h
+    - wobble_meter.h
 ''', '''  name: litterbox-2
   friendly_name: Battery Litter Box
   comment: "Status: /status. Calibration: /calibrate. Every setting: this page."
@@ -92,7 +96,9 @@ once('''  name: litterbox
     - state_analyzer.h
     - visit_blob.h
     - visit_store.h
+    - visit_time.h
     - scale_watch.h
+    - wobble_meter.h
     - battery_ota_logic.h
     - battery_power.h
     - battery_remote.h
@@ -121,6 +127,8 @@ once('''  username: !secret mqtt_username
   password: !secret mqtt_password
 ''', '''  username: !secret litterbox2_mqtt_username
   password: !secret litterbox2_mqtt_password
+  # A cancelled order must not be carried out on the next wake.
+  clean_session: true
 ''')
 once('''  on_connect:
     - lambda: 'get_visit_store().kick();'
@@ -221,8 +229,7 @@ once("id(refill_ms) = millis() | 1;", "id(refill_ms) = battery::now_ms() | 1;")
 # --- a bump that woke it and left the box some grams lower is no scoop
 once('''          BoxEvent box = get_box_monitor().finalize(duration, cat_event || continued);
 ''', '''          // Battery box: nor is a bump that woke it and was over by the first reading.
-          float wake_g = id(wake_threshold).state;
-          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          const float wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
           const int box_duration = battery::missed_event().box_duration(duration, end_tared_kg * 1000.0f, wake_g);
           BoxEvent box = get_box_monitor().finalize(box_duration, cat_event || continued);
           id(lid_off_level) = box.lid_off ? box.level_g : NAN;
@@ -256,12 +263,6 @@ once('''              id(refill_was)[3] = id(refill_was)[4] = NAN;
 ''', '''              id(refill_was)[3] = id(refill_was)[4] = NAN;
               id(litter_weight).publish_state(level_kg - box_kg - (box.scooped || std::isnan(id(waste_weight).state)
                                                                        ? 0.0f : id(waste_weight).state / 1000.0f));
-''')
-
-# --- its level drifts more than the mains box's: a scoop also counts by the digging
-once('''          cfg.scoop_min_s = ${min_clean_event_duration};
-''', '''          cfg.scoop_min_s = ${min_clean_event_duration};
-          cfg.dig_s = ${dig_time};
 ''')
 
 # --- a wake from deep sleep is not a power cut
@@ -327,6 +328,17 @@ for group, names in GROUPS.items():
 for name in ("Calibrate Scale", "Calibration Known Weight"):
     once(f'    name: "{name}"\n', f'    name: "{name}"\n    disabled_by_default: true\n')
 
+
+# --- the recording says which cell trims and which firmware it was made with
+once('''          blob_cfg.calibration.zero_drift_g = id(saved_zero_drift);
+''', '''          blob_cfg.calibration.zero_drift_g = id(saved_zero_drift);
+          blob_cfg.calibration.trims = id(hx711_analog_value).trims();
+          blob_cfg.calibration.trim_count = quadhx::CH;
+''')
+once('''          blob_end.version = ESPHOME_PROJECT_VERSION;
+''', '''          blob_end.version = ESPHOME_PROJECT_VERSION;
+          blob_end.build = battery::running_build();
+''')
 
 (root / "litterbox-battery.yaml").write_text(s)
 print("wrote", root / "litterbox-battery.yaml", len(s.splitlines()), "lines")

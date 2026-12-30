@@ -93,9 +93,13 @@ YAML to match your wiring.
 
 ## Firmware Setup
 
+Needs ESPHome 2025.12 or newer.
+
 1. Clone this repo (or copy [`litterbox-monitor.yaml`](litterbox-monitor.yaml),
-   [`state_analyzer.h`](state_analyzer.h), [`visit_blob.h`](visit_blob.h) and
-   [`visit_store.h`](visit_store.h) into the same directory — all four are
+   [`state_analyzer.h`](state_analyzer.h), [`visit_blob.h`](visit_blob.h),
+   [`visit_store.h`](visit_store.h), [`mqtt_confirm.h`](mqtt_confirm.h),
+   [`scale_watch.h`](scale_watch.h), [`wobble_meter.h`](wobble_meter.h) and
+   [`partitions.csv`](partitions.csv) into the same directory — all are
    required).
 
 2. Create a `secrets.yaml` next to them defining:
@@ -254,6 +258,13 @@ That's it — the monitor is ready to use.
   the last `Measure Scale Noise` run: the typical 1 s spread, the Still Limit
   the untouched box needs to hold still for `top_up_settle_time`, and the
   run's progress or outcome.
+- **Base Stability** *(experimental)*: Reports a problem when recent visits
+  wobbled in a way a cat can't cause, such as with debris under the board or a
+  foot not sitting flat. It is only a warning: visits are still recorded as
+  usual.
+  [How it works ->](docs/BOX_TRACKING.md#base-stability)
+- **Scale Wobble:** Diagnostic; how far the average weight wandered during the
+  last visit, in grams. Under 100 is normal.
 - **Raw/Unfiltered/Tared Weight:** Diagnostic weight readings.
 - **Analog sensor value:** Diagnostic (disabled by default); the raw HX711
   count before calibration is applied.
@@ -292,8 +303,14 @@ That's it — the monitor is ready to use.
 ### Actions (Services)
 
 - `set_cat_weight`: Set a cat's weight manually via Home Assistant or API.
-  - Parameters: `cat` (int, 1-5), `weight` (float, kg, 0-20; 0 clears the slot)
+  - Parameters: `cat` (int, 1-5), `weight` (float, kg, 1-20; 0 clears the slot)
   - Example: To set Cat 1's weight to 5.2kg, call `set_cat_weight` with `cat=1`, `weight=5.2`.
+  - Answers with an error when the cat or the weight is out of range.
+- `get_cats`: List the cats you named, with the number `set_cat_weight` takes
+  for each and its stored weight.
+  - Returns: `{"match_tolerance": 0.1, "cats": [{"id": 1, "name": "Cat 1", "weight": 5.2}]}`,
+    weight in kg, 0 when none is stored. A reading within `match_tolerance` of a
+    weight, as a share of it, counts as that cat.
 
 ### Synchronize Multiple Litterboxes
 
@@ -311,7 +328,7 @@ Home Assistant automation: when a cat's weight updates on one box, call
 - [ ] Distinguish cats of similar weight.
 - [x] Automatic deep clean detection.
 - [x] Litter top-up detection.
-- [ ] Error state detection (debris stuck underneath, box misaligned)
+- [x] Error state detection (debris stuck underneath, box misaligned), experimental
 
 ## Acknowledgements
 
@@ -326,3 +343,7 @@ Home Assistant automation: when a cat's weight updates on one box, call
 ## Contributing
 
 Feel free to open an issue or pull request.
+
+## License
+
+[MIT](LICENSE). Use it, change it, build it into your own product.

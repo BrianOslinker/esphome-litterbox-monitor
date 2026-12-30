@@ -39,6 +39,9 @@ static_assert(int(OUT_IDLE) == BATTERY_ULP_IDLE && int(OUT_WAKE) == BATTERY_ULP_
 
 /** Failures without agreement in between, after which the main CPU makes the checks. */
 static const uint8_t GIVE_UP_AFTER = 3;
+/** A loose wire can make it look wrong, so it is tried again: after 1 day, then 2, 4, 8 and every 16. */
+static const uint64_t RETRY_US = 24ULL * 3600 * 1000000;
+static const uint8_t RETRY_DOUBLINGS = 4;
 /** On probation the main CPU has to show now and then that it still wakes. */
 static const uint32_t PROBATION_SLEEP_MS = 600000;
 
@@ -162,6 +165,11 @@ inline void stop() {
 inline void sleep() {
   Boot &b = boot();
   State &s = state();
+  if (s.ulp.failed >= GIVE_UP_AFTER && s.ulp.retry_us != 0 && esp_clk_rtc_time() >= s.ulp.retry_us) {
+    s.ulp.failed = GIVE_UP_AFTER - 1;  // on trial: wrong once more and it is off again
+    s.ulp.retry_us = 0;
+    if (s.ulp.retries < UINT8_MAX) s.ulp.retries++;
+  }
   if (s.ulp.failed >= GIVE_UP_AFTER || !fits(s.set)) return;
   stop();
   if (b.cause == ESP_SLEEP_WAKEUP_COCPU_TRAP_TRIG) {
@@ -292,7 +300,7 @@ inline Woke collect(uint64_t tick_now) {
   return woke;
 }
 
-/** The main CPU's own reading agreed with the ULP's, or not. Once given up, it stays so. */
+/** The main CPU's own reading agreed with the ULP's, or not. Once given up, it stays so until the retry. */
 inline void judge(bool agreed) {
   State &s = state();
   if (s.ulp.failed >= GIVE_UP_AFTER) return;
@@ -301,6 +309,10 @@ inline void judge(bool agreed) {
   } else {
     s.ulp.failed++;
     s.ulp.wrong++;
+    if (s.ulp.failed >= GIVE_UP_AFTER) {
+      const uint8_t n = s.ulp.retries < RETRY_DOUBLINGS ? s.ulp.retries : RETRY_DOUBLINGS;
+      s.ulp.retry_us = esp_clk_rtc_time() + (RETRY_US << n);
+    }
   }
 }
 

@@ -93,7 +93,7 @@ static void test_stats_json() {
   assert(m.at("slot") == "2031616" && m.at("fw") == "\"7be20312\"");
   assert(m.at("ota_send") == "null" && m.at("ota_result") == "null" && m.at("ota_reason") == "null");
   // The battery: the gauge's steps are 0.004 % and 0.2 %/h, below zero is draining.
-  for (const char *key : {"battery_v", "battery_pct", "battery_rate"}) assert(m.at(key) == "null");
+  for (const char *key : {"battery_v", "battery_pct", "battery_rate", "chip_temp_c"}) assert(m.at(key) == "null");
   battery::stats_json(js, sizeof js, 4.0587f, 83.7891f, -0.208f, -60, c);
   m = parse_flat_json(js);
   assert(m.at("battery_v") == "4.059" && m.at("battery_pct") == "83.79" && m.at("battery_rate") == "-0.2");
@@ -123,9 +123,11 @@ static void test_stats_json() {
     assert(n.at("clean_id") == "null" && n.at("clean_result") == "null");
     assert(n.at("box_g") == "null" && n.at("lid_g") == "null");
     x.box_g = 1690, x.lid_g = 0, x.scale_kg = 4.578f;
+    x.chip_temp_c = 23.44f;
     battery::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
     n = parse_flat_json(js);
     assert(n.at("box_g") == "1690" && n.at("lid_g") == "0" && n.at("scale_kg") == "4.578");
+    assert(n.at("chip_temp_c") == "23.4");
     // A full weight nobody has set is 0, which is not a box that holds nothing.
     x.litter_full_kg = 0;
     battery::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
@@ -177,11 +179,13 @@ static void test_stats_json() {
   c.scale_kg = -FLT_MAX;
   c.set_id = c.clean_id = "ffffffff";
   c.set_result = c.clean_result = "applied";
+  c.chip_temp_c = -FLT_MAX;
   battery::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
   m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
-  assert(m.count("rssi") && m.count("battery_pct") && m.size() == 55);
+  assert(m.count("rssi") && m.count("battery_pct") && m.count("chip_temp_c") && m.size() == 56);
+  assert(strlen(js) < sizeof js - 1);
   printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
   // A buffer too small cuts fields, but never writes past its end.
   char small[64 + 16];
@@ -1407,6 +1411,11 @@ static void test_sinking_step_keeps_offset() {
   printf("sinking keeps the offset ok\n");
 }
 
+static void test_wake_threshold() {
+  assert(battery::wake_threshold(30, 100) == 30 && battery::wake_threshold(250, 100) == 250);
+  assert(battery::wake_threshold(29.9f, 100) == 100 && battery::wake_threshold(NAN, 100) == 100);
+  printf("wake threshold ok\n");
+}
 int main() {
   using battery::Mode;
   // BATTERY_TEST=<name>: only that one, of those that need nothing from the rest.
@@ -1527,5 +1536,6 @@ int main() {
   test_first_check_off();
   test_mended_cell();
   test_plausible_coef();
+  test_wake_threshold();
   printf("ALL OK\n");
 }

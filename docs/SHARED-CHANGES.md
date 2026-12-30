@@ -4,8 +4,8 @@ Two versions, for you to read or take from:
 
 | Branch | What it is | State |
 | --- | --- | --- |
-| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box since 29 December 2026, with your `main` up to `ea34d52` merged in |
-| [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. **It has not passed its bench test** |
+| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box since 30 December 2026 (my build `5608088`), with your `main` up to `ea34d52` merged in |
+| [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment, on my battery box since 30 December 2026 (my build `c84ccc1`). **It has not passed its bench test** |
 
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
 and, on `share/battery`, `litterbox-battery.yaml`: cats, pins, time zone. Leave those out.
@@ -57,8 +57,8 @@ counts from 5 g lighter instead of 20 g. It still misses a scoop when the level 
 
 ### New on 29 December 2026
 
-These are on `share/mains` only, as one commit on top of your `ea34d52`. The host tests, the simulated box and a test against a real
-Mosquitto with a pretend box pass. On my own box they had run for less than a day when I wrote this, so the visits and orders below are untested there.
+These came in as one commit on `share/mains`, on top of your `ea34d52`. The host tests, the simulated box and a test against a real
+Mosquitto with a pretend box pass. Since then my mains box has recorded a few real visits this way, and carried out one change of settings.
 
 | Where | What it does |
 | --- | --- |
@@ -69,6 +69,23 @@ Mosquitto with a pretend box pass. On my own box they had run for less than a da
 | `state_analyzer.h` | A weight more than 8 % off a cat's own isn't stored: a cat half out of the box was stored too light, and its next visit matched no cat |
 | `state_analyzer.h` | A cat that gets in right after the box was put back is counted. It was filed as the box being lifted |
 | `scale_watch.h` | A blocked main loop is no longer taken for a silent scale |
+
+### New on 30 December 2026
+
+On the boxes for hours, not weeks. The host tests and the simulated box pass.
+
+| Where | What it does | State |
+| --- | --- | --- |
+| `components/scale_source` | Averages a few seconds of raw counts and gives their noise. One HX711 so far, with room for four cells | `share/mains`. Only tested on a computer |
+| `components/setup_page`, `box_setup.h` | A guided calibration at `/setup`, a corner check, and the first box, lid and cat weights. Visits wait while it is open | `share/mains`. The page opens on my box, but I haven't calibrated a real scale with it yet |
+| `visit_store.h` | A visit that can't be sent no longer holds back the later ones | Both. Not seen on a box yet |
+| `visit_blob.h` | Each visit says how the scale was calibrated and which build ran | Both. Seen in one real visit on the mains box |
+| `box_messages.h` | More readings: `measured_box_g`, `litter_added_g`, `tared_g`, `chip_temp_c` | `share/mains`, running. The battery box sends only `chip_temp_c` of these |
+| `litterbox-monitor.yaml` | Empty Box Weight and Full Litter Weight no longer change by themselves, unless two new switches are on | `share/mains`, running |
+| The lid | A lid put back while the box is away no longer stays marked as off. On the battery box, lifting the box off with its lid off no longer counts as a scoop | Both. Not seen on a box yet |
+| `visit_time.h`, `wobble_meter.h`, `state_analyzer.h` | The battery version now has the held visits, your warning for an unsteady scale and the fixes of 29 December | `share/battery`. New, hardly tested on the box |
+
+I plan to move all this onto your `modularity` branch: [notes and questions](https://github.com/BrianOslinker/esphome-litterbox-monitor/blob/notes/modularity/docs/MODULARITY-NOTES.md).
 
 Why the numbers are what they are, with the measurements behind them: [TUNING-NOTES.md](TUNING-NOTES.md).
 
@@ -95,13 +112,13 @@ The measurements behind its numbers: [BATTERY-TUNING-NOTES.md](https://github.co
 
 Known problems:
 
-- The level sinks by 20 to 40 g while it sleeps, and I don't know why yet. Since 26 December 2026 it no longer learns that as the cells' cold
+- The level sinks after a cat has been in, and lately also with nobody there. I don't know why yet. Since 26 December 2026 it no longer learns that as the cells' cold
   offset, which had made the starting level after a visit up to 30 g too high. Once that was recorded as a scoop with nobody there, so
-  don't trust its waste weights or its scoops.
+  don't trust its waste weights or its scoops: they read too heavy.
 - Undoing a bad update has never been tried on the real box.
 - Settings from the app are installed on it since 25 December 2026, but none has been sent to it yet.
 - It does nothing special when the battery runs low.
-- Battery life isn't measured yet.
+- Battery life isn't measured yet. A drain test is running.
 
 ## The app
 

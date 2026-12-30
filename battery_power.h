@@ -107,7 +107,7 @@ struct Stats {
 };
 
 static const int RING = 32;
-static const uint32_t MAGIC = 0xB0C52008 + (BATTERY_ULP ? 0x02000000 : 0);  // bump when State changes
+static const uint32_t MAGIC = 0xB0C52009 + (BATTERY_ULP ? 0x02000000 : 0);  // bump when State changes
 
 struct Settings {
   float cal_tare;        // counts at 0 kg (calibration_tare)
@@ -130,6 +130,8 @@ struct UlpState {
   uint32_t wrong;        // the main CPU's own reading didn't agree with the ULP's
   uint8_t failed;        // any of these since they last agreed; GIVE_UP_AFTER at once if not heard
   bool armed;            // it was started for this sleep
+  uint8_t retries;       // times it was tried again after misreading
+  uint64_t retry_us;     // esp_clk_rtc_time() from when it may be; 0 = never
 };
 #endif
 
@@ -199,6 +201,9 @@ inline Boot &boot() {
 }
 
 inline bool calibrated(const Settings &s) { return calibrated(s.cal_coef); }
+
+/** The Wake Threshold setting, or `fallback_g` when it is unset (NAN) or too small to use. */
+inline float wake_threshold(float set_g, float fallback_g) { return set_g >= 30.0f ? set_g : fallback_g; }
 
 inline float counts_to_g(const Settings &s, float c) { return (c - s.cal_tare) / s.cal_coef * 1000.0f; }
 
@@ -1063,6 +1068,7 @@ struct CheckIn {
   const char *set_result = nullptr;
   const char *clean_id = nullptr;
   const char *clean_result = nullptr;
+  float chip_temp_c = NAN;  // ESP32-S3 internal temperature sensor; NAN = unknown
 };
 
 /** This build's id: the first 8 hex characters of its ELF's SHA-256. */
@@ -1179,8 +1185,8 @@ inline void live_json(char *buf, size_t len, float kg, float litter_kg) {
   p[-1] = '}';
 }
 
-/** Holds stats_json() with every field at its longest (host test). */
-static const size_t STATS_LEN = 2048;
+/** Holds stats_json() with every field at its longest, including ULP fields (host test). */
+static const size_t STATS_LEN = 2560;
 
 /** The check-in as JSON, for ${mqtt_topic}/stats (retained). */
 inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, float batt_rate, float rssi,
@@ -1228,6 +1234,7 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "battery_v", batt_v, 3);
   jnum(p, end, "battery_pct", batt_pct, 2);
   jnum(p, end, "battery_rate", batt_rate, 1);  // %/h, below zero is draining
+  jnum(p, end, "chip_temp_c", c.chip_temp_c, 1);
   jnum(p, end, "rssi", rssi, 0);
   jnum(p, end, "waste_g", c.waste_g, 0);
   jnum(p, end, "litter_kg", c.litter_kg, 3);

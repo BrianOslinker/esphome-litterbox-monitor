@@ -58,10 +58,6 @@
   maintenance_min: "10"
   # The app's "stay awake" lasts at most this long, if nobody ends it: battery guard.
   maintenance_hold_max_min: "60"
-  # Hands at work this long with the lid off, the lid back on and the box no
-  # heavier: a scoop, however little it took out. This box's level sinks and
-  # creeps, which can hide a clump. docs/BATTERY-TUNING-NOTES.md, "Small scoops".
-  dig_time: "20" # seconds
   # Off: it costs battery. On the bench, set Bench Log Every to e.g. 6 on the web
   # page: every Nth check then stays up 1.5 s and logs the last N checks over USB
   # (not counted in the figures).
@@ -193,6 +189,9 @@
           // soon after. Wait (on the store's task) for the broker to have the
           // visit; without that it stays in the journal and goes out again,
           // and the app drops repeats by record id.
+          // Only try to send once on_connect has finished subscribing; mqtt_link
+          // is atomic and avoids the gap between is_connected() and on_connect.
+          get_visit_store().set_can_send([] { return battery::mqtt_link().id() != 0; });
           get_visit_store().setup("visits", [](const char *data, size_t len) {
             uint32_t link = battery::mqtt_link().id();
             return link != 0 && id(mqtt_client).publish("${mqtt_topic}/visit/last", data, len, 1, true) &&
@@ -366,6 +365,13 @@ wifi:
     rate:
       id: battery_rate
       name: "Battery Charge Rate"
+  # Read once in battery_after_boot, before Wi-Fi heats the chip. Not on a timer,
+  # and not from the ULP (ESP-IDF has no ULP driver for it).
+  - platform: internal_temperature
+    id: chip_temp
+    name: "Chip Temperature"
+    entity_category: diagnostic
+    update_interval: never
 
 ### text_sensor
   # Battery box: why it is awake, and the wake-check figures (bench).
@@ -642,7 +648,7 @@ wifi:
             return;
           }
           float coef = id(calibration_coefficient);
-          bool calibrated = coef != 1.0f && coef != 0.0f && std::isfinite(coef);
+          const bool calibrated = battery::calibrated(coef);
           float tared = id(weight_value).state;
           // At rest: no event (or held one), no activity, the box tracker up
           // to date. A cat lying still keeps the event open and the weight up,
@@ -661,8 +667,7 @@ wifi:
           // A first state is no on_press either: the timeout would close the
           // event under a cat that keeps moving. on_release starts it again.
           if (id(vibration_detected).state && id(event_timeout).is_running()) id(event_timeout).stop();
-          float wake_g = id(wake_threshold).state;
-          if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+          const float wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
           if (calibrated && battery::event_missing(mode, answers, id(activity_detected).state, judged, tared * 1000.0f, wake_g)) {
             ESP_LOGI("battery", "%+.0f g on the scale since the start: starting a visit", tared * 1000.0f);
             judged = true;
@@ -868,6 +873,9 @@ wifi:
           condition:
             lambda: 'return battery::boot().mode != battery::Mode::WARMUP_TRACE;'
           then:
+            # Read once per wake before Wi-Fi heats the chip; long maintenance
+            # or debug wakes keep this cool boot reading on purpose.
+            - component.update: chip_temp
             - wifi.enable:
       - delay: 1s
       - script.execute: read_battery
@@ -919,8 +927,7 @@ wifi:
                 // reading on, so nothing has seen a change. The tare, kept in
                 // flash, is what the empty box reads.
                 float off_g = id(weight_value).state * 1000.0f;
-                float wake_g = id(wake_threshold).state;
-                if (!(wake_g >= 30.0f)) wake_g = ${wake_threshold_g};
+                const float wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
                 bool missed = !id(event_open) && fabsf(off_g) >= wake_g;
                 battery::boot().mode = missed || id(event_open) ? battery::Mode::VISIT : battery::Mode::HEARTBEAT;
                 id(wake_mode).publish_state(battery::mode_str(battery::boot().mode));
@@ -962,6 +969,7 @@ wifi:
           c.set_result = battery::order_result_str(id(set_order_result));
           c.clean_id = battery::order_id_str(id(clean_order_id), clean_id);
           c.clean_result = battery::order_result_str(id(clean_order_result));
+          c.chip_temp_c = id(chip_temp).state;
           char json[battery::STATS_LEN];
           battery::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
                            id(battery_rate).state, id(wifi_signal_db).state, c);
@@ -1138,6 +1146,7 @@ wifi:
                 // From here on no upload can start; one that just did has the lock.
                 static ota::UpdateLock lock;
                 if (up != battery::StayUp::NO || !lock.try_acquire()) {
+                  battery::state().trace_after_ms = 0;  // or the next sleep would be the warm-up trace's
                   ESP_LOGI("battery", "Staying awake after all: %s", up == battery::StayUp::VISIT   ? "a visit began"
                                                                   : up == battery::StayUp::MOVED ? "the scale moved"
                                                                                               : "an upload began");
@@ -1149,8 +1158,7 @@ wifi:
                 set.cal_coef = id(calibration_coefficient);
                 set.interval_ms = static_cast<uint32_t>(id(check_interval).state * 1000.0f);
                 if (!(set.interval_ms >= 1000)) set.interval_ms = ${check_interval_s} * 1000;
-                set.wake_g = id(wake_threshold).state;
-                if (!(set.wake_g >= 30.0f)) set.wake_g = ${wake_threshold_g};
+                set.wake_g = battery::wake_threshold(id(wake_threshold).state, ${wake_threshold_g});
                 set.heartbeat_s = battery::heartbeat_s(id(heartbeat_interval).state, ${heartbeat_min});
                 float every = id(bench_log_every_n).state;
                 set.bench_log_every = every >= 1.0f ? static_cast<uint16_t>(every) : 0;
@@ -1169,6 +1177,7 @@ wifi:
           else:
             # Not every time: the sleep check asks again every second.
             - lambda: |-
+                battery::state().trace_after_ms = 0;
                 static uint32_t said_ms = 0;
                 if (said_ms != 0 && millis() - said_ms < 60000) return;
                 said_ms = millis() | 1;
@@ -1241,6 +1250,8 @@ cal_page:
         id(low_hold_ms) = 0;
         id(refill_ms) = 0;
         get_box_monitor().recalibrated((id(tare_value) + id(auto_tare_value)) * 1000.0f);
+        id(saved_zero_drift) = NAN;
+        id(zero_drift).update();
         auto now = id(sntp_time).now();
         id(calibration_timestamp) = now.is_valid() ? now.timestamp : 0;
         id(calibration_last_performed).update();
