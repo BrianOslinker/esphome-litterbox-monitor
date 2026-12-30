@@ -1,0 +1,498 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Set up the scale</title>
+<style>
+:root{--bg:#f4f5f2;--card:#fff;--ink:#1d2521;--dim:#56615b;--line:#d5dad6;--go:#176b4d;--goink:#fff;--now:#a84b08;--bad:#b3261e}
+@media(prefers-color-scheme:dark){:root{--bg:#141816;--card:#1e2421;--ink:#e8ede9;--dim:#9aa8a0;--line:#39423d;--go:#58c496;--goink:#0c1f17;--now:#f29a55;--bad:#ff8a80}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:17px/1.45 system-ui,sans-serif;overflow-wrap:anywhere}
+main{max-width:520px;margin:auto;padding:16px;display:grid;grid-template-columns:minmax(0,1fr);gap:14px}
+h1{font-size:20px;margin:0}h2{font-size:23px;line-height:1.2;margin:0}h2:focus{outline:none}
+p{margin:0}
+#bar{height:8px;border-radius:4px;background:var(--line);margin-top:10px;overflow:hidden}
+#bar i{display:block;height:100%;width:0;background:var(--go)}
+.card{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:18px;display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
+.dim{color:var(--dim);font-size:15px}
+.big{font-size:48px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
+.msg{border-left:4px solid var(--now);padding:8px 12px;background:var(--bg)}
+.msg.bad{border-color:var(--bad)}
+.busy{border:3px solid var(--now);border-radius:12px;padding:16px;text-align:center;font-size:22px;font-weight:700}
+button{font:inherit;font-weight:600;min-height:48px;padding:10px 16px;border-radius:10px;border:1px solid var(--dim);background:var(--card);color:var(--ink);cursor:pointer}
+button.go{background:var(--go);color:var(--goink);border-color:var(--go)}
+button.back{justify-self:start;min-height:44px;margin:-8px 0 -6px -10px;padding:6px 10px;border-color:transparent;background:none;color:var(--go);font-weight:500}
+button:disabled{opacity:.5;cursor:default}
+button:focus-visible,input:focus-visible,a:focus-visible,summary:focus-visible{outline:3px solid var(--now);outline-offset:2px}
+label{display:block;font-weight:600;margin-bottom:4px}
+input{font:inherit;font-size:20px;width:100%;max-width:220px;min-height:48px;padding:8px 10px;border-radius:8px;border:1px solid var(--dim);background:var(--bg);color:var(--ink)}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:end}
+.act{display:grid;gap:10px}
+a{color:var(--go);display:inline-flex;align-items:center;min-height:44px}
+nav{font-size:15px}
+nav div{display:flex;flex-wrap:wrap;gap:2px 14px;align-items:center;min-height:32px}
+nav button{min-height:44px;padding:4px 10px;font-weight:500}
+.now{font-weight:700}
+.cat{display:grid;gap:8px;border-top:1px solid var(--line);padding-top:12px}
+.cat input{max-width:170px}
+summary{min-height:44px;cursor:pointer;padding:10px 0}
+.plate{display:grid;grid-template-columns:1fr 1fr;gap:6px;border:2px solid var(--dim);border-radius:12px;padding:6px}
+.plate div{display:grid;gap:2px;align-content:center;min-height:64px;padding:6px;text-align:center;font-size:15px;border:3px solid var(--line);border-radius:8px}
+.plate .here{border-color:var(--now);font-weight:700}
+.plate .bad{border:3px dashed var(--bad);font-weight:700}
+.plate button{min-height:44px;padding:4px 6px;margin-top:4px;font-size:15px;font-weight:500}
+.front{text-align:center;font-weight:700;font-size:15px;margin-top:4px}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+</head>
+<body>
+<main>
+<header><h1>Set up the scale</h1><div id="bar" aria-hidden="true"><i></i></div></header>
+<p id="net" class="msg bad" role="alert" hidden></p>
+<p id="say" class="sr" role="status"></p>
+<section class="card" id="stage"><p>Asking the box…</p></section>
+<nav class="card" id="list" aria-label="Steps"></nav>
+</main>
+<script>
+'use strict';
+/*LOGIC*/
+const MOVING='It keeps moving. Is something touching the plate?';
+/** "2,05" -> 2.05; NaN if not a number */
+const grams=text=>{const t=String(text).trim().replace(',','.');return /^(\d+\.?\d*|\.\d+)$/.test(t)?Number(t):NaN};
+function knownWeight(text){
+  const g=grams(text);
+  return g>=500&&g<=40000?{g}:{error:'Type what your weight weighs in grams, from 500 to 40,000. 1 kg is 1000 g.'};
+}
+/** A capture {mean, sd}, in counts, on a scale with this many counts per kg */
+const moving=(c,perKg)=>c.sd*1000/Math.abs(perKg)>2;
+/** {zero, per_kg}, or {error, redo: 'zero'|'loaded'} */
+function calibration(zero,loaded,g){
+  const perKg=(loaded.mean-zero.mean)*1000/g;
+  if(!(Math.abs(perKg)>=1000))return {error:'No weight seen. Check the known weight is on the plate.',redo:'loaded'};
+  if(moving(zero,perKg))return {error:MOVING,redo:'zero'};
+  if(moving(loaded,perKg))return {error:MOVING,redo:'loaded'};
+  return {zero:zero.mean,per_kg:perKg};
+}
+/** What the empty plate reads by the new calibration */
+function zeroCheck(cal,again){
+  const g=(again.mean-cal.zero)*1000/cal.per_kg;
+  return {g,ok:Math.abs(g)<=5};
+}
+/** Difference in %, null the first time */
+const change=(was,now)=>was==null?null:Math.abs(now-was)*100/Math.abs(was);
+/** Why what was measured can't be used any more, or null */
+function stale(session,state){
+  if(session.boot==null)return null;
+  if(state.boot!==session.boot)return 'The box has restarted since your first measurement, so its zero may have moved.';
+  if(state.gen!==session.gen)return 'Someone has calibrated the scale since your first measurement.';
+  return null;
+}
+// The box keeps 32-bit floats.
+const same=(sent,state)=>state.known&&Math.fround(state.cal.zero)===Math.fround(sent.zero)&&Math.fround(state.cal.per_kg)===Math.fround(sent.per_kg);
+/** Is the calibration in the box the one sent? */
+const mine=(sent,state)=>!!sent&&state.boot===sent.boot&&state.gen===sent.gen+1&&same(sent,state);
+/** ... and is it in flash? After a restart it can only have come from there. */
+const stored=(sent,state)=>!!sent&&(state.boot===sent.boot?mine(sent,state)&&state.saved>sent.saved:same(sent,state));
+/** In use, but not (yet) in flash: a restart would lose it */
+const unstored=(sent,state)=>mine(sent,state)&&!stored(sent,state);
+/** What an earlier session saved, while box and calibration are still the same */
+const carried=(did,at,state)=>at&&at.boot===state.boot&&at.gen===state.gen?did:{};
+/** How far along, in %. `all`: the listed steps, the first `cal` of them the calibration. */
+function progress(id,cal,all){
+  if(id==='done')return 100;
+  const i={save:cal-.5,back:all.length}[id]??all.indexOf(id);
+  return 100*Math.max(0,i)/(all.length+1);
+}
+/** Why Start didn't, or null. Without an answer (code 0) an old "visit" says nothing. */
+function startError(code,state){
+  if(code&&state&&state.answer==='visit')return 'A cat may be in the box, or it was just used. Try again in a minute.';
+  return state&&state.held?null:'The box didn’t start. Nothing was saved. Try again.';
+}
+/** What "Yes, that's the box" does to the totals, `d` grams heavier than before; null for no real change.
+ *  Follows judge_hold_end and judge_power_up: from half the lightest cat, it may be the box with a cat in it. */
+function afterYes(d,doubt,cats){
+  if(Math.abs(d)<=20)return null;
+  if(d<0)return doubt?'If so, the totals start again at the next clean.':'If so, it counts as cleaned.';
+  if(!cats)return 'If so, the totals are unknown for now.';
+  const weights=cats.map(c=>c.kg).filter(kg=>kg>0);
+  return weights.length&&d>500*Math.min(...weights)?'If so, visits, waste and litter count again once a cat has been.':'If so, the totals start again at the next clean.';
+}
+/** A hold times out 14 min after the last touch: gone sooner after Finish, the Finish ended it */
+const endedByFinish=(asked,now)=>!!asked&&now-asked<600000;
+/** Does the plate read like the typed weight, and not like the stored box? */
+function weightLeft(kg,typed,boxG){
+  const w=knownWeight(typed||'').g,near=g=>Math.abs(kg*1000-g)<=.1*g;
+  return kg!=null&&!!w&&near(w)&&!(boxG>0&&near(boxG));
+}
+/** Readings of a calibration that was never sent */
+const unsaved=s=>!!(s.zero||s.cal)&&!s.sent;
+/** Did this page start the hold that is on? */
+const ownHold=(s,state)=>state.held&&s.run===state.boot;
+/** What a new start keeps: whose the hold is, and a calibration that isn't in flash */
+const keeps=s=>Object.assign({run:s.run,unstored:s.unstored},s.fresh?{fresh:true}:null);
+/** Where Back leads from a step, and which reading it drops */
+const BACK={empty:{to:'start'},weight:{to:'empty'},off:{to:'weight',drop:'cal'},save:{to:'off'},
+  lid:{to:'box'},lidon:{to:'lid'},lidoff:{to:'lidon'},cats:{to:'lid'}};
+/** null: no Back. Not from a calibration that the box has, or may have: it was sent. */
+function backFrom(step,s,state,lost){
+  if(s.sent&&(lost||!state||mine(s.sent,state)))return null;
+  return BACK[step]||null;
+}
+/** The empty-plate reading, if it still holds, for going on from the first screen */
+const keptReading=(s,state)=>s.zero&&!stale(s,state)?{zero:s.zero,boot:s.boot,gen:s.gen}:{};
+/** Each step: {id, title (or title()), view(), label?, part?: 'cal'|'opt', done?(), as? (listed as), open?() and go() from the list} */
+const STEPS=[];
+/*END LOGIC*/
+
+const $=s=>document.querySelector(s);
+const KEY='litterbox-setup-1',IDLE=180000;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+// S: progress, kept in the browser. st: the box's last answer.
+const fresh_=g=>({step:'start',g:g||'',did:{},draft:{},t:Date.now()});
+// used: the last touch or key. A tab the phone reloads by itself hasn't had one.
+let S=fresh_(),st=null,lost=0,busy=null,note=null,used=0,shown='',known='',liveEl=null;
+try{const s=JSON.parse(localStorage.getItem(KEY));if(s&&s.did&&Date.now()-s.t<864e5)S=s}catch(e){}
+function save(){S.t=Date.now();try{localStorage.setItem(KEY,JSON.stringify(S))}catch(e){}}
+
+/** Text stays text: nothing from the box is ever parsed as HTML. */
+function el(tag,attrs,...kids){
+  const e=document.createElement(tag);
+  for(const [k,v] of Object.entries(attrs||{})){
+    if(k.startsWith('on'))e[k]=v;else if(v!=null&&v!==false)e.setAttribute(k,v);
+  }
+  e.append(...kids.flat().filter(x=>x!=null&&x!==false));
+  return e;
+}
+const button=(text,fn,cls,id)=>el('button',{type:'button',class:cls,id:id||'b-'+text.replace(/\W+/g,'-'),onclick:fn},text);
+const text=(t,cls)=>el('p',{class:cls},t);
+/** A labelled text field whose value survives a redraw. */
+function field(id,label,value){
+  if(S.draft[id]!==undefined)value=S.draft[id];
+  return el('div',null,el('label',{for:id},label),el('input',{id,type:'text',inputmode:'decimal',autocomplete:'off',value,oninput:e=>{S.draft[id]=e.target.value;save()}}));
+}
+const val=id=>$('#'+id).value;
+function say(t){$('#say').textContent=t}
+function setBusy(t){
+  if(!busy||busy.replace(/\d+$/,'')!==t.replace(/\d+$/,''))say(t);
+  busy=t;
+  const b=$('#busy');if(b)b.textContent=t;else draw();
+}
+
+function liveText(){
+  if(!st)return '–';
+  if(st.kg!=null)return Math.round(st.kg*1000)+' g';
+  return st.known?'No reading':'–';
+}
+/** The live weight, large. */
+function live(){
+  liveEl=el('p',{class:'big'},liveText());
+  return el('div',null,text('On the plate now','dim'),liveEl,
+    st&&!st.known?text('No weight can be shown before the first calibration.','dim'):null,
+    st&&st.known&&st.kg==null?text('No reading from the scale. Check its wiring.','msg bad'):null);
+}
+
+async function request(path,post){
+  const c=new AbortController(),t=setTimeout(()=>c.abort(),6000);
+  try{return await fetch(path,{method:post?'POST':'GET',cache:'no-store',signal:c.signal})}
+  finally{clearTimeout(t)}
+}
+/** The state now. here=1 holds visits, so only while somebody uses the page. */
+async function read(){
+  const here=!document.hidden&&Date.now()-used<IDLE;
+  try{
+    const r=await request('/setup/state'+(here?'?here=1':''));
+    if(!r.ok)throw Error(r.status);
+    st=await r.json();lost=0;
+  }catch(e){lost++;throw e}
+  finally{net()}
+  if(liveEl)liveEl.textContent=liveText();
+  return st;
+}
+function net(){
+  const n=$('#net');
+  n.hidden=lost<3;
+  const t=n.hidden?'':'Lost contact with the box. Check that you are on the same Wi-Fi as it. The page carries on where it was.';
+  if(n.textContent!==t)n.textContent=t;
+}
+/** POSTs; the status, or 0 if no answer came (the state then says what happened). */
+async function post(name,q){
+  const query=Object.entries(q||{}).map(([k,v])=>k+'='+encodeURIComponent(v)).join('&');
+  try{return (await request('/setup/'+name+(query?'?'+query:''),true)).status}catch(e){return 0}
+}
+/** The first state that `ok` accepts, or null after `ms`. Looks once more after a sleeping phone wakes. */
+async function waitFor(ok,ms){
+  for(const end=Date.now()+ms;;){
+    try{const s=await read();if(ok(s))return s}catch(e){}
+    if(Date.now()>end)return null;
+    await sleep(400);
+  }
+}
+/** One thing at a time; a thrown string is shown on the step. */
+async function run(fn){
+  if(busy!=null)return;
+  busy='';note=null;draw();
+  try{await fn()}catch(e){
+    note=typeof e==='string'?e:'Could not reach the box. Nothing was saved. Try again.';
+    if(typeof e!=='string')console.error(e);
+  }
+  busy=null;
+  if(st)check();
+  draw();
+  if(note)say(note);
+}
+/** `msg`: what went wrong. `info`: what was done, shown on the step it leads to. */
+function go(id,msg,info){S.step=id;S.info=info||null;S.left=false;note=msg||null;save();draw()}
+function restart(){S=Object.assign(fresh_(S.g),keeps(S));note=null;save();draw()}
+const UNSTORED='The box is using the new calibration, but couldn’t store it, so a restart would lose it.';
+/** Sends nothing: the hold goes on, and typed values stay. */
+function goBack(){
+  const b=busy==null&&backFrom(S.step,S,st,lost);
+  if(!b)return draw();
+  if(b.drop)S[b.drop]=null;
+  S.sent=S.askLid=null;
+  go(b.to);
+}
+/** Ends the hold without doing more. Not on an uncalibrated box: it can't tell whether it is still. */
+const stopButton=()=>st&&st.known?button('Stop: put the box back',()=>{S.run=st.boot;go('back')}):null;
+
+/** Holds visits. Accepted is not done: held, or the answer, says. */
+async function start(){
+  setBusy('Starting…');
+  const code=await post('start');
+  if(code&&code!==200&&code!==409)throw 'The box didn’t start. Nothing was saved. Try again.';
+  const s=await waitFor(x=>x.answer!=='wait',15000);
+  const why=startError(code,s);
+  if(why)throw why;
+  S.run=s.boot;
+}
+/** 2 s to let go, then the box's 5 s average; repeated while `unsteady` says so, three times in all. */
+async function measure(unsteady){
+  for(let n=0;n<3;n++){
+    for(let s=2;s>0;s--){setBusy('Hands off… '+s);await sleep(1000)}
+    setBusy('Measuring. Keep hands off.');
+    const a=await read();
+    if(!a.held)throw 'Nothing was saved.';
+    const before=a.capture?a.capture.id:0;
+    const code=await post('measure');
+    // Without an answer the state says whether it arrived.
+    if(code!==200&&(code||!await waitFor(x=>x.measuring||x.boot!==a.boot||(x.capture&&x.capture.id>before),3000)))
+      throw 'The box didn’t start measuring. Nothing was saved. Try again.';
+    const b=await waitFor(x=>x.boot!==a.boot||(x.capture&&x.capture.id>before&&!x.measuring),20000);
+    if(!b)throw 'The box didn’t finish measuring. Nothing was saved. Try again.';
+    if(b.boot!==a.boot)throw 'The box restarted while measuring. Nothing was saved.';
+    if(!b.capture.ok)throw 'No reading from the scale, or it is past the end of its range. Nothing was saved. Check the wiring and what is on the plate.';
+    const c={mean:b.capture.mean[0],sd:b.capture.sd[0],boot:b.boot,gen:b.gen,was:b.known?b.cal.per_kg:null};
+    if(!unsteady(c))return c;
+  }
+  throw MOVING;
+}
+
+function savedCal(){
+  // The box starts its totals afresh after a first calibration.
+  if(S.zero&&S.zero.was==null)S.fresh=true;
+  const cn=emptyAfterSave(S.sent,S.off,st);
+  S.sent=S.zero=S.cal=S.boot=S.gen=S.unstored=S.off=null;S.cn=cn;
+  S.did.cal=true;S.at={boot:st.boot,gen:st.gen};
+  S.saved=true;
+  go('corners');
+  say('Calibration saved.');
+}
+/** Sends the calibration once: what the box already has is never sent again. */
+async function saveCal(){
+  setBusy('Saving…');
+  let s=await read();
+  if(!mine(S.sent,s)&&!stored(S.sent,s)){
+    if(stale(S,s)||!s.held)return;
+    S.sent={zero:S.cal.zero,per_kg:S.cal.per_kg,boot:S.boot,gen:S.gen,saved:s.saved};save();
+    const code=await post('save',{zero:S.cal.zero,per_kg:S.cal.per_kg,boot:S.boot,gen:S.gen});
+    if(code===409){
+      s=await read();
+      S.sent=null;save();
+      if(stale(S,s)||!s.held)return;
+      throw 'The box was busy, so nothing was saved. Press Save again.';
+    }
+    if(code&&code!==200){S.sent=null;throw 'The box refused this calibration. Nothing was saved. Press Start again.'}
+  }
+  if(!await waitFor(x=>stored(S.sent,x),15000)){
+    if(!lost&&unstored(S.sent,st)){S.unstored=S.sent;save();throw UNSTORED+' Press Start again.'}
+    throw 'The box didn’t confirm it, so take it as not saved. Press Save again: the page first looks whether it was stored.';
+  }
+  savedCal();
+}
+
+/** What the box's state changes by itself: a save that arrived, stale readings, a hold that ran out. */
+function check(){
+  if(S.sent&&stored(S.sent,st))return savedCal();
+  // Finish never ends a hold on an uncalibrated box, so that screen would trap it.
+  if(S.step==='back'&&!st.known)return go('start');
+  // The box holds on and isn't finishing, so no Finish of ours got through.
+  if(st.held&&st.answer!=='wait')S.asked=false;
+  if(S.cn&&!cornersHold(S.cn,st)){
+    // A lost hold has its own screen.
+    const tell=st.held&&S.step==='corners';
+    S.cn=null;save();
+    if(tell){note='The scale has been calibrated since. Measure the corners again.';draw()}
+  }
+  // The first screen is part of a calibration once Back has led there.
+  if(['done','lost','stale'].includes(S.step)||(S.step==='start'&&!S.zero))return;
+  const why=!mine(S.sent,st)&&stale(S,st);
+  if(why){S=Object.assign(fresh_(S.g),keeps(S),{step:'stale',why,did:S.did});note=null;save();draw();return}
+  if(!st.held&&st.answer!=='wait'){
+    // A finish whose answer this page never saw: the box says ok.
+    if(S.step==='back'&&endedByFinish(S.asked,Date.now())&&st.answer==='ok'&&st.boot===S.run){finished();draw();return}
+    S.why=S.run!=null&&st.boot!==S.run?'The box has restarted, so it is recording visits again.':'This was left too long, or finished on another phone, so the box is recording visits again.';
+    if(unstored(S.unstored||S.sent,st))S.why+=' '+UNSTORED;
+    else if(!S.did.cal&&!S.did.box&&!S.did.lid&&!S.did.cats)S.why+=' Nothing was saved.';
+    S.zero=S.cal=S.sent=S.boot=S.gen=S.run=null;S.fresh=false;
+    go('lost');
+  }
+}
+
+/** The next step in order: after the calibration the optional weights, then the box goes back. */
+const after=id=>{const next=STEPS[STEPS.findIndex(s=>s.id===id)+1];return next&&next.part?next.id:'back'};
+
+function finished(){
+  S.doubt=st.doubt;S.step='done';
+  S.unstored=S.unstored||S.sent;S.notStored=unstored(S.unstored,st);
+  // Someone else's calibration since ours: ours is gone.
+  S.did.cal=!!carried(S.did,S.at,st).cal;S.at={boot:st.boot,gen:st.gen};S.zero=S.cal=S.sent=S.boot=S.gen=S.ask=S.run=S.cn=null;S.asked=S.fresh=S.left=false;note=null;
+  try{localStorage.removeItem(KEY)}catch(e){}
+}
+async function finish(sure){
+  setBusy('Checking the box…');
+  S.left=false;S.asked=Date.now();save();
+  // Right after a new box weight the box can still say "away" for a moment: ask twice.
+  for(let again=true;;again=false){
+    const code=await post('finish',{sure:sure?1:0});
+    if(code&&code!==200&&code!==409)throw 'The box refused, so this isn’t finished. Press the button again.';
+    // The box waits up to 70 s for a steady reading.
+    const s=await waitFor(x=>x.answer!=='wait',90000);
+    if(!s)throw 'The box didn’t answer, so this isn’t finished. Press the button again.';
+    S.ask=null;
+    if(s.answer==='ok'&&!s.held)return finished();
+    if(s.answer==='away'&&again){await sleep(3000);continue}
+    if(s.answer==='changed'){S.ask={diff:s.diff_g};save();return}
+    throw {away:'The box isn’t on the plate yet.',lid:'Put the lid back on.',moving:'It’s still moving.',visit:'A cat may be in the box. Try again in a minute.'}[s.answer]||'This isn’t finished. Press the button again.';
+  }
+}
+
+STEPS.push({id:'back',title:'Put the box back',view(){
+  if(S.ask){
+    const d=Math.round(S.ask.diff||0),small=Math.abs(d)<=20;
+    return [text(small?'Is that the box, with its litter and its lid on?':'It weighs '+Math.abs(d)+' g '+(d<0?'less':'more')+' than before. Is that the box, with its litter and its lid on?','msg'),
+      small?null:text(afterYes(d,st&&st.doubt,st&&st.cats)),
+      live(),
+      el('div',{class:'act'},button('Yes, that’s the box',()=>run(()=>finish(true)),'go'),button('Not yet',()=>{S.ask=null;go('back')}))];
+  }
+  if(S.left)return [text('Is the known weight still on the plate?','msg'),live(),
+    el('div',{class:'act'},button('I’ll take it off',()=>go('back'),'go'),button('No, that is the box',()=>run(()=>finish(false))))];
+  const back=()=>run(async()=>{
+    const s=await read();
+    if(weightLeft(s.kg,S.g,s.box_g)){S.left=true;return save()}
+    await finish(false);
+  });
+  return [unsaved(S)?text('The new calibration wasn’t saved.','msg'):null,
+    text('Take the weight off, and put the box back on the plate with its litter and its lid.'),
+    text(S.fresh?'The box starts its totals afresh from what is on it now.':'If you added litter meanwhile, the box asks you about it.'),live(),
+    el('div',{class:'act'},button('The box is back',back,'go'))];
+}});
+STEPS.push({id:'done',title:'Done',view(){
+  const rows=[['Calibration',S.did.cal||S.notStored]];
+  if(STEPS.some(s=>s.id==='box'))rows.push(['Empty box',S.did.box],['Lid',S.did.lid],['Cats',S.did.cats]);
+  return [text('The box is recording visits again.'),
+    S.doubt?text('Saved as it stands. Visits, waste and litter count again once a cat has been.','msg'):null,
+    el('ul',null,rows.map(([n,d])=>el('li',null,n+': '+(!d?'not changed':n==='Calibration'&&S.notStored?'in use, but not stored: a restart would lose it':n==='Cats'&&S.waiting?'waiting until the cat has left':'saved')))),
+    el('a',{href:'/status'},'Back to the box’s page'),
+    button('Start over',restart)];
+}});
+STEPS.push({id:'lost',title:'Visits are being recorded again',view:()=>[text(S.why,'msg'),button('Start again',restart,'go')]});
+STEPS.push({id:'stale',title:'These measurements can’t be used',view:()=>[text(S.why+' Nothing was saved from them.','msg bad'),button('Start again',restart,'go')]});
+
+/** From the list of steps: hold visits first, if they aren't held. */
+function openOptional(id){
+  run(async()=>{
+    const s=await read();
+    if(S.step==='done')S=Object.assign(fresh_(S.g),{did:carried(S.did,S.at,s),at:{boot:s.boot,gen:s.gen},unstored:S.unstored});
+    S.askBox=S.askLid=S.cn=null;S.saved=false;
+    if(s.held)return go(id);
+    await start();
+    go(id,null,'Visits aren’t recorded while this page is in use.');
+  });
+}
+/** What the steps listed under Optional share. */
+const optional=(id,label,title,view)=>STEPS.push({id,part:'opt',label,title,view,done:()=>!!S.did[id],
+  open:()=>['start','corners','box','lid','lidon','lidoff','cats','back','done'].includes(S.step),go:()=>openOptional(id)});
+
+/*STEPS*/
+
+function steps(){
+  const nav=$('#list'),here=STEPS.find(s=>s.id===S.step),at=here&&here.as||S.step,row=(part,name)=>{
+    const list=STEPS.filter(s=>s.part===part);
+    if(!list.length)return null;
+    return el('div',null,el('strong',null,name+':'),list.map(s=>{
+      const now=s.id===at,done=!now&&s.done&&s.done();
+      const mark=[el('span',{'aria-hidden':'true'},done?'✓ ':now?'● ':'○ '),s.label,el('span',{class:'sr'},done?', done':now?', current step':'')];
+      return s.open&&st&&st.known&&busy==null&&!now&&s.open()?el('button',{type:'button',id:'n-'+s.id,onclick:()=>s.go()},mark):el('span',{class:now?'now':null,'aria-current':now?'step':null},mark);
+    }));
+  };
+  nav.replaceChildren(...[row('cal','Calibrate'),row('opt','Optional')].filter(Boolean));
+  const all=STEPS.filter(s=>s.part);
+  $('#bar i').style.width=progress(at,all.filter(s=>s.part==='cal').length,all.map(s=>s.id))+'%';
+}
+function draw(){
+  // A step drawn before the box's answer would move under the finger when it comes.
+  if(!st)return steps();
+  let s=STEPS.find(x=>x.id===S.step);
+  if(!s){S.step='start';s=STEPS.find(x=>x.id==='start')}
+  const focused=document.activeElement&&document.activeElement.id;
+  liveEl=null;
+  const h=el('h2',{id:'head',tabindex:'-1'},typeof s.title==='function'?s.title():s.title);
+  const body=s.view().flat().filter(Boolean);
+  if(busy!=null){
+    // While the box works there is nothing to press.
+    const rest=body.filter(n=>!n.matches('button,.act,.row')&&!n.querySelector('button,input'));
+    $('#stage').replaceChildren(h,...rest,el('p',{class:'busy',id:'busy'},busy));
+  }else{
+    // Above the heading, so it sits in the same place on every step.
+    const back=backFrom(S.step,S,st,lost)&&button('‹ Back',goBack,'back','b-back');
+    $('#stage').replaceChildren(...[back,h,note?text(note,'msg bad'):null,S.info?text(S.info,'msg'):null,...body].filter(Boolean));
+  }
+  const screen=S.step+(s.sub?s.sub():'');
+  if(shown!==screen){
+    if(shown){h.focus({preventScroll:true});scrollTo(0,0)}
+    shown=screen;
+  }else if(focused){
+    const e=document.getElementById(focused);
+    if(e)e.focus();else h.focus({preventScroll:true});
+  }
+  steps();
+}
+
+for(const t of ['pointerdown','keydown'])document.addEventListener(t,()=>{used=Date.now()},true);
+document.addEventListener('keydown',e=>{
+  if(e.key!=='Enter'||e.target.tagName!=='INPUT')return;
+  const b=e.target.closest('.row')?.querySelector('button')||$('#stage button.go');
+  if(b){e.preventDefault();b.click()}
+});
+async function poll(){
+  for(;;){
+    if(busy==null&&!document.hidden){
+      try{
+        await read();
+        if(busy==null){
+          check();
+          // Redraw when what the step shows has changed, never under somebody's typing.
+          const now=JSON.stringify([st.known,st.held,st.gen,st.doubt,st.kg==null,st.box_g,st.lid_g,st.cats]);
+          if(now!==known&&!(document.activeElement&&document.activeElement.tagName==='INPUT')){known=now;draw()}
+        }
+      }catch(e){}
+    }
+    await sleep(1000);
+  }
+}
+draw();poll();
+</script>
+</body>
+</html>

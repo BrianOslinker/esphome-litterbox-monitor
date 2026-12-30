@@ -21,6 +21,11 @@
 // read-only mapping of the partition, and may block for as long as a bad
 // link needs. The two share the pending table under a mutex.
 //
+// Visits go out oldest first. One that failed ASIDE_AFTER times is set aside,
+// so that it can't hold back the others: it is passed over, and tried again
+// ever more rarely, when nothing else can go. Only RAM knows, so a restart
+// starts again with the oldest. It is never dropped for failing.
+//
 // Layout: entries start on sector boundaries, header then frame bytes.
 //   u32 magic "LBJ1"  u32 seq  u32 len  u32 crc  u32 state  u32 kind  u32 pad[2]
 //   state: FFFFFFFF writing -> 0000FFFF complete -> 00000000 delivered.
@@ -41,6 +46,7 @@
 #include <esp_log.h>
 #include <esp_partition.h>
 #include <esp_rom_crc.h>
+#include <esp_timer.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -63,6 +69,13 @@ class VisitStore {
   static const uint32_t MAGIC = 0x314A424C;  // "LBJ1" little-endian
   static const uint32_t HEADER = 32;
   static const int MAX_HELD = 64;            // visits whose time can still be worked out; more go out undated
+  static const uint32_t ASIDE_AFTER = 3;     // failures, each in a round of its own
+  static const uint32_t ROUND_S = 20;        // failures closer together count once; below the task's 30 s poll
+  static const uint32_t RETRY_S = 300;       // until those set aside are tried again; doubles each time ...
+  static const uint32_t RETRY_MAX_S = 3600;  // ... up to this
+  // The MQTT client keeps a failed visit for 30 s and sends it again when it
+  // reconnects, which can end the connection or use up the memory once more.
+  static const uint32_t LEFTOVER_S = 35;
 
   enum : uint32_t { WRITING = 0xFFFFFFFFu, COMPLETE = 0x0000FFFFu, DELIVERED = 0u };
   enum : uint32_t { KIND_VISIT = 0xFFFFFFFFu };
@@ -124,6 +137,13 @@ class VisitStore {
     clock_ = std::move(clock);
     give_up_ms_ = give_up_ms;
   }
+
+  /**
+   * Asked before each attempt; while it says no, nothing is tried and nothing
+   * counts as a failure. Not set means always: being offline then counts as
+   * failing. Before setup(). Runs on the shipper task.
+   */
+  void set_can_send(std::function<bool()> can_send) { can_send_ = std::move(can_send); }
 
   /**
    * Start an entry for the visit whose samples `src` hands out. Claims up to
@@ -215,7 +235,7 @@ class VisitStore {
       abandon_("close failed");
       return false;
     }
-    Entry e{base, frame_len, wr_.seq};
+    Entry e{base, frame_len, wr_.seq, 0, 0};
     xSemaphoreTake(lock_, portMAX_DELAY);
     if (pending_count_ < (int) MAX_SECTORS) pending_[pending_count_++] = e;
     if (held && held_count_ < MAX_HELD)
@@ -248,20 +268,23 @@ class VisitStore {
   /** A visit is on its way to the broker. */
   bool sending() const { return in_flight_.len != 0; }
 
-  /** Settle what can be settled, then send. Runs on the shipper task. */
+  /**
+   * Settle what can be settled, then send until nothing is left, can_send says
+   * no, or a visit fails that wasn't set aside before. Runs on the shipper task.
+   */
   void ship() {
     // All of them, even with nothing to send to: a restart would lose their times.
     settle_held_();
-    Entry e;
-    while (next_to_ship_(&e)) {
+    Entry e{};
+    while ((!can_send_ || can_send_()) && next_to_ship_(&e)) {
       bool ok = publish_(reinterpret_cast<const char *>(map_ + e.off + HEADER), e.len);
       if (!ok) {
-        xSemaphoreTake(lock_, portMAX_DELAY);
-        in_flight_ = Entry{};
-        xSemaphoreGive(lock_);
+        failed_(e);
+        if (e.fails >= ASIDE_AFTER) continue;
         return;
       }
       delivered_(e);
+      retry_s_ = RETRY_S;
       ESP_LOGI(TAG, "Shipped visit seq %u (%u bytes)", (unsigned) e.seq, (unsigned) e.len);
     }
   }
@@ -283,6 +306,9 @@ class VisitStore {
     uint32_t off;  // bytes from partition start
     uint32_t len;  // frame bytes after the header
     uint32_t seq;
+    // RAM only, and gone with the entry, so the next visit in its sectors starts clean.
+    uint32_t fails : 2;      // up to ASIDE_AFTER
+    uint32_t failed_s : 30;  // up_s_() of the last one counted
   };
 
   enum class Decision : uint8_t { NONE, DATED, GIVEN_UP };
@@ -343,7 +369,7 @@ class VisitStore {
         continue;
       }
       if (h->state == COMPLETE && pending_count_ < (int) MAX_SECTORS)
-        pending_[pending_count_++] = Entry{s * SECTOR, h->len, h->seq};
+        pending_[pending_count_++] = Entry{s * SECTOR, h->len, h->seq, 0, 0};
       if (!any || h->seq > max_seq) {
         max_seq = h->seq;
         after_max = s + sectors_(h->len);
@@ -532,20 +558,66 @@ class VisitStore {
     }
   }
 
-  /** Oldest pending entry the writer is not about to grow into; becomes in-flight. None past one still held. */
+  /** Seconds this start has run, on the clock held visits go by. */
+  uint32_t up_s_() const {
+    return static_cast<uint32_t>((clock_ ? clock_().up_ms : static_cast<uint64_t>(esp_timer_get_time() / 1000)) / 1000);
+  }
+
+  /**
+   * Oldest pending entry the writer is not about to grow into; becomes in-flight.
+   * None past one still held. With only visits set aside left, they go in
+   * passes, oldest first and each tried once a pass, so that one that never
+   * goes can't use up the others' turns.
+   */
   bool next_to_ship_(Entry *out) {
-    bool found = false;
+    const uint32_t now = up_s_(), since = now - last_failed_s_;
+    int next = -1, first_aside = -1, untried = -1;
     xSemaphoreTake(lock_, portMAX_DELAY);
     for (int i = 0; i < pending_count_; i++) {
-      if (reserved_count_ && overlaps_(reserved_from_, reserved_count_, pending_[i])) continue;
-      if (unsettled_(pending_[i])) break;
-      *out = pending_[i];
-      in_flight_ = pending_[i];
-      found = true;
+      const Entry &e = pending_[i];
+      if (reserved_count_ && overlaps_(reserved_from_, reserved_count_, e)) continue;
+      if (unsettled_(e)) break;
+      if (e.fails < ASIDE_AFTER) {
+        next = i;
+        break;
+      }
+      if (first_aside < 0) first_aside = i;
+      if (untried < 0 && e.failed_s < pass_from_s_) untried = i;
+    }
+    if (next < 0 && untried >= 0) {
+      if (since >= LEFTOVER_S) next = untried;
+    } else if (next < 0 && first_aside >= 0 && since >= retry_s_) {
+      pass_from_s_ = now;
+      retry_s_ = std::min(2 * retry_s_, uint32_t{RETRY_MAX_S});
+      next = first_aside;
+    }
+    if (next >= 0) *out = in_flight_ = pending_[next];
+    xSemaphoreGive(lock_);
+    return next >= 0;
+  }
+
+  /** `e` was not taken: count it against the visit, unless the writer has dropped it meanwhile. */
+  void failed_(const Entry &e) {
+    const uint32_t now = up_s_();
+    bool aside = false;
+    last_failed_s_ = now;
+    xSemaphoreTake(lock_, portMAX_DELAY);
+    in_flight_ = Entry{};
+    for (int i = 0; i < pending_count_; i++) {
+      Entry &p = pending_[i];
+      if (p.seq != e.seq) continue;
+      if (p.fails >= ASIDE_AFTER) {
+        p.failed_s = now;
+      } else if (p.fails == 0 || now - p.failed_s >= ROUND_S) {
+        p.failed_s = now;
+        aside = ++p.fails == ASIDE_AFTER;
+      }
       break;
     }
     xSemaphoreGive(lock_);
-    return found;
+    if (!aside) return;
+    retry_s_ = RETRY_S;
+    ESP_LOGW(TAG, "Visit seq %u not taken: the others go first", (unsigned) e.seq);
   }
 
   /** Delivered: drop it from the table and clear its state word, unless the sector moved on. */
@@ -589,6 +661,11 @@ class VisitStore {
   int held_count_ = 0;
   std::function<VisitClock()> clock_;
   uint64_t give_up_ms_ = 0;
+  std::function<bool()> can_send_;
+  // Shipper task only, on up_s_():
+  uint32_t last_failed_s_ = 0;   // any visit's last failed try
+  uint32_t pass_from_s_ = 0;     // when the last pass over those set aside began
+  uint32_t retry_s_ = RETRY_S;   // from the last failed try to the next pass
   Write wr_{};
   PublishFn publish_;
   SemaphoreHandle_t lock_ = nullptr;

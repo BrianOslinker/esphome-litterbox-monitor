@@ -1,5 +1,10 @@
-// Holding a visit until the box knows the time. Run: see README.md beside this file.
+// Holding a visit until the box knows the time, and stepping past one that can't be sent.
+// Run: see README.md beside this file.
+#include <algorithm>
+#include <map>
 #include <memory>
+#include <random>
+#include <set>
 #include <string>
 
 #include "visit_blob.h"
@@ -12,7 +17,7 @@ static int fails = 0;
 static const uint64_t DAY = 24ull * 3600 * 1000;
 static const int64_t NOW = 1798500000;
 // What visit_blob.h at 4b00892, before visits could be held, wrote for visit(42, 3) at NOW.
-static const std::string GOLDEN = R"({"id":1798499958,"ended":1798500000,"clock_valid":true,"duration":42,"samples":3,"stored":3,"long_enough":false,"continued":false,"silent":false,"drops":[],"drops_overflow":false,"zones":[[0,0,1]],"visit":null,"box":{"kind":"none","level":0,"added":0,"box":0,"zero_valid":false,"zero":0,"absent":false,"scooped":false,"lid_off":false,"lid_delta":0,"lid_healed":false,"low_end":false,"recovered_g":0},"config":{"cat_weights":[0,0,0,0,0],"sd_threshold":0,"tare":0,"auto_tare":0,"spike":0,"vibration":0,"activity_off":0,"timeout":0,"box":{"box_g":0,"off_tol":0,"empty_tol":0,"lift":0,"return_tol":0,"top_up_min":0,"scoop_min":0,"scoop_min_s":0,"settle_s":0,"lid_g":0,"lid_tol":30}},"fw":{"project":"p","version":"v"}})";
+static const std::string GOLDEN = R"({"id":1798499958,"ended":1798500000,"clock_valid":true,"duration":42,"samples":3,"stored":3,"long_enough":false,"continued":false,"silent":false,"drops":[],"drops_overflow":false,"zones":[[0,0,1]],"visit":null,"box":{"kind":"none","level":0,"added":0,"box":0,"zero_valid":false,"zero":0,"absent":false,"scooped":false,"lid_off":false,"lid_delta":0,"lid_healed":false,"low_end":false,"recovered_g":0},"config":{"cat_weights":[0,0,0,0,0],"sd_threshold":0,"tare":0,"auto_tare":0,"spike":0,"vibration":0,"activity_off":0,"timeout":0,"box":{"box_g":0,"off_tol":0,"empty_tol":0,"lift":0,"return_tol":0,"top_up_min":0,"scoop_min":0,"scoop_min_s":0,"settle_s":0,"lid_g":0,"lid_tol":30}},"calibration":{"coefficient":0,"tare":0,"at":null,"zero_drift":0},"fw":{"project":"p","version":"v","build":""}})";
 
 /** A box: the journal in flash survives restart(), everything else doesn't. */
 struct Box {
@@ -20,30 +25,74 @@ struct Box {
   std::vector<std::string> sent, tried;
   bool online = true, was_sending = false;
   VisitClock clock{false, 0, 1000};
+  std::set<int> refused;  // visits the broker never takes, by duration
+  bool connected = true, connected_at_try = true;
+  bool refusal_disconnects = false;
+  // The client's copy of a failed visit spoils what is sent within 30 s of it.
+  enum { NO_COPY, COPY_DISCONNECTS, COPY_FILLS_MEMORY } leftover = NO_COPY;
+  uint64_t copy_until = 0;
+  std::function<void()> during;                // while a visit is being sent
+  std::function<void(int, bool)> after_try;    // its duration, and whether it was taken
 
-  explicit Box(uint32_t sectors = 80) { flash() = FakeFlash(sectors); restart(); }
+  explicit Box(uint32_t sectors = 80) { flash() = FakeFlash(sectors); warnings().clear(); restart(); }
   void restart() {
     flash().left = -1;
     store = std::make_unique<VisitStore>();
     store->set_clock([this] { return clock; }, DAY);
+    store->set_can_send([this] { return connected; });
     CHECK(store->setup("visits", [this](const char *d, size_t n) {
       tried.emplace_back(d, n);
       was_sending = store->sending();
-      if (online) sent.emplace_back(d, n);
-      return online;
+      const int duration = duration_of(tried.back());
+      connected_at_try = connected;
+      if (during) during();
+      CHECK(tried.back() == std::string(d, n));  // nobody wrote there meanwhile
+      const bool spoiled = leftover != NO_COPY && clock.up_ms < copy_until;
+      const bool ok = online && !refused.count(duration) && !spoiled;
+      if (ok) sent.emplace_back(d, n);
+      else if (refusal_disconnects || leftover == COPY_DISCONNECTS) connected = false;
+      if (!ok && !(spoiled && leftover == COPY_FILLS_MEMORY)) copy_until = clock.up_ms + 30000;
+      if (after_try) after_try(duration, ok);
+      return ok;
     }));
+  }
+  static int duration_of(const std::string &frame);
+  static std::vector<int> durations(const std::vector<std::string> &frames) {
+    std::vector<int> out;
+    for (auto &f : frames) out.push_back(duration_of(f));
+    return out;
+  }
+  int tries(int duration) const {
+    int n = 0;
+    for (auto &f : tried) n += duration_of(f) == duration;
+    return n;
+  }
+  /** What the shipping task does with nobody waking it: a round every 30 s. */
+  void rounds(int n) {
+    while (n-- > 0) {
+      store->ship();
+      pass(30000);
+    }
   }
   void set_time(int64_t now) { clock.valid = true; clock.now_s = now; }
   void pass(uint64_t ms) { clock.up_ms += ms; clock.now_s += ms / 1000; }
 
   /** A visit that ends now. Without a clock it is held. */
   void visit(int duration, int samples = 20) {
-    static WeightBuffer buf;
+    begin(samples);
+    end(duration, samples);
+  }
+  static WeightBuffer &buffer() { static WeightBuffer b; return b; }
+  void begin(int samples) {
+    WeightBuffer &buf = buffer();
     std::vector<int16_t> codes(samples);
     for (int i = 0; i < samples; i++) codes[i] = static_cast<int16_t>(i * 7);
     ZoneEntry zone{0, 0.0f, SA_SCALE_ABS};
     buf.restore(codes.data(), samples, &zone, 1);
-    CHECK(store->open([](uint32_t off, uint32_t *avail) { return buf.frame_bytes(off, avail); }));
+    CHECK(store->open([](uint32_t off, uint32_t *avail) { return buffer().frame_bytes(off, avail); }));
+  }
+  void end(int duration, int samples) {
+    WeightBuffer &buf = buffer();
     CHECK(store->drain(8 + 2 * samples));
     BoxEvent box{};
     BlobConfig cfg{};
@@ -79,6 +128,7 @@ static long long num(const std::string &json, const std::string &key) {
   if (p == std::string::npos || json.find(k, p + 1) != std::string::npos) return -999;
   return atoll(json.c_str() + p + k.size());
 }
+int Box::duration_of(const std::string &frame) { return static_cast<int>(num(trailer(frame), "duration")); }
 static bool dated(const std::string &j) { return j.find("{\"clock_valid\":true,") == 0; }
 static bool given_up(const std::string &j) {
   size_t p = strlen("{\"clock_valid\":");
@@ -328,6 +378,489 @@ static void entry_from_before_the_update() {
   CHECK(b.sent.size() == 1 && trailer(b.sent.at(0)) == GOLDEN);
 }
 
+using Order = std::vector<int>;
+static const uint64_t HOUR = 3600 * 1000, MINUTE = 60 * 1000;
+
+static void stuck_visit_steps_aside() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20, 30}) b.visit(d);
+  b.refused = {10};
+  const std::string before(flash().bytes.begin(), flash().bytes.begin() + VisitStore::SECTOR);
+  b.rounds(3);
+  CHECK(b.sent.empty() && b.durations(b.tried) == Order({10, 10, 10}) && b.store->pending() == 3);
+  b.rounds(1);
+  CHECK(b.durations(b.sent) == Order({20, 30}) && b.store->pending() == 1 && !b.store->sending());
+  CHECK(before == std::string(flash().bytes.begin(), flash().bytes.begin() + VisitStore::SECTOR));
+}
+static void stuck_visit_is_tried_again() {
+  Box b;
+  b.set_time(NOW);
+  b.clock.up_ms = (1ull << 32) - 5000;
+  for (int d : {10, 20}) b.visit(d);
+  b.refused = {10};
+  b.rounds(4);
+  CHECK(b.durations(b.sent) == Order({20}));
+  b.refused.clear();
+  b.pass(3 * MINUTE);  // 60 s of the 5 minutes went by in the rounds
+  CHECK(b.tries(10) == 3);
+  b.rounds(5);
+  CHECK(b.durations(b.sent) == Order({20, 10}) && b.store->pending() == 0);
+}
+/** Kicked every 10 s for `minutes`: when that visit was tried, in minutes from now. */
+static Order tries_within(Box &b, int duration, int minutes) {
+  Order at;
+  const uint64_t from = b.clock.up_ms;
+  b.after_try = [&](int d, bool) { if (d == duration) at.push_back(int((b.clock.up_ms - from) / MINUTE)); };
+  while (b.clock.up_ms - from < minutes * MINUTE) {
+    b.pass(10000);
+    b.store->ship();
+  }
+  b.after_try = nullptr;
+  return at;
+}
+/** Only visit 10 is left, and it was set aside this moment. */
+static void leave_one_set_aside(Box &b) {
+  b.set_time(NOW);
+  b.visit(10);
+  b.refused = {10};
+  b.rounds(2);
+  b.store->ship();
+  CHECK(b.tries(10) == 3);
+}
+static void retries_get_rarer() {
+  Box b;
+  leave_one_set_aside(b);
+  CHECK(tries_within(b, 10, 200) == Order({5, 15, 35, 75, 135, 195}) && b.store->pending() == 1);
+}
+static void five_minutes_again() {
+  for (bool taken : {true, false}) {
+    Box b;
+    leave_one_set_aside(b);
+    CHECK(tries_within(b, 10, 35) == Order({5, 15, 35}));
+    b.visit(20);
+    if (!taken) b.refused.insert(20);
+    // Taken at once: 5 minutes from the last failure. Set aside after 40 s: 5 minutes from that.
+    const Order at = tries_within(b, 10, 25);
+    CHECK(at == (taken ? Order({5, 15}) : Order({5, 16})));
+    CHECK(b.tries(20) == (taken ? 1 : 7));  // 5 in the first 40 s, 2 passes
+  }
+}
+/** One accepted in the middle of a pass doesn't begin another. */
+static void acceptance_in_a_pass() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20, 30}) b.visit(d);
+  b.online = false;
+  b.rounds(8);
+  b.store->ship();
+  b.online = true;
+  b.refused = {10, 30};
+  b.tried.clear();
+  CHECK(tries_within(b, 10, 14) == Order({5, 10}));
+  CHECK(b.durations(b.tried) == Order({10, 20, 30, 10, 30}) && b.durations(b.sent) == Order({20}));
+}
+/** 10 never goes. Its copy must be gone before the next one gets its only try of the pass. */
+static void leftover_copy() {
+  for (auto kind : {Box::COPY_DISCONNECTS, Box::COPY_FILLS_MEMORY}) {
+    Box b;
+    b.set_time(NOW);
+    for (int d : {10, 20, 30}) b.visit(d);
+    b.online = false;
+    b.rounds(9);
+    CHECK(b.tries(30) == 3);
+    b.online = true;
+    b.refused = {10};
+    b.leftover = kind;
+    b.tried.clear();
+    for (int s = 0; s < 10 * 60; s += 5) {  // back 5 s after each disconnection, and that kicks
+      b.store->ship();
+      b.pass(5000);
+      b.connected = true;
+    }
+    CHECK(b.durations(b.sent) == Order({20, 30}) && b.tries(20) == 1 && b.tries(30) == 1);
+    CHECK(b.tries(10) <= 2 && b.store->pending() == 1);
+    // A new one goes at once.
+    b.tried.clear();
+    b.visit(40);
+    b.copy_until = 0;
+    b.store->ship();
+    CHECK(b.duration_of(b.sent.back()) == 40 && b.tries(40) == 1);
+  }
+}
+static void offline_is_no_failure() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20, 30}) b.visit(d);
+  b.connected = false;
+  b.rounds(100);
+  CHECK(b.tried.empty() && b.store->pending() == 3 && !b.store->sending());
+  b.connected = true;
+  b.rounds(1);
+  CHECK(b.durations(b.sent) == Order({10, 20, 30}) && b.store->pending() == 0);
+}
+static void all_fail() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20, 30}) b.visit(d);
+  b.online = false;
+  b.rounds(20);
+  CHECK(b.sent.empty() && b.store->pending() == 3);
+  for (int d : {10, 20, 30}) CHECK(b.tries(d) >= 3);
+  b.online = true;
+  b.rounds(20);
+  // The last failure came in the middle of a pass: the rest of it goes first.
+  CHECK(b.durations(b.sent) == Order({20, 30, 10}) && b.store->pending() == 0);
+}
+static void restart_forgets_it() {
+  Box b;
+  b.set_time(NOW);
+  b.visit(10);
+  b.refused = {10};
+  b.rounds(4);
+  b.online = false;
+  b.visit(20);
+  CHECK(b.tries(10) == 3);
+  b.tried.clear();
+  b.refused.clear();
+  b.online = true;
+  b.restart();
+  b.rounds(1);
+  CHECK(b.durations(b.tried) == Order({10, 20}) && b.store->pending() == 0);
+}
+static void held_visit_still_waits() {
+  Box b;
+  b.visit(10);
+  b.clock.valid = true;
+  b.clock.now_s = NOW;
+  b.visit(20);
+  b.clock.valid = false;
+  b.rounds(100);
+  CHECK(b.tried.empty() && b.store->pending() == 2 && b.store->held() == 1);
+  b.set_time(NOW + 3000);
+  b.rounds(1);
+  CHECK(b.durations(b.sent) == Order({10, 20}));
+}
+/** The writer comes round to the stuck one's sectors; the visit written there owes nothing to it. */
+static void full_journal_with_one_stuck() {
+  Box b;
+  b.set_time(NOW);
+  b.visit(10);
+  b.refused = {10};
+  b.rounds(3);
+  for (int d : {101, 102, 103, 104}) {
+    b.visit(d, 36000);
+    b.rounds(1);
+    CHECK(b.sent.size() == size_t(d - 100) && b.duration_of(b.sent.back()) == d && b.store->pending() == 1);
+  }
+  CHECK(warnings().find("dropping") == std::string::npos);
+  b.refused = {10, 105};
+  b.visit(105, 36000);
+  CHECK(warnings().find("Journal full: dropping undelivered visit seq 1\n") != std::string::npos);
+  CHECK(b.store->pending() == 1);
+  b.rounds(2);
+  CHECK(b.tries(105) == 2);
+  b.refused.clear();
+  b.rounds(1);
+  CHECK(b.durations(b.sent) == Order({101, 102, 103, 104, 105}) && b.store->pending() == 0);
+}
+/** Connecting, the time and a finished visit each wake the task: that is one round. */
+static void tries_in_quick_succession_count_once() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20}) b.visit(d);
+  b.refused = {10};
+  for (int i = 0; i < 10; i++) {
+    b.store->ship();
+    b.pass(100);
+  }
+  b.refused.clear();
+  b.store->ship();
+  CHECK(b.durations(b.sent) == Order({10, 20}));
+}
+/** Refused by hanging up, and reconnected 5 s later: it neither blocks the others nor uses up their turn. */
+static void refusal_that_ends_the_connection() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20, 30}) b.visit(d);
+  b.refusal_disconnects = true;
+  b.online = false;
+  auto reconnects = [&](int n) {
+    while (n-- > 0) {
+      b.store->ship();
+      b.pass(5000);
+      b.connected = true;
+    }
+  };
+  reconnects(60);
+  for (int d : {10, 20, 30}) CHECK(b.tries(d) >= 3);
+  CHECK(b.sent.empty() && b.store->pending() == 3);
+  b.online = true;
+  b.refused = {10};
+  const int before = b.tries(10);
+  b.pass(HOUR);
+  reconnects(7);
+  CHECK(b.tries(10) == before + 1 && b.sent.empty());
+  reconnects(1);
+  CHECK(b.tries(10) == before + 1 && b.durations(b.sent) == Order({20, 30}) && b.store->pending() == 1);
+}
+/** A new visit doesn't wait for those set aside, and they still get their turn. */
+static void new_visit_goes_before_those_set_aside() {
+  Box b;
+  b.set_time(NOW);
+  for (int d : {10, 20}) b.visit(d);
+  b.online = false;
+  b.rounds(7);
+  b.online = true;
+  b.visit(30);
+  b.store->ship();
+  CHECK(b.durations(b.sent) == Order({30}) && b.store->pending() == 2);
+  b.rounds(121);
+  CHECK(b.durations(b.sent) == Order({30, 10, 20}));
+}
+/** One pass for all, whenever each was set aside, and a failure in it only makes the others wait 35 s. */
+static void those_set_aside_are_tried_together() {
+  Box b;
+  b.set_time(NOW);
+  b.online = false;
+  b.visit(10);
+  b.rounds(3);
+  b.pass(HOUR / 2);
+  for (int d : {20, 30}) b.visit(d);
+  b.rounds(6);
+  b.online = true;
+  b.refused = {10};
+  b.pass(HOUR / 2);
+  b.store->ship();
+  b.pass(34000);
+  b.store->ship();
+  CHECK(b.tries(10) == 4 && b.sent.empty());
+  b.pass(1000);
+  b.store->ship();
+  CHECK(b.tries(10) == 4 && b.durations(b.sent) == Order({20, 30}) && b.store->pending() == 1);
+}
+/** 10 in sector 0 and 20 in sector 1, both set aside, and the writer about to come round to them. */
+static void writer_comes_round(Box &b) {
+  b.set_time(NOW);
+  for (int d : {10, 20}) b.visit(d);
+  b.online = false;
+  b.rounds(6);
+  b.online = true;
+  for (int d : {101, 102, 103, 104}) b.visit(d, 36000);
+  b.store->ship();
+  CHECK(b.durations(b.sent) == Order({101, 102, 103, 104}) && b.store->pending() == 2);
+  CHECK(b.store->head_sector() + VisitStore::MAX_ENTRY > b.store->sectors());
+  b.pass(HOUR);
+}
+static void visit_ends_while_another_is_sent() {
+  for (bool taken : {true, false}) {
+    Box b;
+    writer_comes_round(b);
+    // 20 goes first, so that only 10 is waiting where the writer comes round.
+    b.refused = {10};
+    b.rounds(3);
+    CHECK(b.duration_of(b.sent.back()) == 20 && b.store->pending() == 1);
+    b.pass(HOUR);
+    if (taken) b.refused.clear();
+    b.sent.clear();
+    b.during = [&] {
+      b.during = nullptr;
+      CHECK(b.duration_of(b.tried.back()) == 10 && b.store->sending());
+      for (int i = 0; i < 10; i++) b.store->step(0);
+      b.visit(50, 9000);
+      for (int i = 0; i < 10; i++) b.store->step(0);
+    };
+    b.store->ship();
+    CHECK(b.durations(b.sent) == (taken ? Order({10, 50}) : Order({50})));
+    CHECK(b.store->pending() == !taken && warnings().find("dropping") == std::string::npos);
+    b.refused.clear();
+    b.online = b.connected = true;
+    b.pass(HOUR);
+    b.rounds(3);
+    CHECK(b.durations(b.sent) == (taken ? Order({10, 50}) : Order({50, 10})) && b.store->pending() == 0);
+    b.restart();
+    b.rounds(1);
+    CHECK(b.sent.size() == 2);
+  }
+}
+/** What the open visit may still grow into isn't sent: it would change on the way. */
+static void nothing_is_sent_from_under_an_open_visit() {
+  Box b;
+  writer_comes_round(b);
+  b.sent.clear();
+  b.tried.clear();
+  b.begin(9000);
+  CHECK(b.store->pending() == 1);  // 10 had to make room, 20 is next
+  b.during = [&] { b.store->drain(8 + 2 * 9000); };
+  b.store->ship();
+  CHECK(b.tried.empty());
+  b.during = nullptr;
+  b.store->discard();
+  b.store->ship();
+  CHECK(b.durations(b.sent) == Order({20}) && b.store->pending() == 0);
+}
+static void works_without_set_clock_and_set_can_send() {
+  flash() = FakeFlash();
+  { Box b; b.set_time(NOW); b.online = false; for (int d : {10, 20}) b.visit(d); }
+  VisitStore store;
+  Order tried;
+  CHECK(store.setup("visits", [&](const char *d, size_t n) {
+    tried.push_back(Box::duration_of(std::string(d, n)));
+    return tried.back() != 10;
+  }));
+  for (int i = 0; i < 4; i++, fake_timer_us() += 30 * 1000000ll) store.ship();
+  CHECK(tried == Order({10, 10, 10, 20}) && store.pending() == 1);
+  fake_timer_us() += 300 * 1000000ll;
+  store.ship();
+  CHECK(tried.size() == 5 && tried.back() == 10);
+}
+/** Anything at once, against a plain list of what must still be there. */
+static void random_days() {
+  int dropped = 0, late = 0;
+  const int failed_before = fails;
+  for (uint32_t seed = 1; seed <= 100; seed++) {
+    std::mt19937 rng(seed);
+    auto chance = [&](int percent) { return int(rng() % 100) < percent; };
+    Box b;
+    b.set_time(NOW);
+    struct Known {
+      uint32_t seq; int samples; uint32_t sectors_before;
+      bool held; uint64_t ended_ms;
+      // As the rules have it, in whole seconds: failures, the last one counted, the last two tries.
+      int fails = 0; uint64_t counted_s = 0, tried_s = 0, tried_before_s = 0;
+      bool aside() const { return fails >= 3; }
+    };
+    std::map<int, Known> waiting;  // by duration, which also numbers the visits
+    std::map<int, int> samples_of;
+    uint32_t seq = 1, sectors = 0;
+    size_t seen = 0;
+    int next = 1;
+    const bool big = seed % 2;
+    uint64_t failed_s = 0;
+    bool round_ended = false;
+    int failed_in_a_row = 0;  // of those set aside, since one was taken or newly set aside
+    /** Those that may go: none past one still waiting for its time. */
+    auto can_go = [&] {
+      std::vector<std::pair<int, Known *>> out;
+      for (auto &w : waiting) {
+        if (w.second.held) break;
+        out.push_back({w.first, &w.second});
+      }
+      return out;
+    };
+    auto oldest = [&](bool aside) {
+      for (auto &w : can_go()) if (w.second->aside() == aside) return w.first;
+      return 0;
+    };
+    b.after_try = [&](int d, bool ok) {
+      const uint64_t now = b.clock.up_ms / 1000;
+      CHECK(b.connected_at_try && waiting.count(d));
+      Known &v = waiting[d];
+      if (!v.aside()) {
+        CHECK(oldest(false) == d);
+      } else {
+        CHECK(oldest(false) == 0 && now - failed_s >= 35);
+        for (auto &w : can_go()) CHECK(!w.second->aside() || w.second->tried_s >= v.tried_before_s);
+      }
+      if (ok) {
+        for (auto &w : waiting) late += w.first < d;
+        waiting.erase(d);
+        failed_in_a_row = 0;
+        return;
+      }
+      failed_s = now;
+      if (v.aside()) {
+        failed_in_a_row++;
+        v.tried_before_s = v.tried_s;
+      } else if (round_ended = true; v.fails == 0 || now - v.counted_s >= 20) {
+        v.counted_s = now;
+        if (++v.fails == 3) failed_in_a_row = 0;
+      }
+      v.tried_s = now;
+    };
+    auto ship = [&] {
+      for (auto &w : waiting)
+        if (b.clock.valid || b.clock.up_ms - w.second.ended_ms >= DAY) w.second.held = false;
+      round_ended = false;
+      b.store->ship();
+      if (!b.connected || !b.online) return;
+      // The link is good: what still waits is behind a failure that ended the round, or not due yet.
+      if (oldest(false)) {
+        CHECK(round_ended);
+      } else if (oldest(true)) {
+        CHECK(b.clock.up_ms / 1000 - failed_s < std::min(3600, 300 << std::min(failed_in_a_row, 4)));
+      }
+    };
+    auto check = [&] {
+      for (; seen < b.sent.size(); seen++) {
+        const int d = b.duration_of(b.sent[seen]);
+        uint32_t n;
+        memcpy(&n, b.sent[seen].data() + 4, 4);
+        CHECK(int(n) == samples_of[d] && trailer(b.sent[seen]).back() == '}');
+      }
+      CHECK(b.store->pending() == int(waiting.size()));
+    };
+    for (int step = 0; step < 400; step++) {
+      const int what = rng() % 100;
+      if (what < 25) {
+        const int samples = big && chance(20) ? 36000 : 3 + rng() % 4000;
+        warnings().clear();
+        const uint32_t before = sectors;
+        b.visit(next, samples);
+        sectors += (2 * samples + 1300 + VisitStore::SECTOR - 1) / VisitStore::SECTOR;  // 1300: header and trailer
+        for (auto it = waiting.begin(); it != waiting.end();) {
+          const std::string line = "dropping undelivered visit seq " + std::to_string(it->second.seq) + "\n";
+          if (warnings().find(line) == std::string::npos) { ++it; continue; }
+          // Only once the writer has come round: all sectors, less what a wrap skips.
+          CHECK(sectors - it->second.sectors_before >= 80 - VisitStore::MAX_ENTRY);
+          it = waiting.erase(it);
+          dropped++;
+        }
+        waiting[next] = {seq++, samples, before, !b.clock.valid, b.clock.up_ms};
+        samples_of[next] = samples;
+        if (chance(15)) b.refused.insert(next);
+        next++;
+      } else if (what < 80) {
+        ship();
+      } else if (what < 86) {
+        b.connected = !b.connected;
+      } else if (what < 91) {
+        b.online = !b.online;
+      } else if (what < 94) {
+        b.refused.clear();
+      } else if (what < 96) {
+        b.clock.valid = !b.clock.valid;
+      } else if (what < 98) {
+        b.clock.up_ms = 1000;
+        b.restart();
+        failed_s = failed_in_a_row = 0;
+        for (auto &w : waiting) w.second = {w.second.seq, w.second.samples, w.second.sectors_before, false, 0};
+      }
+      b.refusal_disconnects = chance(30);
+      b.pass(chance(5) ? HOUR : rng() % 60000);
+      check();
+    }
+    // Everything works again: all of it is there within the hour.
+    b.clock.valid = b.online = b.connected = true;
+    b.refusal_disconnects = false;
+    b.refused.clear();
+    for (int i = 0; i < 125; i++) {
+      ship();
+      b.pass(30000);
+    }
+    check();
+    CHECK(waiting.empty() && b.store->pending() == 0);
+    b.sent.clear();
+    seen = 0;
+    b.after_try = nullptr;
+    b.restart();
+    b.rounds(1);
+    CHECK(b.sent.empty() && b.store->pending() == 0);
+    if (fails != failed_before) { printf("seed %u\n", seed); return; }
+  }
+  CHECK(dropped > 0 && late > 0);  // or it tried nothing
+}
+
 int main() {
   clock_set_gives_todays_bytes();
   held_then_dated();
@@ -346,6 +879,25 @@ int main() {
   full_journal_drops_the_held_one();
   more_held_than_rows();
   entry_from_before_the_update();
+  stuck_visit_steps_aside();
+  stuck_visit_is_tried_again();
+  retries_get_rarer();
+  five_minutes_again();
+  acceptance_in_a_pass();
+  leftover_copy();
+  offline_is_no_failure();
+  all_fail();
+  restart_forgets_it();
+  held_visit_still_waits();
+  full_journal_with_one_stuck();
+  tries_in_quick_succession_count_once();
+  refusal_that_ends_the_connection();
+  new_visit_goes_before_those_set_aside();
+  those_set_aside_are_tried_together();
+  visit_ends_while_another_is_sent();
+  nothing_is_sent_from_under_an_open_visit();
+  works_without_set_clock_and_set_can_send();
+  random_days();
   if (fails) return printf("%d FAILED\n", fails), 1;
   puts("ALL OK");
 }

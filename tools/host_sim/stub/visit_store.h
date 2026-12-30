@@ -13,6 +13,7 @@ class VisitStore {
   using FrameSource = std::function<const uint8_t *(uint32_t, uint32_t *)>;
   void kick() {}
   void set_clock(std::function<VisitClock()>, uint64_t) {}
+  void set_can_send(std::function<bool()>) {}
   int held() const { return getenv("SIM_HELD") ? atoi(getenv("SIM_HELD")) : 0; }
   int pending() const { return 0; }
   bool sending() const { return getenv("SIM_SENDING") != nullptr; }

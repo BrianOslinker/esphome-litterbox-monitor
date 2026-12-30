@@ -35,6 +35,16 @@ static void settings() {
   assert(one("cat3_kg", 5) == NO && one("empty_box_g", 1680) == NO);
   assert(one("box_g", 1690) == YES && one("lid_g", 491) == YES && one("lid_g", 0) == YES);  // 0: no lid
   assert(one("box_g", 0) == NO && one("box_g", 1.69f) == NO && one("lid_g", -1) == NO && one("lid_g", 2001) == NO);
+  assert(one("auto_box_weight", 1) == NO && one("auto_full_litter", 0) == NO);
+  {
+    SettingsOrder b;
+    b.take_bool("auto_box_weight", true);
+    assert(judge(b) == YES && b.auto_box_weight == 1 && b.auto_full_litter == -1);
+    b.take_bool("auto_full_litter", false);
+    assert(judge(b) == YES && b.auto_full_litter == 0);
+    b.take_bool("litter_full_kg", true);
+    assert(judge(b) == NO);
+  }
   // One bad value refuses the good ones with it.
   SettingsOrder o;
   o.take("litter_full_kg", 4.6f);

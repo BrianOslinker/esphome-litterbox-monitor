@@ -18,6 +18,8 @@
 #include <cstdint>
 #include <cstring>
 
+#include "box_setup.h"
+
 namespace box {
 
 /** What came of an order. Kept in flash: the numbers never change. */
@@ -62,28 +64,38 @@ struct SettingsOrder {
   float deep_clean_days = NAN;
   float cat_kg[ORDER_CATS] = {NAN, NAN};
   float box_g = NAN, lid_g = NAN;  // the empty box with its lid; the lid
+  int8_t auto_box_weight = -1;     // -1 = not in the order, 0 = off, 1 = on
+  int8_t auto_full_litter = -1;    // -1 = not in the order, 0 = off, 1 = on
   /** Everything in it was a value this firmware knows, within its limits. */
   bool good = true;
 
   /** Takes one of its values; NAN for one that is no number. */
   void take(const char *key, float v) {
-    if (strcmp(key, "litter_full_kg") == 0) set_(litter_full_kg, v, 0.1f, 20.0f);
-    else if (strcmp(key, "deep_clean_days") == 0) set_(deep_clean_days, roundf(v) == v ? v : NAN, 7.0f, 30.0f);
-    else if (strcmp(key, "cat1_kg") == 0) set_(cat_kg[0], v, 1.0f, 20.0f);
-    else if (strcmp(key, "cat2_kg") == 0) set_(cat_kg[1], v, 1.0f, 20.0f);
-    else if (strcmp(key, "box_g") == 0) set_(box_g, v, 500.0f, 5000.0f);
-    else if (strcmp(key, "lid_g") == 0) set_(lid_g, v, 0.0f, 2000.0f);
+    if (strcmp(key, "litter_full_kg") == 0) set_(litter_full_kg, v, v >= 0.1f && v <= 20.0f);
+    else if (strcmp(key, "deep_clean_days") == 0) set_(deep_clean_days, v, roundf(v) == v && v >= 7.0f && v <= 30.0f);
+    // An order can't clear a cat: no 0.
+    else if (strcmp(key, "cat1_kg") == 0) set_(cat_kg[0], v, v >= 1.0f && good_cat_kg(v));
+    else if (strcmp(key, "cat2_kg") == 0) set_(cat_kg[1], v, v >= 1.0f && good_cat_kg(v));
+    else if (strcmp(key, "box_g") == 0) set_(box_g, v, good_box_g(v));
+    else if (strcmp(key, "lid_g") == 0) set_(lid_g, v, good_lid_g(v));
+    else good = false;
+  }
+
+  /** Takes one of its boolean switches. */
+  void take_bool(const char *key, bool v) {
+    if (strcmp(key, "auto_box_weight") == 0) auto_box_weight = v ? 1 : 0;
+    else if (strcmp(key, "auto_full_litter") == 0) auto_full_litter = v ? 1 : 0;
     else good = false;
   }
 
   bool empty() const {
     return std::isnan(litter_full_kg) && std::isnan(deep_clean_days) && std::isnan(cat_kg[0]) && std::isnan(cat_kg[1]) &&
-           std::isnan(box_g) && std::isnan(lid_g);
+           std::isnan(box_g) && std::isnan(lid_g) && auto_box_weight < 0 && auto_full_litter < 0;
   }
 
  private:
-  void set_(float &to, float v, float min, float max) {
-    if (v >= min && v <= max) to = v;
+  void set_(float &to, float v, bool ok) {
+    if (ok) to = v;
     else good = false;
   }
 };

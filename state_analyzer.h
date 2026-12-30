@@ -643,6 +643,8 @@ class StateAnalyzer {
   }
 
   AnalyzerState current_state() const { return state_; }
+  /** A known cat has been on in this event. */
+  bool cat_seen() const { return cat_seen_; }
 
   /**
    * Level the visit was measured from, relative to the event's tare: the
@@ -1146,6 +1148,15 @@ class BoxMonitor {
   }
 
   /**
+   * Between events, from someone who knows: the box stands at `level_g` with its lid on. The
+   * lid can go back on while the box is off the board, and then the tracker doesn't see it.
+   */
+  void lid_is_on(float level_g) {
+    lid_off_ = pl_lid_off_ = ev_lid_off_ = lid_on_pending_ = lid_off_filled_ = false;
+    lid_ref_g_ = level_g;
+  }
+
+  /**
    * Scale noise probe: for `samples` readings (box left untouched) record the
    * 1 s spread, and its largest value in each settle_s slice, to size
    * inert_sigma_g for this board.
@@ -1610,7 +1621,13 @@ class BoxMonitor {
     pl_lid_off_ = lid_off_;
     int trans_len = pl_start_ - last_level_end_n_;
     if (ref_stale_ && !below_box(g)) {
-      // Back from being away: start over from here, lid as it was.
+      // Back from being away: start over from here, lid as it was — unless the lid
+      // was marked off and the box returned near its lid-on level with nothing added.
+      if (cfg_.lid_g > 0.0f && lid_off_ && !lid_off_filled_ && !std::isnan(lid_ref_g_) &&
+          g >= lid_ref_g_ - (cfg_.lid_g - cfg_.lid_tol_g) && g <= lid_ref_g_ + cfg_.top_up_min_g) {
+        lid_off_ = pl_lid_off_ = lid_on_pending_ = false;
+        lid_healed_ = true;
+      }
       ref_stale_ = false;
       lid_ref_g_ = with_lid(g, lid_off_);
       last_level_g_ = box_level_g_ = g;

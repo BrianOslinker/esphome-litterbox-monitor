@@ -158,6 +158,10 @@ Needs ESPHome 2025.12 or newer.
 
 ## Calibration
 
+The box has a page for this: open `http://<the box's address>/setup` on your
+phone. It guides you through the calibration, then the box, lid and cat weights,
+and records no visits meanwhile. The buttons below still work.
+
 1. Gather calibration weights adding up to roughly what the cells will
    carry day to day — box + litter + cat (~20 kg on the XL build) — and
    measure them to the nearest gram in batches your kitchen scale is
@@ -312,6 +316,7 @@ That's it — the monitor is ready to use.
   - Parameters: `cat` (int, 1-5), `weight` (float, kg, 1-20; 0 clears the slot)
   - Example: To set Cat 1's weight to 5.2kg, call `set_cat_weight` with `cat=1`, `weight=5.2`.
   - Answers with an error when the cat or the weight is out of range.
+  - During a visit the weight is stored when the visit ends.
 - `get_cats`: List the cats you named, with the number `set_cat_weight` takes
   for each and its stored weight.
   - Returns: `{"match_tolerance": 0.1, "cats": [{"id": 1, "name": "Cat 1", "weight": 5.2}]}`,

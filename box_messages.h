@@ -127,11 +127,16 @@ struct MainsFacts {
   bool cal_page;     // it serves /calibrate
   int missing_mask;  // cells that don't answer, a bit each
   bool base_unstable;
-  float wobble_g;  // of the last visit long enough to say
+  float wobble_g;         // of the last visit long enough to say
+  float measured_box_g;   // empty box weighed at the last deep clean; NAN = none yet
+  float chip_temp_c;      // ESP32 internal temperature sensor; NAN = unknown
+  float litter_added_g;   // litter poured in the last top-up or deep clean; NAN = unknown
+  bool auto_box_weight;   // deep cleans update Empty Box Weight automatically
+  bool auto_full_litter;  // refills past full raise Full Litter Weight automatically
 };
 
 /** Holds mains_stats_json() with every field at its longest (host test). */
-static const size_t MAINS_STATS_LEN = 1536, MAINS_LIVE_LEN = 128;
+static const size_t MAINS_STATS_LEN = 1536, MAINS_LIVE_LEN = 160;
 
 /** For ${mqtt_topic}/stats, kept by the broker. */
 inline void mains_stats_json(char *buf, size_t len, const CheckIn &c, const MainsFacts &f) {
@@ -151,6 +156,11 @@ inline void mains_stats_json(char *buf, size_t len, const CheckIn &c, const Main
   jnum(p, end, "missing_cells_mask", f.missing_mask, 0);
   jbool(p, end, "base_unstable", f.base_unstable);
   jnum(p, end, "wobble_g", f.wobble_g, 0);
+  jnum(p, end, "measured_box_g", f.measured_box_g, 0);
+  jnum(p, end, "chip_temp_c", f.chip_temp_c, 1);
+  jnum(p, end, "litter_added_g", f.litter_added_g, 0);
+  jbool(p, end, "auto_box_weight", f.auto_box_weight);
+  jbool(p, end, "auto_full_litter", f.auto_full_litter);
   jclose(p, buf);
 }
 
@@ -194,16 +204,19 @@ inline void mains_page_json(char *buf, size_t len, const CheckIn &c, const Mains
   jstr(p, end, "fw", c.fw);
   jnum(p, end, "uptime", f.uptime_s, 0);
   jstr(p, end, "reset", f.reset_reason);
+  jstr(p, end, "cal", "/setup");  // components/setup_page
   jclose(p, buf);
 }
 
 /** For ${mqtt_topic}/live, not kept. `litter_kg`: NAN unless the box is at rest with its lid on. */
-inline void mains_live_json(char *buf, size_t len, float kg, float litter_kg, bool cat_inside, const char *box_state) {
+inline void mains_live_json(char *buf, size_t len, float kg, float litter_kg, bool cat_inside, const char *box_state,
+                            float tared_g = NAN) {
   char *p = buf, *end = buf + len - 1;
   jput(p, end, "{");
   jnum(p, end, "kg", kg, 3);
   jnum(p, end, "litter_kg", cat_inside ? NAN : litter_kg, 3);
   jbool(p, end, "cat_inside", cat_inside);
+  jnum(p, end, "tared_g", tared_g, 0);
   // The app refuses the whole message if this is null.
   if (box_state) jstr(p, end, "box_state", box_state);
   jclose(p, buf);
@@ -226,7 +239,8 @@ inline uint32_t fingerprint(const CheckIn &c, const MainsFacts &f) {
   jput(p, end, "%d,%.0f,%.2f,%.3f,%.0f,%u,%.0f,%.2f,%.2f,%.0f,%.0f,", c.pending, c.waste_g, c.litter_kg, c.litter_full_kg, c.visits,
        static_cast<unsigned>(c.deep_clean_due), c.deep_clean_days, c.cat_kg[0], c.cat_kg[1], c.box_g, c.lid_g);
   for (const char *s : {c.set_id, c.set_result, c.clean_id, c.clean_result, f.box_state}) jput(p, end, "%s,", s ? s : "");
-  jput(p, end, "%d,%d,%d", f.scale_problem, f.base_unstable, f.missing_mask);
+  jput(p, end, "%d,%d,%d,%.0f,%.0f,%d,%d", f.scale_problem, f.base_unstable, f.missing_mask, f.measured_box_g,
+       f.litter_added_g, f.auto_box_weight, f.auto_full_litter);
   uint32_t h = 2166136261u;
   for (const char *q = text; q < p; q++) h = (h ^ static_cast<uint8_t>(*q)) * 16777619u;
   return h;

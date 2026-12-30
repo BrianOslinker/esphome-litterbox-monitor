@@ -29,6 +29,7 @@
 #include "state_analyzer.h"
 #include "visit_time.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -39,6 +40,16 @@
 struct SampleDrop {
   int index;        // the sample that arrived late
   uint16_t gap_ms;  // since the previous accepted sample
+};
+
+/** How counts became weight: for telling a change in a cat from one in the scale. */
+struct BlobCalibration {
+  float coefficient;       // counts/kg, 1 = never calibrated
+  float tare;              // counts with nothing on the scale
+  time_t at;               // 0 = unknown
+  float zero_drift_g;      // at the last check of the empty scale, NAN = never checked
+  const float *trims = nullptr;  // one per cell, only where each cell has its own chip
+  int trim_count = 0;
 };
 
 /** Everything finalize() ran under that is not in StateResult or BoxEvent. */
@@ -52,6 +63,7 @@ struct BlobConfig {
   int activity_off_s;
   int event_timeout_s;
   BoxConfig box;
+  BlobCalibration calibration;
 };
 
 struct BlobEnd {
@@ -70,6 +82,7 @@ struct BlobEnd {
   const BoxEvent *box;
   const char *project;
   const char *version;
+  const char *build = "";  // which firmware exactly: `version` is the same for all of them
 };
 
 /** Takes the next `n` bytes of the frame; false stops the writer. */
@@ -184,6 +197,12 @@ class VisitRecorder {
 
   static const char *b(bool v) { return v ? "true" : "false"; }
 
+  /** `nan` and `inf` aren't JSON: one would make the whole trailer unreadable. */
+  static void num(Cursor &w, const char *key, float v) {
+    if (std::isfinite(v)) w.printf("\"%s\":%.9g", key, v);
+    else w.printf("\"%s\":null", key);
+  }
+
   void trailer_(Cursor &w, const WeightBuffer &buf, const BlobEnd &e, const BlobConfig &c) const {
     if (e.hold) {
       w.printf("%s", HELD_HEAD);
@@ -245,7 +264,22 @@ class VisitRecorder {
     if (c.box.dig_s > 0) w.printf(",\"dig_s\":%d", c.box.dig_s);
     w.printf("}},");
 
-    w.printf("\"fw\":{\"project\":\"%s\",\"version\":\"%s\"}}", e.project, e.version);
+    const BlobCalibration &cal = c.calibration;
+    w.printf("\"calibration\":{");
+    num(w, "coefficient", cal.coefficient);
+    w.printf(",");
+    num(w, "tare", cal.tare);
+    if (cal.at > 0) w.printf(",\"at\":%lld,", static_cast<long long>(cal.at));
+    else w.printf(",\"at\":null,");
+    num(w, "zero_drift", cal.zero_drift_g);
+    if (cal.trims) {
+      w.printf(",\"trims\":[");
+      for (int i = 0; i < cal.trim_count; i++) w.printf(i ? ",%.9g" : "%.9g", cal.trims[i]);
+      w.printf("]");
+    }
+    w.printf("},");
+
+    w.printf("\"fw\":{\"project\":\"%s\",\"version\":\"%s\",\"build\":\"%s\"}}", e.project, e.version, e.build);
   }
 
   time_t id_ = 0;

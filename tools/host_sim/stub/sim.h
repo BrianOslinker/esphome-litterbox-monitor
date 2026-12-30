@@ -7,6 +7,11 @@
 //   <seconds> stuck               the HX711 repeats one value exactly
 //   press <button name>
 //   order <settings|clean> [json]   from the app; without json it is withdrawn
+//   order calibration {"zero":81000,"per_kg":20000}   as the setup page saves one
+//   order hold on|off|sure|touch    the setup page: start, finish, finish anyway, in use
+//   order cat {"slot":0,"kg":5.9}   a cat's weight, slot from 0
+//   order box {"g":1700,"measured":true}   the empty box: typed in, or weighed on the setup page
+//   order page_box {"g":"1690","measured":"1"}        POST /setup/box, judged as the component does
 //   order reconnect                 the broker is back
 // At the end the process stops as SIM_END says: power (nothing flushed) or
 // restart (clean shutdown). SIM_RESET is the reset reason: power or software.
