@@ -8,6 +8,15 @@ boxes well.
 This is what I noticed, what I could send you and what I'd like to ask. I only
 read the code, I haven't built it yet.
 
+## Where everything is
+
+| What | Where |
+| --- | --- |
+| What I'd take and keep, and why | [My plan](MODULARITY-PLAN.md) |
+| Mains firmware | [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains), [what I changed](https://github.com/BrianOslinker/esphome-litterbox-monitor/blob/share/mains/docs/SHARED-CHANGES.md) |
+| Battery firmware | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) |
+| My Pet Assistant | [`showcase`](https://github.com/BrianOslinker/cat-health/tree/showcase), [guide](https://github.com/BrianOslinker/cat-health/blob/showcase/docs/showcase/README.md), [demo](https://brianoslinker.github.io/cat-health/) |
+
 ## Pieces I could send
 
 Each would be a pull request of its own. The first four are in the firmware my
@@ -17,7 +26,7 @@ computer so far. The file names are suggestions.
 | Piece                 | File                                                      | Lines | What it does                                                  |
 | --------------------- | --------------------------------------------------------- | ----- | ------------------------------------------------------------- |
 | Confirmed visits      | `components/litterbox_mqtt/mqtt_confirm.h`                | 49    | A visit counts as sent once the broker has it                 |
-| Averaged calibration  | `components/scale_source/`, 3 small headers               | 150   | The mean of a few seconds and its noise, for one chip or four |
+| Averaged calibration  | `components/scale_source/`, 3 small headers               | 150   | The mean of a few seconds and its noise. One chip now, room for four |
 | Visits without a clock | `components/litterbox/visit_time.h`                      | 55    | Holds a visit until the clock is set. Also changes `visit_store.h` |
 | Totals after a restart | In my YAML now, would become a header                    | -     | Brings waste, visits and litter back when that is safe        |
 | One chip              | `packages/scale-hx711.yaml`                               | -     | The HX711, out of the board files                             |
