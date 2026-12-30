@@ -1,4 +1,4 @@
-# Notes on `modularity`
+# Moving to `modularity`: findings, offers and questions
 
 I read `modularity` and the MQTT draft at `272b9df`, and plan to move both my
 boxes onto `components/litterbox`. The small packages, adding cats without
