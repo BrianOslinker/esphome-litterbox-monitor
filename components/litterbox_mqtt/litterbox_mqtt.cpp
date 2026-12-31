@@ -2,13 +2,12 @@
 
 #include <algorithm>
 
-#include <esp_app_desc.h>
-
 #include "esphome/core/application.h"
 #include "esphome/core/log.h"
 #ifdef USE_WIFI
 #include "esphome/components/wifi/wifi_component.h"
 #endif
+#include "mqtt_confirm.h"
 
 namespace esphome::litterbox {
 
@@ -19,20 +18,23 @@ static constexpr uint32_t LOOK_MS = 2000;  // for news to put in `stats`
 static constexpr uint32_t LIVE_MS = 1000;
 /** This long after connecting, what the broker kept has come. */
 static constexpr uint32_t SETTLED_MS = 10000;
+/** A scoop takes the reading as zero only once it could for this long. */
+static constexpr uint32_t REST_MS = 3000;
 /** More than there are topics, with five cats. */
 static constexpr size_t MAX_TASKS = 16;
 
 LitterboxMqtt::LitterboxMqtt(Litterbox *box, mqtt::MQTTClientComponent *client, const std::string &topic)
     : box_(box), client_(client), root_(topic + "/"), visit_topic_(topic + "/visit/last") {
   box->set_visit_sink([this](const char *data, size_t len) {
+    if (this->confirm_visits_)
+      return mqtt_publish_confirmed(*this->client_, this->visit_topic_.c_str(), data, len, true);
     return this->client_->publish(this->visit_topic_.c_str(), data, len, 0, true);
   });
+  box->set_visit_sink_ready([this]() { return this->client_->is_connected(); });
 }
 
 void LitterboxMqtt::setup() {
   this->repeats_.load();
-  const uint8_t *sha = esp_app_get_description()->app_elf_sha256;
-  snprintf(this->fw_, sizeof(this->fw_), "%02x%02x%02x%02x", sha[0], sha[1], sha[2], sha[3]);
 
   this->client_->set_on_connect([this](bool) { this->on_connect_(); });
   for (const char *filter : {"settings/+/set", "cats/+/set", "actions/+/run"})
@@ -51,6 +53,7 @@ void LitterboxMqtt::on_connect_() {
 }
 
 void LitterboxMqtt::loop() {
+  if (!this->box_->can_be_zeroed()) this->moved_ms_ = millis();
   // What hasn't begun could be withdrawn unheard. The broker sends it again if not.
   if (!this->client_->is_connected())
     std::erase_if(this->tasks_, [](const Task &task) { return task.step == Step::JUDGE; });
@@ -72,6 +75,8 @@ void LitterboxMqtt::loop() {
     this->repeats_.value.clear();
     this->repeats_.save();
   }
+  // Not while a visit is being sent: they would fill the queue.
+  if (get_visit_store().sending()) return;
   if (now - this->live_ms_ >= LIVE_MS) this->send_live_();
   if (!this->stats_sent_ || now - this->looked_ms_ >= LOOK_MS) this->send_stats_();
 }
@@ -158,6 +163,9 @@ void LitterboxMqtt::judge_(Task &task) {
   box.calibrating = this->box_->calibrating();
   box.knows_cat = this->box_->cat_place(c.cat) >= 0;
   box.knows_new_name = this->box_->cat_place(c.new_name) >= 0;
+  box.event_open = this->box_->event_open();
+  box.setting_up = this->box_->setting_up();
+  box.rested = millis() - this->moved_ms_ >= REST_MS;
 
   const Answer answer = judge(c, box);
   task.waits = answer.verdict == Verdict::WAIT;
@@ -176,8 +184,17 @@ void LitterboxMqtt::begin_(Task &task) {
   switch (c.ask) {
     case Ask::LITTER_FULL_KG: box->full_litter_weight()->change(c.value); break;
     case Ask::DEEP_CLEAN_DAYS: box->litter_change_interval()->change(c.value); break;
-    case Ask::BOX_G: box->empty_box_weight()->change(c.value); break;
+    case Ask::BOX_G: box->set_empty_box(c.value, false); break;
     case Ask::CLASSIFICATION_G: box->classification_threshold()->change(c.value); break;
+    case Ask::LID_G: box->lid_weight()->change(c.value); break;
+    case Ask::AUTO_BOX_WEIGHT:
+      box->set_auto_box_weight(c.value == 1);
+      box->save_auto_switches();
+      break;
+    case Ask::AUTO_FULL_LITTER:
+      box->set_auto_full_litter(c.value == 1);
+      box->save_auto_switches();
+      break;
 
     case Ask::CAT_KG: box->set_cat_weight(box->cat_place(c.cat), c.value); break;
     case Ask::RENAME_CAT: box->rename_cat(c.cat, c.new_name); break;
@@ -235,7 +252,7 @@ void LitterboxMqtt::send_stats_() {
   Stats s;
   s.name = App.get_friendly_name().c_str();
   s.project = App.get_name().c_str();
-  s.fw = this->fw_;
+  s.fw = running_build();
   s.power = "mains";
   s.at = this->box_->now();
   s.heartbeat_s = HEARTBEAT_S;
@@ -264,6 +281,13 @@ void LitterboxMqtt::send_stats_() {
   s.last_maintenance = maintenance_stats(box.last_maintenance);
   s.measured_box_g = box.measured_box_g;
   s.wobble_g = box.wobble_g;
+  s.scale_problem = this->box_->scale_problem();
+  s.lid_g = this->box_->lid_weight()->state;
+  s.auto_box_weight = this->box_->auto_box_weight();
+  s.auto_full_litter = this->box_->auto_full_litter();
+  s.cal_page = this->cal_page_;
+  if (this->chip_temp_) s.chip_temp_c = this->chip_temp_->state;
+  if (this->reset_reason_ && !this->reset_reason_->state.empty()) s.reset_reason = this->reset_reason_->state.c_str();
   s.uptime_s = (uint32_t) (millis_64() / 1000);
 
   const Message message = stats_json(this->buf_, sizeof(this->buf_), s);
@@ -284,7 +308,10 @@ void LitterboxMqtt::send_live_() {
   const BoxStatus box = this->box_->status();
   Live live;
   live.kg = box.scale_kg;
-  live.litter_kg = box.litter_now_kg;
+  // Uncalibrated or silent, the readings aren't weights.
+  const bool answers = this->box_->calibration().valid() && !this->box_->scale_silent();
+  if (answers && this->box_->weighs_litter()) live.litter_kg = box.litter_now_kg;
+  live.tared_g = answers ? box.tared_kg * 1000.0f : NAN;
   live.cat_inside = box.cat_inside;
   live.box_state = box.box_state;
   live.still = box.still;

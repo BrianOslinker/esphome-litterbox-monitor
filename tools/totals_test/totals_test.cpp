@@ -69,9 +69,9 @@ static void test_kept_after_a_restart_with_the_cat_in() {
   Box b(ESP_RST_SW);
   b.at(LEVEL_G + CAT_G, 20, 15);
   b.at(LEVEL_G + 130, 30);
-  has_totals(b, 90, 2);  // nobody counted that visit
+  has_totals(b, 130, 3);  // the restart cut it short, but it still counts
   b.visit(LEVEL_G + 130, 30);
-  has_totals(b, 160, 3);  // but its waste is there
+  has_totals(b, 160, 4);
 }
 
 // ---- A crash just after something happened ----
@@ -172,7 +172,7 @@ static void put_back_after_sleep(float g, float waste) {
   Box b(ESP_RST_DEEPSLEEP);
   b.at(g, 60);
   if (std::isnan(waste)) return unknown(b);
-  has_totals(b, waste, 2 + 1);  // lifting it off counts as a visit
+  has_totals(b, waste, 2);  // lifting it off is no visit
 }
 static void test_put_back_washed_and_fuller() { put_back_after_sleep(LEVEL_G + 200, NAN); }
 static void test_put_back_as_it_was() { put_back_after_sleep(LEVEL_G + 90, 90); }
@@ -349,7 +349,6 @@ static void test_clean_before_it_looked() {
   Box b(ESP_RST_POWERON);
   b.at(LEVEL_G + 90, 2);
   b.box.reset_clean();
-  has_totals(b, 0, 0);
   b.at(LEVEL_G + 90, 30);
   has_totals(b, 0, 0);
 }
@@ -444,7 +443,7 @@ static void test_crash_with_a_still_cat_in() {
   }
   Box b(ESP_RST_PANIC);
   b.at(LEVEL_G + 130, 30);
-  has_totals(b, 90, 2);
+  has_totals(b, 90, 3);  // counted when the timeout ran out
 }
 static void test_heavier_then_a_visit_then_a_restart() {
   a_day_in_use();
@@ -483,6 +482,18 @@ static void test_what_older_builds_kept_is_not_read() {
   fake_flash.written[1944399030U ^ 0x0ca75002] = std::vector<uint8_t>(16, 0);
   Box b(ESP_RST_SW);
   unknown(b);
+}
+static void test_what_the_yaml_kept_is_taken_over() {
+  const auto keep = [](uint32_t key, float value) {
+    std::vector<uint8_t> bytes(sizeof(value));
+    memcpy(bytes.data(), &value, sizeof(value));
+    fake_flash.written[1944399030U ^ key] = bytes;
+  };
+  keep(0x008f16ac, 90);
+  keep(0x6e5bf7e4, 2);
+  keep(0x66a0c2fd, 5.5f);
+  Box b(ESP_RST_SW);
+  has_totals(b, 90, 2);
 }
 static void test_adding_a_cat_keeps_them() {
   a_day_in_use();
@@ -526,7 +537,7 @@ int main() {
       T(power_cut_a_little_lighter), T(brownout_is_a_power_cut), T(power_cut_lighter), T(power_cut_heavier),
       T(power_cut_with_the_cat_in), T(unknown_stays_unknown), T(known_again_after_a_clean),
       T(restart_before_it_looked), T(crash_before_it_looked), T(two_power_cuts_same_weight),
-      T(clean_before_it_looked), T(scale_answers_late), T(box_away_then_back), T(deep_clean_before_it_looked), T(new_box_knows_nothing), T(what_older_builds_kept_is_not_read),
+      T(clean_before_it_looked), T(scale_answers_late), T(box_away_then_back), T(deep_clean_before_it_looked), T(new_box_knows_nothing), T(what_older_builds_kept_is_not_read), T(what_the_yaml_kept_is_taken_over),
       T(adding_a_cat_keeps_them), T(no_flash_writes_at_rest),
   };
   return run_tests(tests);

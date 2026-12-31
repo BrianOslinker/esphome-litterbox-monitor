@@ -1,0 +1,116 @@
+# The mains box's Wi-Fi, updates, web page and what is known of the chip.
+# Instead of wifi.yaml, whose updates go by a password and may change the
+# partition table.
+logger:
+  level: DEBUG
+
+ota:
+  - platform: esphome
+    # The key every build of this box has had: with another, no computer that
+    # updates it today can. The API's own `encryption:` shares it.
+    encryption:
+      key: !secret litterbox_api_key
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  ap:
+    ssid: "Litterbox Fallback Hotspot"
+    password: !secret litterbox_ap_password
+
+captive_portal:
+
+# / is our own page (box_page). This one is at /?all=1, "Advanced".
+# `local: true`: it works on the hotspot, without internet.
+web_server:
+  port: 80
+  # Firmware comes over the encrypted OTA only, or the hotspot's portal.
+  ota: false
+  version: 3
+  local: true
+  # Plain HTTP on home Wi-Fi: a password of its own, and digest so it isn't sent.
+  auth:
+    type: digest
+    username: admin
+    password: !secret litterbox_web_password
+  # What goes where: page-order-mains.yaml.
+  sorting_groups:
+    - id: group_backup
+      name: "If the app is down"
+      sorting_weight: -60
+    - id: group_calibration
+      name: "Calibration"
+      sorting_weight: -50
+    - id: group_detection
+      name: "Visit detection"
+      sorting_weight: -40
+    - id: group_tests
+      name: "Tests"
+      sorting_weight: -30
+    - id: group_status
+      name: "Also on the diagnostics page"
+      sorting_weight: -20
+    - id: group_app
+      name: "Also in the app"
+      sorting_weight: -10
+
+debug:
+  update_interval: 60s
+
+sensor:
+  - platform: wifi_signal
+    id: wifi_signal_db
+    name: "WiFi Signal"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 8
+    entity_category: diagnostic
+    update_interval: 15s
+    filters:
+      - median:
+          window_size: 4
+          send_every: 4
+  - platform: internal_temperature
+    id: chip_temp
+    name: "Chip Temperature"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 10
+    entity_category: diagnostic
+    update_interval: 60s
+  - platform: uptime
+    id: uptime_sensor
+    name: "Uptime"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 9
+    disabled_by_default: True
+
+text_sensor:
+  - platform: debug
+    reset_reason:
+      id: reset_reason
+      name: "Reset Reason"
+      web_server:
+        sorting_group_id: group_status
+        sorting_weight: 10
+
+button:
+  - platform: restart
+    name: "Restart"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 11
+    disabled_by_default: True
+
+# Wi-Fi's own restart after 15 min offline waits for visits: see RestartHold.
+# Not a restart from here: ESPHome's spares a phone on the hotspot.
+interval:
+  - interval: 1s
+    then:
+      - lambda: |-
+          static RestartHold hold(24ULL * 3600 * 1000);
+          wifi::global_wifi_component->set_reboot_timeout(
+              hold.needed(wifi::global_wifi_component->is_connected(), id(box).event_open(),
+                          get_visit_store().held(), static_cast<uint64_t>(esp_timer_get_time() / 1000))
+                  ? 0 : 900000);

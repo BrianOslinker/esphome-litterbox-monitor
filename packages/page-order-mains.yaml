@@ -1,0 +1,333 @@
+# The order of the mains box's rows on its web page, "Advanced".
+# A key given here loses the component's own name and
+# defaults, so the name is here too: numbers are saved under it.
+# Every row has a place, or it lands under ESPHome's own headings.
+litterbox:
+  cat_1_weight:
+    name: "Cat place 1 Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 1
+  cat_2_weight:
+    name: "Cat place 2 Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 5
+  cat_3_weight:
+    name: "Cat place 3 Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 9
+  cat_4_weight:
+    name: "Cat place 4 Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 13
+  cat_5_weight:
+    name: "Cat place 5 Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 17
+  cat_1_daily_visits:
+    name: "Cat place 1 Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 2
+  cat_2_daily_visits:
+    name: "Cat place 2 Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 6
+  cat_3_daily_visits:
+    name: "Cat place 3 Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 10
+  cat_4_daily_visits:
+    name: "Cat place 4 Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 14
+  cat_5_daily_visits:
+    name: "Cat place 5 Daily Visits"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 18
+  cat_1_daily_pees:
+    name: "Cat place 1 Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 3
+  cat_2_daily_pees:
+    name: "Cat place 2 Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 7
+  cat_3_daily_pees:
+    name: "Cat place 3 Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 11
+  cat_4_daily_pees:
+    name: "Cat place 4 Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 15
+  cat_5_daily_pees:
+    name: "Cat place 5 Daily Pee"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 19
+  cat_1_daily_poops:
+    name: "Cat place 1 Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 4
+  cat_2_daily_poops:
+    name: "Cat place 2 Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 8
+  cat_3_daily_poops:
+    name: "Cat place 3 Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 12
+  cat_4_daily_poops:
+    name: "Cat place 4 Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 16
+  cat_5_daily_poops:
+    name: "Cat place 5 Daily Poops"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 20
+  unfiltered_weight:
+    name: "Unfiltered Weight"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 7
+  raw_weight:
+    name: "Raw Weight"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 1
+  tared_weight:
+    name: "Tared Weight"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 2
+  waste_weight:
+    name: "Waste Weight"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 2
+  litter_remaining:
+    name: "Litter Remaining"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 24
+  litter_level:
+    name: "Litter Level"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 25
+  litter_added:
+    name: "Litter Added"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 26
+  measured_box_weight:
+    name: "Measured Box Weight"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 7
+  zero_drift:
+    name: "Zero Drift"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 6
+  still_stretch:
+    name: "Still Stretch"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 8
+  scale_noise:
+    name: "Scale Noise"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 5
+  min_still_limit:
+    name: "Minimum Still Limit"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 6
+  visits_since_clean:
+    name: "Visits since clean"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 1
+  deep_clean_timer:
+    name: "Deep Clean Timer"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 27
+  deep_clean_due:
+    name: "Deep Clean Due"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 28
+  calibration_last_performed:
+    name: "Calibration Last Performed"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 7
+  event_duration:
+    name: "Event Duration"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 7
+  elimination_std_dev:
+    name: "Elimination Std Dev"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 10
+  scale_wobble:
+    name: "Scale Wobble"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 5
+  elimination_type:
+    name: "Elimination Type"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 6
+  state_machine:
+    name: "State Machine"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 9
+  scale_noise_test:
+    name: "Scale Noise Test"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 4
+  box_state:
+    name: "Box State"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 1
+  calibration_step:
+    name: "Calibration Step"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 3
+  maintenance:
+    name: "Maintenance"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 9
+  litter_change_interval:
+    name: "Litter Change Interval"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 23
+  calibration_known_weight:
+    name: "Calibration Known Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 1
+  classification_threshold:
+    name: "Classification Threshold"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 1
+  still_limit:
+    name: "Still Limit"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 2
+  empty_box_weight:
+    name: "Empty Box Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 4
+  lid_weight:
+    name: "Lid Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 6
+  full_litter_weight:
+    name: "Full Litter Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 21
+  scale_problem:
+    name: "Scale Problem"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 3
+  occupancy:
+    name: "Occupancy"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 2
+  activity:
+    name: "Activity"
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 3
+  vibration:
+    name: "Vibration"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 4
+  cat_event:
+    name: "Cat Event"
+    disabled_by_default: True
+    web_server:
+      sorting_group_id: group_detection
+      sorting_weight: 5
+  base_stability:
+    name: "Base Stability"
+    web_server:
+      sorting_group_id: group_status
+      sorting_weight: 4
+  reset_deep_clean_timer:
+    name: "Reset Deep Clean Timer"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 4
+  set_empty_box_weight:
+    name: "Set Empty Box Weight"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 5
+  set_full_litter_weight:
+    name: "Set Full Litter Weight"
+    web_server:
+      sorting_group_id: group_app
+      sorting_weight: 22
+  reset_clean:
+    name: "Reset Clean"
+    web_server:
+      sorting_group_id: group_backup
+      sorting_weight: 3
+  measure_scale_noise:
+    name: "Measure Scale Noise"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 3
+  calibrate_scale:
+    name: "Calibrate Scale"
+    web_server:
+      sorting_group_id: group_calibration
+      sorting_weight: 2

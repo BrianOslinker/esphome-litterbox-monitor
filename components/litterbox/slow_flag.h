@@ -30,6 +30,14 @@ class SlowFlag {
     return this->settle_();
   }
 
+  /** Off at once, whatever the delay: nobody can say any more. */
+  Edge stop() {
+    this->heard_ = this->input_ = this->waiting_ = false;
+    const bool was = this->on_;
+    this->on_ = false;
+    return was ? Edge::OFF : Edge::NONE;
+  }
+
   bool on() const { return this->on_; }
   bool known() const { return this->known_; }
 

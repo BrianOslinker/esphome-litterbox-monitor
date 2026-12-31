@@ -18,6 +18,7 @@ static void set_clock(Box &b) {
 /** Scooped just now, with Luna's weight known. */
 struct Ready : Box {
   Ready() : Box(ESP_RST_POWERON) {
+    calibrate();
     at(LEVEL_G, 20);
     box.reset_clean();
     box.set_cat_weight(0, CAT_G / 1000);

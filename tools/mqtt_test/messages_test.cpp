@@ -111,8 +111,17 @@ static void test_what_a_box_lacks_is_left_out() {
   s.uptime_s = 77;
   s.reset_reason = "deep sleep";
   s.last_maintenance.added_g = 1250;
+  s.lid_g = 0;
+  s.auto_box_weight = false;
+  s.auto_full_litter = true;
+  s.cal_page = true;
   Said with(s);
-  for (const char *key : {"scale_problem", "measured_box_g", "wobble_g", "chip_temp_c", "uptime_s", "reset_reason"}) {
+  SAME(with.json["lid_g"].as<double>(), 0);
+  SAME(with.json["auto_box_weight"].as<bool>(), false);
+  SAME(with.json["auto_full_litter"].as<bool>(), true);
+  SAME(with.json["cal_page"].as<bool>(), true);
+  for (const char *key : {"scale_problem", "measured_box_g", "wobble_g", "chip_temp_c", "uptime_s", "reset_reason", "lid_g",
+                          "auto_box_weight", "auto_full_litter", "cal_page"}) {
     SAME(without.json[key].is<JsonVariant>(), false);
     SAME(with.json[key].is<JsonVariant>(), true);
   }
@@ -154,6 +163,9 @@ static void test_the_longest_fits() {
   s.measured_box_g = s.wobble_g = s.chip_temp_c = -9999999;
   s.uptime_s = 4294967295;
   s.reset_reason = longest;
+  s.lid_g = 9999999;
+  s.auto_box_weight = s.auto_full_litter = false;
+  s.cal_page = true;
   Said said(s);
   SAME(said.readable, true);
   SAME((double) said.json["cats"].size(), 5);
@@ -195,7 +207,13 @@ static void test_anything_else_is_news() {
       [](Stats &s) { s.scale_problem = true; },
       [](Stats &s) { s.cats[1].kg = 3; },
       [](Stats &s) { s.cats[1].name = "Tutu"; },
+      [](Stats &s) { s.cats[2] = {"Third", 0, 0, 0, 0}; },
+      [](Stats &s) { s.cats[3] = {"Fourth", 0, 0, 0, 0}; },
       [](Stats &s) { s.cats[4] = {"Fifth", 0, 0, 0, 0}; },
+      [](Stats &s) { s.lid_g = 300; },
+      [](Stats &s) { s.auto_box_weight = true; },
+      [](Stats &s) { s.auto_full_litter = true; },
+      [](Stats &s) { s.cal_page = true; },
       [](Stats &s) { s.cats[0].poops_today++; },
       [](Stats &s) { s.last_visit.at++; },
       [](Stats &s) { s.last_maintenance.type = "top_up"; },
@@ -211,14 +229,14 @@ static void test_fields_of_its_own() {
   JsonWriter json(text, sizeof(text));
   json.open();
   steady_stats(json, example());
-  json.flag("auto_box_weight", true);
+  json.flag("camera", true);
   const uint32_t fingerprint = json.hash();
   moving_stats(json, example());
   json.number("battery_v", 4.037, 2);
   json.close();
   JsonDocument read;
   SAME(json.len() > 0 && !deserializeJson(read, text, json.len()), true);
-  SAME(read["auto_box_weight"].as<bool>(), true);
+  SAME(read["camera"].as<bool>(), true);
   SAME(read["battery_v"].as<float>(), 4.04f);
   SAME(fingerprint != ::fingerprint(example()), true);
 }
@@ -238,6 +256,12 @@ static void test_live() {
   l.calibration = "taring";
   SAME(live(l), R"({"kg":5.956,"litter_kg":4.120,"cat_inside":false,"box_state":"normal","still":true,"calibration":"taring","tared_g":-12})");
 }
+static void test_live_leaves_out_an_unknown_box_state() {
+  JsonDocument read;
+  deserializeJson(read, live(Live{}));
+  SAME(read["box_state"].isUnbound(), true);
+  SAME(read["kg"].isNull() && !read["kg"].isUnbound(), true);
+}
 static void test_no_litter_weight_with_a_cat_in_it() {
   Live l;
   l.litter_kg = 9;
@@ -250,15 +274,16 @@ static void test_no_litter_weight_with_a_cat_in_it() {
 static void test_the_longest_live_fits() {
   Live l;
   l.kg = l.litter_kg = l.tared_g.emplace(-999999.0f);
-  l.box_state = "normal";
+  l.box_state = "lifted";
   l.calibration = "weighing";
   SAME(live(l).empty(), false);
+  SAME((double) LIVE_LEN, 160);
 }
 
 int main() {
   const Test tests[] = {T(the_example_in_the_docs), T(unknown_is_null), T(a_setting_of_0_is_not_set), T(an_unknown_cat),
                         T(what_a_box_lacks_is_left_out), T(text_is_escaped), T(the_longest_fits),
                         T(never_half_a_message), T(what_always_moves_is_no_news), T(anything_else_is_news),
-                        T(fields_of_its_own), T(live), T(no_litter_weight_with_a_cat_in_it), T(the_longest_live_fits)};
+                        T(fields_of_its_own), T(live), T(live_leaves_out_an_unknown_box_state), T(no_litter_weight_with_a_cat_in_it), T(the_longest_live_fits)};
   return run_tests(tests);
 }

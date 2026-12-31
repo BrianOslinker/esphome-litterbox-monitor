@@ -135,6 +135,9 @@ struct Stats {
   std::optional<float> measured_box_g, wobble_g, chip_temp_c;
   std::optional<uint32_t> uptime_s;
   const char *reset_reason{nullptr};  // null: left out
+  std::optional<float> lid_g;  // 0 = no lid
+  std::optional<bool> auto_box_weight, auto_full_litter;
+  bool cal_page{false};  // it serves /setup
 };
 
 /** What is news when it changes. */
@@ -162,6 +165,10 @@ inline void steady_stats(JsonWriter &json, const Stats &s) {
   json.number("measured_box_g", s.measured_box_g);
   json.number("wobble_g", s.wobble_g);
   if (s.reset_reason) json.text("reset_reason", s.reset_reason);
+  json.number("lid_g", s.lid_g);
+  if (s.auto_box_weight) json.flag("auto_box_weight", *s.auto_box_weight);
+  if (s.auto_full_litter) json.flag("auto_full_litter", *s.auto_full_litter);
+  if (s.cal_page) json.flag("cal_page", true);
 
   json.open("cats");
   for (const CatStats &cat : s.cats) {
@@ -213,7 +220,7 @@ struct Message {
 
 /** Room for five cats with the longest names, and 512 bytes a box adds of its own. */
 static constexpr size_t STATS_LEN = 2560;
-static constexpr size_t LIVE_LEN = 192;
+static constexpr size_t LIVE_LEN = 160;
 
 /** For `stats`. A box with fields of its own writes the same with those in between. */
 inline Message stats_json(char *buf, size_t size, const Stats &s) {
@@ -243,7 +250,8 @@ inline size_t live_json(char *buf, size_t size, const Live &l) {
   json.number("kg", l.kg, 3);
   json.number("litter_kg", l.cat_inside ? NAN : l.litter_kg, 3);
   json.flag("cat_inside", l.cat_inside);
-  json.text("box_state", l.box_state);
+  // Left out until it is known: Pet Assistant refuses a null here.
+  if (l.box_state != nullptr) json.text("box_state", l.box_state);
   json.flag("still", l.still);
   json.text("calibration", l.calibration);
   json.number("tared_g", l.tared_g);

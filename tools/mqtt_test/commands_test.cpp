@@ -27,12 +27,18 @@ static void test_settings() {
   SAME(takes("settings/deep_clean_days/set", "21", Ask::DEEP_CLEAN_DAYS, 21), true);
   SAME(takes("settings/box_g/set", " 1690\n", Ask::BOX_G, 1690), true);
   SAME(takes("settings/classification_g/set", "4.5", Ask::CLASSIFICATION_G, 4.5), true);
+  SAME(takes("settings/lid_g/set", "320", Ask::LID_G, 320), true);
+  SAME(takes("settings/auto_box_weight/set", "1", Ask::AUTO_BOX_WEIGHT, 1), true);
+  SAME(takes("settings/auto_full_litter/set", "0", Ask::AUTO_FULL_LITTER, 0), true);
 }
 static void test_the_limits_of_a_setting() {
   const struct { const char *topic; Ask ask; double low, high, step; } all[] = {
       {"settings/litter_full_kg/set", Ask::LITTER_FULL_KG, 0, 20, 0.1},
       {"settings/deep_clean_days/set", Ask::DEEP_CLEAN_DAYS, 7, 30, 1},
-      {"settings/box_g/set", Ask::BOX_G, 0, 10000, 1},
+      {"settings/box_g/set", Ask::BOX_G, 500, 5000, 1},
+      {"settings/lid_g/set", Ask::LID_G, 0, 2000, 1},
+      {"settings/auto_box_weight/set", Ask::AUTO_BOX_WEIGHT, 0, 1, 1},
+      {"settings/auto_full_litter/set", Ask::AUTO_FULL_LITTER, 0, 1, 1},
       {"settings/classification_g/set", Ask::CLASSIFICATION_G, 1, 20, 0.1},
   };
   for (const auto &s : all) {
@@ -42,6 +48,10 @@ static void test_the_limits_of_a_setting() {
     SAME(refused(s.topic, std::to_string(s.high + s.step)), true);
   }
   SAME(refused("settings/deep_clean_days/set", "7.5"), true);
+  SAME(refused("settings/box_g/set", "0"), true);
+  SAME(refused("settings/auto_box_weight/set", "0.5"), true);
+  SAME(refused("settings/auto_full_litter/set", "0.5"), true);
+  SAME(refused("settings/auto_box_weight/set", "true"), true);
 }
 static void test_a_setting_is_a_bare_number() {
   for (const char *bad : {"\"5\"", "true", "null", "{\"value\":5}", "[5]", "5 6", "5x", "5,", "NaN", "Infinity", "1e999", "-", " ", "0x10"})
@@ -83,6 +93,9 @@ static void test_what_a_cat_cannot_be_asked() {
 static void test_the_limits_of_a_cat() {
   SAME(takes("cats/Luna/set", R"({"kg":0})", Ask::CAT_KG, 0), true);
   SAME(takes("cats/Luna/set", R"({"kg":20})", Ask::CAT_KG, 20), true);
+  SAME(takes("cats/Luna/set", R"({"kg":1})", Ask::CAT_KG, 1), true);
+  SAME(refused("cats/Luna/set", R"({"kg":0.9})"), true);
+  SAME(refused("actions/add_cat/run", R"({"name":"Kitten","kg":0.9})"), true);
 }
 static void test_add_cat() {
   Command c = read("actions/add_cat/run", R"({"name":"Kitten","kg":1.4})");
@@ -119,7 +132,9 @@ static void test_calibrate_weight() {
   SAME(c.ask == Ask::CALIBRATE_WEIGHT, true);
   SAME(c.value, 5);
   SAME((double) c.at, NOW);
-  for (const char *bad : {R"({"at":1798560000})", R"({"kg":5})", R"({"at":1798560000,"kg":0})",
+  SAME(takes("actions/calibrate_weight/run", R"({"at":1798560000,"kg":0.5})", Ask::CALIBRATE_WEIGHT, 0.5), true);
+  SAME(takes("actions/calibrate_weight/run", R"({"at":1798560000,"kg":40})", Ask::CALIBRATE_WEIGHT, 40), true);
+  for (const char *bad : {R"({"at":1798560000,"kg":0.4})", R"({"at":1798560000})", R"({"kg":5})", R"({"at":1798560000,"kg":0})",
                           R"({"at":1798560000,"kg":40.1})", R"({"at":1798560000,"kg":"5"})"})
     SAME(refused("actions/calibrate_weight/run", bad), true);
 }
@@ -147,7 +162,7 @@ static void test_too_long_to_read() {
 static BoxNow rest() {
   BoxNow box;
   box.clock = NOW;
-  box.knows_cat = box.knows_new_name = true;
+  box.knows_cat = box.knows_new_name = box.rested = true;
   return box;
 }
 static bool is(const Command &c, const BoxNow &box, Verdict verdict) {
@@ -169,16 +184,23 @@ static void test_unreadable_stays_refused() {
   SAME(is(c, rest(), Verdict::REFUSE), true);
   SAME(judge(c, rest()).error, c.error);
 }
-static void test_a_visit_holds_up_cats_and_scoops_only() {
+static void test_a_visit_holds_up_all_but_a_deep_clean() {
   BoxNow box = rest();
-  box.in_use = true;
+  box.in_use = box.event_open = true;
   for (const Command &c : {read("cats/Luna/set", R"({"kg":4})"), read("cats/Luna/set", R"({"name":"Tom"})"),
                            read("cats/Luna/set", R"({"remove":true})"), at("scoop", NOW - 60)})
     SAME(is(c, box, Verdict::WAIT), true);
   box.knows_cat = false;
   SAME(is(read("actions/add_cat/run", R"({"name":"Kitten"})"), box, Verdict::WAIT), true);
-  SAME(is(read("settings/box_g/set", "1690"), box, Verdict::DO), true);
+  SAME(is(read("settings/box_g/set", "1690"), box, Verdict::WAIT), true);
   SAME(is(at("deep_clean", NOW - 60), box, Verdict::DO), true);
+}
+static void test_a_setting_waits_for_a_visit_or_a_setup_only() {
+  BoxNow box = rest();
+  box.in_use = true;  // the second step of a calibration is still to come
+  SAME(is(read("settings/lid_g/set", "300"), box, Verdict::DO), true);
+  box.setting_up = true;
+  SAME(is(read("settings/lid_g/set", "300"), box, Verdict::WAIT), true);
 }
 static void test_a_scoop_goes_by_the_last_visit() {
   BoxNow box = rest();
@@ -187,6 +209,23 @@ static void test_a_scoop_goes_by_the_last_visit() {
   // It can't tell yet: the visit isn't over, or the box has just started.
   box.in_use = true;
   SAME(is(at("scoop", NOW - 60), box, Verdict::WAIT), true);
+}
+static void test_a_scoop_waits_for_the_box_to_rest() {
+  BoxNow box = rest();
+  box.rested = false;
+  SAME(is(at("scoop", NOW - 60), box, Verdict::WAIT), true);
+  SAME(is(at("deep_clean", NOW - 60), box, Verdict::DO), true);
+  SAME(is(read("settings/box_g/set", "1690"), box, Verdict::DO), true);
+  box.cat_in_since = true;
+  SAME(is(at("scoop", NOW - 60), box, Verdict::REFUSE), true);
+}
+static void test_no_calibration_during_a_setup() {
+  BoxNow box = rest();
+  box.tared = box.setting_up = true;
+  for (const char *step : {"calibrate_tare", "calibrate_weight"}) {
+    SAME(is(at(step, NOW), box, Verdict::REFUSE), true);
+    SAME(judge(at(step, NOW), box).error, "The box is being set up");
+  }
 }
 static void test_a_late_clean_waits_for_the_clock() {
   BoxNow box = rest();
@@ -268,8 +307,8 @@ int main() {
       T(an_emptied_topic_asks_nothing), T(cats), T(what_a_cat_cannot_be_asked), T(the_limits_of_a_cat), T(add_cat),
       T(actions_with_a_time), T(a_time_with_a_fraction), T(calibrate_weight), T(too_long_to_read),
       T(names_without_the_spaces_around_them), T(text_that_result_could_not_repeat), T(one_calibration_step_at_a_time),
-      T(what_can_be_done_at_once), T(unreadable_stays_refused), T(a_visit_holds_up_cats_and_scoops_only),
-      T(a_scoop_goes_by_the_last_visit), T(a_late_clean_waits_for_the_clock), T(a_clean_in_the_future),
+      T(what_can_be_done_at_once), T(unreadable_stays_refused), T(a_visit_holds_up_all_but_a_deep_clean), T(a_setting_waits_for_a_visit_or_a_setup_only),
+      T(a_scoop_goes_by_the_last_visit), T(a_scoop_waits_for_the_box_to_rest), T(no_calibration_during_a_setup), T(a_late_clean_waits_for_the_clock), T(a_clean_in_the_future),
       T(an_older_deep_clean), T(calibrating_is_now_or_not_at_all), T(what_is_already_so_is_done),
       T(a_cat_the_box_does_not_know), T(result_repeats_the_command), T(result_of_what_was_refused)};
   return run_tests(tests);

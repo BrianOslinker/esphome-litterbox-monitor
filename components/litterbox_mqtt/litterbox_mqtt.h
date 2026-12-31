@@ -18,7 +18,13 @@ class LitterboxMqtt : public Component {
  public:
   LitterboxMqtt(Litterbox *box, mqtt::MQTTClientComponent *client, const std::string &topic);
   /** Of the MQTT client. */
+  /** Visits stay in the journal until the broker confirms them. Takes RAM for a second copy of the longest one. */
+  void set_confirm_visits(bool confirm) { this->confirm_visits_ = confirm; }
   void set_keepalive(uint32_t seconds) { this->keepalive_ms_ = seconds * 1000; }
+  /** For `stats`; without one the field is left out. */
+  void set_chip_temperature(sensor::Sensor *sensor) { this->chip_temp_ = sensor; }
+  void set_reset_reason(text_sensor::TextSensor *sensor) { this->reset_reason_ = sensor; }
+  void set_cal_page(bool served) { this->cal_page_ = served; }
   void setup() override;
   void loop() override;
 
@@ -68,7 +74,11 @@ class LitterboxMqtt : public Component {
   std::vector<std::string> emptied_;  // by the box, on this connection; the broker sends each back
   uint32_t keepalive_ms_{15000};
 
-  char fw_[9]{};
+  bool confirm_visits_{false};
+  sensor::Sensor *chip_temp_{nullptr};
+  text_sensor::TextSensor *reset_reason_{nullptr};
+  bool cal_page_{false};
+  uint32_t moved_ms_{0};  // when the reading last couldn't have been a zero
   char buf_[STATS_LEN];
   bool stats_sent_{false};  // since connecting
   uint32_t stats_ms_{0}, looked_ms_{0}, live_ms_{0};

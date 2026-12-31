@@ -302,6 +302,30 @@ static void test_a_refusal_leaves_the_old_calibration() {
   b.expect_right();
 }
 
+#define STEP(b, want) \
+  if ((b).text[4].state != (want)) printf("  line %d: %s\n", __LINE__, (b).text[4].state.c_str()), failures++
+
+static void test_the_step_is_shown() {
+  Bench b;
+  STEP(b, "Ready to tare");
+  b.box.calibrate_tare();
+  STEP(b, "Taring…");
+  b.counts(ZERO, 20);
+  STEP(b, "Add weight, press again");
+  b.box.calibrate_weight(KNOWN_KG);
+  STEP(b, "Measuring…");
+  b.counts(ZERO, 20);
+  STEP(b, "No weight seen or moved – press to try again");
+  b.weigh();
+  STEP(b, "Calibrated");
+  b.tare();
+  b.counts(ZERO, 16 * 60);
+  STEP(b, "Expired – press to re-tare");
+  b.box.calibrate_tare();
+  b.silent(20);
+  STEP(b, "Tare failed – press to retry");
+}
+
 int main() {
   const Test tests[] = {
       T(two_quiet_steps_calibrate), T(it_goes_by_the_average), T(it_takes_five_seconds),
@@ -313,7 +337,7 @@ int main() {
       T(a_refusal_leaves_the_old_calibration), T(a_reading_that_never_changes_is_refused),
       T(a_refused_weight_gives_more_time), T(the_steps_the_wrong_way_round_are_put_right),
       T(new_wiring_the_other_way_round_calibrates), T(the_old_zero_error_stays_out_of_the_new_calibration),
-      T(a_step_started_from_inside_the_loop),
+      T(a_step_started_from_inside_the_loop), T(the_step_is_shown),
   };
   return run_tests(tests);
 }

@@ -2,7 +2,7 @@
 // Visit blob: what the device publishes so a visit can be replayed
 // off-device exactly as the state machine saw it.
 //
-// One message per visit on visit/last (QoS 0, retained), binary:
+// One message per visit on visit/last (QoS 1, retained), binary:
 //
 //   "LBV1"  u32 n  int16 x n (little-endian)  JSON trailer
 //
@@ -27,7 +27,9 @@
 // Pure string building: no ESPHome or MQTT symbols, so the replay harness
 // can share the format.
 #include "state_analyzer.h"
+#include "visit_time.h"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -38,6 +40,16 @@
 struct SampleDrop {
   int index;        // the sample that arrived late
   uint16_t gap_ms;  // since the previous accepted sample
+};
+
+/** How counts became weight: for telling a change in a cat from one in the scale. */
+struct BlobCalibration {
+  float coefficient;       // counts/kg, 1 = never calibrated
+  float tare;              // counts with nothing on the scale
+  time_t at;               // 0 = unknown
+  float zero_drift_g;      // at the last check of the empty scale, NAN = never checked
+  const float *trims = nullptr;  // one per cell, only where each cell has its own chip
+  int trim_count = 0;
 };
 
 /** Everything finalize() ran under that is not in StateResult or BoxEvent. */
@@ -53,20 +65,26 @@ struct BlobConfig {
   int activity_off_s;
   int event_timeout_s;
   BoxConfig box;
+  BlobCalibration calibration;
 };
 
 struct BlobEnd {
   time_t id;      // event_start epoch — the correlation key
   time_t ended;
   bool clock_valid;
+  bool hold = false;  // leave the three above unwritten, for VisitStore to fill in (visit_time.h)
   int duration_s;
   int samples;    // accepted samples (sample index at the end)
   bool long_enough;
   bool continued;
+  bool low_end = false;    // ended well below its start with nothing to explain it: not counted
+  float recovered_g = 0.0f;  // came back up this much to where it stood before a low end: not waste
+  bool silent = false;     // the scale stopped answering during it: how it ended wasn't seen
   const StateResult *visit;  // null when not long enough
   const BoxEvent *box;
   const char *project;
   const char *version;
+  const char *build = "";  // which firmware exactly: `version` is the same for all of them
 };
 
 /** Takes the next `n` bytes of the frame; false stops the writer. */
@@ -106,6 +124,9 @@ class VisitRecorder {
     for (int i = 0; i < 4; i++) out[4 + i] = static_cast<uint8_t>(n >> (8 * i));
   }
 
+  /** Where a held visit's unwritten times start in the frame. */
+  static uint32_t time_gap(int count) { return 8 + 2 * static_cast<uint32_t>(count) + strlen(HELD_HEAD); }
+
   /**
    * The trailer, streamed to `out` in pieces. On the device the header and
    * samples are already in the journal and this is all that is left.
@@ -134,6 +155,7 @@ class VisitRecorder {
 
  private:
   static const size_t STAGE = 1024;
+  static constexpr const char *HELD_HEAD = "{\"clock_valid\":";
 
   /**
    * Formats into the staging buffer and hands it to the sink whenever the
@@ -151,6 +173,12 @@ class VisitRecorder {
       if (!(*out)(r->stage_, used)) failed = true;
       total += used;
       used = 0;
+    }
+    /** All ones: flash stays as erased there, to be programmed later. */
+    void unwritten(size_t n) {
+      if (STAGE - used < n) flush();
+      memset(r->stage_ + used, 0xFF, n);
+      used += n;
     }
     void printf(const char *fmt, ...) __attribute__((format(printf, 2, 3))) {
       for (int attempt = 0; attempt < 2 && !failed; attempt++) {
@@ -171,11 +199,22 @@ class VisitRecorder {
 
   static const char *b(bool v) { return v ? "true" : "false"; }
 
+  /** `nan` and `inf` aren't JSON: one would make the whole trailer unreadable. */
+  static void num(Cursor &w, const char *key, float v) {
+    if (std::isfinite(v)) w.printf("\"%s\":%.9g", key, v);
+    else w.printf("\"%s\":null", key);
+  }
+
   void trailer_(Cursor &w, const WeightBuffer &buf, const BlobEnd &e, const BlobConfig &c) const {
-    w.printf("{\"id\":%lld,\"ended\":%lld,\"clock_valid\":%s,\"duration\":%d,"
-             "\"samples\":%d,\"stored\":%d,\"long_enough\":%s,\"continued\":%s,",
-             static_cast<long long>(e.id), static_cast<long long>(e.ended), b(e.clock_valid),
-             e.duration_s, e.samples, buf.count(), b(e.long_enough), b(e.continued));
+    if (e.hold) {
+      w.printf("%s", HELD_HEAD);
+      w.unwritten(2 * VISIT_TIME_FIELD);
+    } else {
+      w.printf("{\"id\":%lld,\"ended\":%lld,\"clock_valid\":%s,", static_cast<long long>(e.id),
+               static_cast<long long>(e.ended), b(e.clock_valid));
+    }
+    w.printf("\"duration\":%d,\"samples\":%d,\"stored\":%d,\"long_enough\":%s,\"continued\":%s,\"silent\":%s,",
+             e.duration_s, e.samples, buf.count(), b(e.long_enough), b(e.continued), b(e.silent));
 
     w.printf("\"drops\":[");
     for (int i = 0; i < drop_count_; i++)
@@ -191,9 +230,10 @@ class VisitRecorder {
 
     if (e.visit) {
       const StateResult &v = *e.visit;
-      w.printf("\"visit\":{\"cat_weight\":%.9g,\"waste_weight\":%.9g,\"type\":\"%s\",\"cat\":%d,"
-               "\"periods\":[",
-               v.cat_weight, v.waste_weight, elimination_type_str(v.elimination_type), v.detected_cat);
+      w.printf("\"visit\":{\"cat_weight\":%.9g,\"cat_weight_avg\":%.9g,\"weight_method\":\"%s\","
+               "\"waste_weight\":%.9g,\"type\":\"%s\",\"cat\":%d,\"periods\":[",
+               v.cat_weight, v.cat_weight_avg, weight_method_str(v.weight_method), v.waste_weight,
+               elimination_type_str(v.elimination_type), v.detected_cat);
       for (int i = 0; i < v.period_count; i++) {
         const StatePeriod &p = v.periods[i];
         w.printf(i ? ",[\"%s\",%d,%d,%.9g]" : "[\"%s\",%d,%d,%.9g]", analyzer_state_str(p.state), p.start,
@@ -206,9 +246,10 @@ class VisitRecorder {
 
     const BoxEvent &bx = *e.box;
     w.printf("\"box\":{\"kind\":\"%s\",\"level\":%.9g,\"added\":%.9g,\"box\":%.9g,"
-             "\"zero_valid\":%s,\"zero\":%.9g,\"absent\":%s,\"scooped\":%s},",
+             "\"zero_valid\":%s,\"zero\":%.9g,\"absent\":%s,\"scooped\":%s,\"lid_off\":%s,\"lid_delta\":%.9g,\"lid_healed\":%s,\"low_end\":%s,\"recovered_g\":%.9g},",
              box_event_str(bx.kind), bx.level_g, bx.litter_added_g, bx.box_measured_g, b(bx.zero_valid),
-             bx.zero_error_g, b(bx.absent), b(bx.scooped));
+             bx.zero_error_g, b(bx.absent), b(bx.scooped), b(bx.lid_off), bx.lid_delta_g,
+             b(bx.lid_healed), b(e.low_end), e.recovered_g);
 
     w.printf("\"config\":{\"cat_weights\":[");
     for (int i = 0; i < SA_MAX_CATS; i++) w.printf(i ? ",%.9g" : "%.9g", c.cat_weights_kg[i]);
@@ -220,11 +261,29 @@ class VisitRecorder {
              c.activity_off_s, c.event_timeout_s);
     w.printf("\"box\":{\"box_g\":%.9g,\"off_tol\":%.9g,\"empty_tol\":%.9g,\"lift\":%.9g,"
              "\"return_tol\":%.9g,\"top_up_min\":%.9g,\"scoop_min\":%.9g,\"scoop_min_s\":%d,"
-             "\"settle_s\":%d}},",
+             "\"settle_s\":%d,\"lid_g\":%.9g,\"lid_tol\":%.9g",
              c.box.box_g, c.box.off_tol_g, c.box.empty_tol_g, c.box.lift_g, c.box.return_tol_g,
-             c.box.top_up_min_g, c.box.scoop_min_g, c.box.scoop_min_s, c.box.settle_s);
+             c.box.top_up_min_g, c.box.scoop_min_g, c.box.scoop_min_s, c.box.settle_s, c.box.lid_g,
+             c.box.lid_tol_g);
+    if (c.box.dig_s > 0) w.printf(",\"dig_s\":%d", c.box.dig_s);
+    w.printf("}},");
 
-    w.printf("\"fw\":{\"project\":\"%s\",\"version\":\"%s\"}}", e.project, e.version);
+    const BlobCalibration &cal = c.calibration;
+    w.printf("\"calibration\":{");
+    num(w, "coefficient", cal.coefficient);
+    w.printf(",");
+    num(w, "tare", cal.tare);
+    if (cal.at > 0) w.printf(",\"at\":%lld,", static_cast<long long>(cal.at));
+    else w.printf(",\"at\":null,");
+    num(w, "zero_drift", cal.zero_drift_g);
+    if (cal.trims) {
+      w.printf(",\"trims\":[");
+      for (int i = 0; i < cal.trim_count; i++) w.printf(i ? ",%.9g" : "%.9g", cal.trims[i]);
+      w.printf("]");
+    }
+    w.printf("},");
+
+    w.printf("\"fw\":{\"project\":\"%s\",\"version\":\"%s\",\"build\":\"%s\"}}", e.project, e.version, e.build);
   }
 
   time_t id_ = 0;

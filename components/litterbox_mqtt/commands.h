@@ -14,6 +14,8 @@
 
 #include <ArduinoJson.h>
 
+#include "esphome/components/litterbox/box_setup.h"
+
 namespace esphome::litterbox {
 
 enum class Ask : uint8_t {
@@ -23,6 +25,9 @@ enum class Ask : uint8_t {
   DEEP_CLEAN_DAYS,
   BOX_G,
   CLASSIFICATION_G,
+  LID_G,
+  AUTO_BOX_WEIGHT,
+  AUTO_FULL_LITTER,
   CAT_KG,
   RENAME_CAT,
   REMOVE_CAT,
@@ -124,25 +129,37 @@ inline bool time(Command &c, JsonVariantConst from) {
   return true;
 }
 
-static constexpr const char *const CAT_LIMITS = "The weight must be 0-20 kg (0: not known)";
+static constexpr const char *const CAT_LIMITS = "The weight must be 1-20 kg (0: not known)";
+
+inline void cat_kg(Command &c, JsonVariantConst from) {
+  if (number(c, from, 0, 20, CAT_LIMITS) && !good_cat_kg(c.value)) refuse(c, CAT_LIMITS);
+}
 
 inline void read_setting(Command &c, std::string_view key, JsonVariantConst value) {
   static constexpr struct {
     std::string_view key;
     Ask ask;
-    float low, high;
+    bool (*good)(float);
     bool whole;
     const char *error;
   } SETTINGS[] = {
-      {"litter_full_kg", Ask::LITTER_FULL_KG, 0, 20, false, "It must be a number from 0 to 20 kg (0: not set)"},
-      {"deep_clean_days", Ask::DEEP_CLEAN_DAYS, 7, 30, true, "It must be a whole number from 7 to 30 days"},
-      {"box_g", Ask::BOX_G, 0, 10000, false, "It must be a number from 0 to 10000 g (0: not set)"},
-      {"classification_g", Ask::CLASSIFICATION_G, 1, 20, false, "It must be a number from 1 to 20 g"},
+      {"litter_full_kg", Ask::LITTER_FULL_KG, [](float kg) { return kg >= 0 && kg <= 20; }, false,
+       "It must be a number from 0 to 20 kg (0: not set)"},
+      {"deep_clean_days", Ask::DEEP_CLEAN_DAYS, [](float days) { return days >= 7 && days <= 30; }, true,
+       "It must be a whole number from 7 to 30 days"},
+      {"box_g", Ask::BOX_G, good_box_g, false, "It must be a number from 500 to 5000 g"},
+      {"classification_g", Ask::CLASSIFICATION_G, [](float g) { return g >= 1 && g <= 20; }, false,
+       "It must be a number from 1 to 20 g"},
+      {"lid_g", Ask::LID_G, good_lid_g, false, "It must be a number from 0 to 2000 g (0: no lid)"},
+      {"auto_box_weight", Ask::AUTO_BOX_WEIGHT, [](float on) { return on == 0 || on == 1; }, false, "It must be 0 or 1"},
+      {"auto_full_litter", Ask::AUTO_FULL_LITTER, [](float on) { return on == 0 || on == 1; }, false,
+       "It must be 0 or 1"},
   };
   for (const auto &setting : SETTINGS) {
     if (key != setting.key) continue;
     c.ask = setting.ask;
-    if (number(c, value, setting.low, setting.high, setting.error) && setting.whole && c.value != std::round(c.value))
+    if (number(c, value, -HUGE_VAL, HUGE_VAL, setting.error) &&
+        (!setting.good(c.value) || (setting.whole && c.value != std::round(c.value))))
       refuse(c, setting.error);
     return;
   }
@@ -158,7 +175,7 @@ inline void read_cat(Command &c, std::string_view cat, JsonObjectConst wish) {
   if (has_kg + has_name + has_remove != 1) return refuse(c, "It takes one of \"kg\", \"name\" and \"remove\"");
   if (has_kg) {
     c.ask = Ask::CAT_KG;
-    number(c, kg, 0, 20, CAT_LIMITS);
+    cat_kg(c, kg);
   } else if (has_name) {
     c.ask = Ask::RENAME_CAT;
     name(c, new_name, c.new_name);
@@ -173,7 +190,7 @@ inline void read_action(Command &c, std::string_view key, JsonObjectConst with) 
   if (key == "add_cat") {
     c.ask = Ask::ADD_CAT;
     c.value = 0;
-    if (name(c, with["name"], c.cat) && !with["kg"].isNull()) number(c, with["kg"], 0, 20, CAT_LIMITS);
+    if (name(c, with["name"], c.cat) && !with["kg"].isNull()) cat_kg(c, with["kg"]);
   } else if (key == "scoop") {
     c.ask = Ask::SCOOP;
     time(c, with["at"]);
@@ -185,7 +202,7 @@ inline void read_action(Command &c, std::string_view key, JsonObjectConst with) 
     time(c, with["at"]);
   } else if (key == "calibrate_weight") {
     c.ask = Ask::CALIBRATE_WEIGHT;
-    if (time(c, with["at"])) number(c, with["kg"], 0.001, 40, "The known weight must be above 0, and 40 kg at most");
+    if (time(c, with["at"])) number(c, with["kg"], 0.5, 40, "The known weight must be 0.5-40 kg");
   } else {
     refuse(c, "The box can't do that");
   }
@@ -246,12 +263,15 @@ inline Command read_command(std::string_view topic, const char *payload, size_t 
 struct BoxNow {
   time_t clock{0};             // 0 = not set
   bool in_use{false};          // Litterbox::in_use()
+  bool event_open{false};      // Litterbox::event_open()
   bool cat_in_since{false};    // Litterbox::cat_in_since(command.at)
   time_t last_deep_clean{0};   // 0 = none known
   bool tared{false};           // the first step of a calibration is done
   bool calibrating{false};     // a step of one is still being weighed
   bool knows_cat{false};       // has one by the name command.cat
   bool knows_new_name{false};  // has one by the name command.new_name
+  bool setting_up{false};      // Litterbox::setting_up()
+  bool rested{false};          // the scale has long enough been fit to take as zero
 };
 
 enum class Verdict : uint8_t {
@@ -280,7 +300,11 @@ inline Answer judge(const Command &c, const BoxNow &box) {
     case Ask::DEEP_CLEAN_DAYS:
     case Ask::BOX_G:
     case Ask::CLASSIFICATION_G:
-      return {Verdict::DO};
+    case Ask::LID_G:
+    case Ask::AUTO_BOX_WEIGHT:
+    case Ask::AUTO_FULL_LITTER:
+      // They would change what the visit is measured by.
+      return {box.event_open || box.setting_up ? Verdict::WAIT : Verdict::DO};
 
     case Ask::CAT_KG:
       return box.knows_cat ? once_free : Answer{Verdict::REFUSE, NO_CAT};
@@ -300,12 +324,13 @@ inline Answer judge(const Command &c, const BoxNow &box) {
       // Until it is free the box can't tell whether a cat has been in.
       if (box.in_use) return {Verdict::WAIT};
       if (box.cat_in_since) return {Verdict::REFUSE, "A cat may have been in since then"};
-      return {Verdict::DO};
+      return {box.rested ? Verdict::DO : Verdict::WAIT};
 
     case Ask::CALIBRATE_TARE:
     case Ask::CALIBRATE_WEIGHT:
       if (box.clock == 0) return {Verdict::REFUSE, "The box doesn't know the time yet"};
       if (std::llabs((long long) box.clock - c.at) > STALE_S) return {Verdict::REFUSE, "That was too long ago: try again"};
+      if (box.setting_up) return {Verdict::REFUSE, "The box is being set up"};
       if (box.calibrating) return {Verdict::REFUSE, "The last step isn't finished yet"};
       if (c.ask == Ask::CALIBRATE_WEIGHT && !box.tared)
         return {Verdict::REFUSE, "Take everything off and send calibrate_tare first"};

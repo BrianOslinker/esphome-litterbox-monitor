@@ -16,10 +16,10 @@ struct Box {
   sensor::Sensor scale;
   time::RealTimeClock clock;
   sensor::Sensor waste, visits, litter, level, other[17];
-  text_sensor::TextSensor text[3];
-  binary_sensor::BinarySensor binary[5];
+  text_sensor::TextSensor text[5];
+  binary_sensor::BinarySensor binary[6];
   event::Event maintenance;
-  Setting box_g{BOX_G}, full{4.0f}, interval{30}, threshold{4}, known{1000};
+  Setting box_g{BOX_G}, full{4.0f}, interval{30}, threshold{4}, known{1000}, still{1.5f}, lid{0};
   std::vector<std::unique_ptr<CatSensor>> cats;
 
   /** `before_setup`: what else is made with the box, as ESPHome makes everything before any setup(). */
@@ -51,22 +51,28 @@ struct Box {
                      &Litterbox::set_event_duration, &Litterbox::set_elimination_std_dev,
                      &Litterbox::set_scale_wobble, &Litterbox::set_measured_box_weight, &Litterbox::set_zero_drift,
                      &Litterbox::set_tared_weight, &Litterbox::set_raw_weight, &Litterbox::set_unfiltered_weight,
-                     &Litterbox::set_calibration_last_performed})
+                     &Litterbox::set_calibration_last_performed, &Litterbox::set_still_stretch, &Litterbox::set_scale_noise,
+                     &Litterbox::set_min_still_limit})
       (box.*set)(&other[n++]);
     box.set_elimination_type(&text[0]);
     box.set_state_machine(&text[1]);
     box.set_box_state(&text[2]);
+    box.set_scale_noise_test(&text[3]);
+    box.set_calibration_step(&text[4]);
     box.set_activity(&binary[0]);
     box.set_occupancy(&binary[1]);
     box.set_vibration(&binary[2]);
     box.set_cat_event(&binary[3]);
     box.set_base_stability(&binary[4]);
+    box.set_scale_problem(&binary[5]);
     box.set_maintenance(&maintenance);
     box.set_empty_box_weight(&box_g);
     box.set_full_litter_weight(&full);
     box.set_litter_change_interval(&interval);
     box.set_classification_threshold(&threshold);
     box.set_calibration_known_weight(&known);
+    box.set_still_limit(&still);
+    box.set_lid_weight(&lid);
     box.set_vibration_off_delay(4);
     box.set_vibration_threshold(0.02f);
     box.set_activity_off_delay(4);
@@ -82,11 +88,25 @@ struct Box {
     box.set_top_up_settle_time(30);
     box.set_wobble_threshold(100);
     box.set_calibration_noise(250);
+    box.set_scale_silent_after(10);
+    box.set_lid_tolerance(30);
+    box.set_lid_hold_time(240);
 
     EntityBase::entity_keys = 1;
-    for (Setting *s : {&box_g, &full, &interval, &threshold, &known}) s->setup();
+    for (Setting *s : {&box_g, &full, &interval, &threshold, &known, &still, &lid}) s->setup();
     if (before_setup) before_setup(box);
     box.setup();
+  }
+
+  float counts_per_kg{1};
+  /** A real calibration, on the empty board. */
+  void calibrate() {
+    counts_per_kg = 20000;
+    box.calibrate_tare();
+    at(0, 10, 0.2f);
+    box.calibrate_weight(1.0f);
+    at(1000, 10, 0.2f);
+    at(0, 10, 0.2f);
   }
 
   void tick() {
@@ -95,11 +115,12 @@ struct Box {
     box.run_timers();
     if (millis() % 60000 == 0) global_preferences->sync();  // flash_write_interval
   }
-  /** `s` seconds at `g`, give or take `noise`. Uncalibrated, so a count is a kg. */
-  void at(float g, float s, float noise = 0) {
+  /** `s` seconds at `g`, give or take `noise`. Uncalibrated, so a count is a kg.
+      Without noise only the last bits move: one value over and over is a dead scale. */
+  void at(float g, float s, float noise = 0.01f) {
     for (int i = 0; i < s * 10; i++) {
       for (int k = 0; k < 10; k++) tick();
-      scale.publish_state((g + (i % 2 ? noise : -noise)) / 1000.0f);
+      scale.publish_state((g + (i % 2 ? noise : -noise)) / 1000.0f * counts_per_kg);
     }
   }
   void silent(float s) {

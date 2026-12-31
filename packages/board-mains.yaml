@@ -1,0 +1,23 @@
+# The mains box: ESP32 DevKit with 4 MB and an HX711.
+esp32:
+  board: esp32dev
+  variant: ESP32
+  flash_size: 4MB
+  framework:
+    type: esp-idf
+  # Ours, not the component's: with another table every saved setting is lost.
+  partitions: partitions.csv
+
+sensor:
+  - platform: hx711
+    id: scale_counts
+    name: "Analog sensor value"
+    web_server:
+      sorting_group_id: group_tests
+      sorting_weight: 8
+    dout_pin: GPIO32
+    clk_pin: GPIO33
+    gain: 128
+    update_interval: 100ms
+    entity_category: diagnostic
+    disabled_by_default: True

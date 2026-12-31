@@ -33,7 +33,8 @@ struct Wired : Side, Box {
   void run(float level, float s) {
     for (int i = 0; i < s * 10; i++) {
       for (int k = 0; k < 10; k++) step();
-      scale.publish_state(level / 1000.0f);
+      // A value that never changes is a dead scale.
+      scale.publish_state((level + (i % 2 ? 0.01f : -0.01f)) / 1000.0f * counts_per_kg);
     }
   }
   void step() {
@@ -88,6 +89,12 @@ static std::string outcome() {
   if (result.isNull()) return "none";
   return result["ok"].as<bool>() ? "ok" : result["error"].as<std::string>();
 }
+static JsonDocument last_live() {
+  JsonDocument read;
+  const int i = place("live", true);
+  if (i >= 0) deserializeJson(read, fake_broker.sent[i].payload);
+  return read;
+}
 static std::string at(time_t when) { return "{\"at\":" + std::to_string(when) + "}"; }
 
 // ---- What it says ----
@@ -106,7 +113,7 @@ static void test_says_everything_on_connecting() {
   SAME(stats["power"].as<std::string>(), "mains");
   NEAR(stats["at"].as<double>(), now(), 2);
   IS(stats["heartbeat_s"].as<int>(), 300);
-  NEAR(stats["scale_kg"].as<double>(), 5, 0.001);
+  IS(stats["scale_kg"].isNull(), true);  // not calibrated
   IS(stats["box_g"].as<double>(), BOX_G);
   IS(stats["cats"]["Luna"].is<JsonObject>(), true);
   IS(stats["cats"].size(), 1);
@@ -114,6 +121,7 @@ static void test_says_everything_on_connecting() {
 }
 static void test_live_every_second_and_not_kept() {
   Wired b;
+  b.calibrate();
   b.ready();
   b.run(LEVEL_G, 10);
   NEAR(times("live"), 10, 1);
@@ -121,8 +129,131 @@ static void test_live_every_second_and_not_kept() {
   JsonDocument live;
   deserializeJson(live, fake_broker.sent[place("live", true)].payload);
   NEAR(live["litter_kg"].as<double>(), 3.5, 0.001);
+  NEAR(live["tared_g"].as<double>(), 0, 2);
   IS(live["still"].as<bool>(), true);
   SAME(live["box_state"].as<std::string>(), "normal");
+}
+static void test_live_without_a_calibration_tells_no_weight() {
+  Wired b;
+  b.ready();
+  b.run(LEVEL_G, 3);
+  JsonDocument live = last_live();
+  IS(live["litter_kg"].isNull(), true);
+  IS(live["tared_g"].isNull(), true);
+}
+/** The box calibrated, at rest, with its litter figure going out. */
+static void telling_the_litter(Wired &b) {
+  b.lid.set(500);
+  b.calibrate();
+  b.ready();
+  b.run(LEVEL_G, 5);
+  IS(last_live()["litter_kg"].isNull(), false);
+  NEAR(last_live()["kg"].as<double>(), LEVEL_G / 1000, 0.002);
+}
+static void test_no_litter_figure_during_a_setup() {
+  Wired b;
+  telling_the_litter(b);
+  b.box.setup_start();
+  b.run(LEVEL_G, 3);
+  IS(last_live()["litter_kg"].isNull(), true);
+}
+static void test_no_litter_figure_with_a_cat_in() {
+  Wired b;
+  telling_the_litter(b);
+  b.run(LEVEL_G + CAT_G, 5);
+  IS(last_live()["litter_kg"].isNull(), true);
+  NEAR(last_live()["tared_g"].as<double>(), CAT_G, 5);
+}
+static void test_no_litter_figure_before_the_event_is_over() {
+  Wired b;
+  telling_the_litter(b);
+  b.run(LEVEL_G + 2500, 0.3);
+  b.run(LEVEL_G + CAT_G, 30);
+  b.run(LEVEL_G + 30, 2);
+  IS(b.box.in_use(), true);
+  NEAR(last_live()["tared_g"].as<double>(), 30, 5);
+  IS(last_live()["litter_kg"].isNull(), true);
+}
+static void test_no_litter_figure_off_the_zero() {
+  Wired b;
+  telling_the_litter(b);
+  // Too slow to be an event.
+  for (int i = 1; i <= 10; i++) b.run(LEVEL_G + 8 * i, 1);
+  IS(b.box.in_use(), false);
+  IS(last_live()["litter_kg"].isNull(), true);
+}
+static void test_no_litter_figure_with_the_lid_off() {
+  Wired b;
+  telling_the_litter(b);
+  b.run(LEVEL_G - 500 + 300, 1);
+  b.run(LEVEL_G - 500, 400);
+  IS(b.box.in_use(), false);
+  IS(last_live()["litter_kg"].isNull(), true);
+}
+static void test_no_litter_figure_in_a_low_hold() {
+  Wired b;
+  telling_the_litter(b);
+  b.visit_of_luna(-400);  // a cat that leaves less than it found
+  b.run(LEVEL_G - 400, 200);
+  IS(b.box.in_use(), false);
+  NEAR(last_live()["tared_g"].as<double>(), 0, 20);
+  IS(last_live()["litter_kg"].isNull(), true);
+}
+static void test_a_dead_scale() {
+  Wired b;
+  telling_the_litter(b);
+  for (int i = 0; i < 3000; i++) b.step();
+  IS(last_live()["kg"].isNull(), true);
+  IS(json("stats")["scale_kg"].isNull(), true);
+  IS(last_live()["litter_kg"].isNull(), true);
+  IS(last_live()["tared_g"].isNull(), true);
+  IS(json("stats")["scale_problem"].as<bool>(), true);
+}
+/** The scale fell silent with a cat on it. */
+static void test_no_cat_on_a_dead_scale() {
+  Wired b;
+  telling_the_litter(b);
+  b.run(LEVEL_G + CAT_G, 20);
+  IS(last_live()["cat_inside"].as<bool>(), true);
+  for (int i = 0; i < 1500; i++) b.step();
+  IS(last_live()["cat_inside"].as<bool>(), false);
+}
+static void test_what_the_box_adds_to_stats() {
+  Wired b;
+  sensor::Sensor chip;
+  text_sensor::TextSensor why;
+  chip.publish_state(41.26f);
+  why.publish_state("power on");
+  b.mqtt.set_chip_temperature(&chip);
+  b.mqtt.set_reset_reason(&why);
+  b.mqtt.set_cal_page(true);
+  b.lid.set(300);
+  b.ready();
+  b.run(LEVEL_G, 301);
+  JsonDocument stats = json("stats");
+  NEAR(stats["chip_temp_c"].as<double>(), 41.3, 0.001);
+  SAME(stats["reset_reason"].as<std::string>(), "power on");
+  IS(stats["cal_page"].as<bool>(), true);
+  IS(stats["lid_g"].as<int>(), 300);
+  IS(stats["auto_box_weight"].is<bool>(), true);
+  IS(stats["auto_full_litter"].is<bool>(), true);
+  IS(stats["scale_problem"].as<bool>(), false);
+}
+static void test_nothing_while_a_visit_record_goes_out() {
+  fake_journal.assign(80 * VisitStore::SECTOR, 0xFF);
+  Wired b;
+  b.mqtt.set_confirm_visits(true);
+  b.ready();
+  int during = -1;
+  b.client.during_publish = [&] {
+    b.client.during_publish = nullptr;
+    fake_broker.sent.clear();
+    for (int i = 0; i < 400; i++) fake_ms += 1000, b.mqtt.loop();
+    during = times("stats") + times("live");
+  };
+  b.visit_of_luna(60);
+  run_task_once();
+  IS(during, 0);
 }
 static void test_stats_only_with_news_or_every_five_minutes() {
   Wired b;
@@ -185,19 +316,104 @@ static void test_a_setting() {
   IS(place("settings/box_g/set") < place("result"), true);
   IS(place("result") < place("stats"), true);
 }
+static void test_a_setting_waits_for_the_visit_to_end() {
+  Wired b;
+  b.calibrate();
+  b.ready();
+  b.run(LEVEL_G + 2500, 0.3);
+  // One that sits quite still for long is taken for litter.
+  for (int i = 0; i < 20; i++) b.run(LEVEL_G + CAT_G + (i % 2 ? 40 : 0), 1);
+  b.ask("settings/box_g/set", "1690");
+  for (int i = 0; i < 10; i++) b.run(LEVEL_G + CAT_G + (i % 2 ? 40 : 0), 1);
+  SAME(outcome(), "none");
+  IS(b.box_g.state, BOX_G);
+  b.run(LEVEL_G, 30);
+  SAME(outcome(), "ok");
+  IS(b.box_g.state, 1690);
+}
+static void test_a_setting_waits_for_the_setup_to_end() {
+  Wired b;
+  b.ready();
+  b.box.setup_start();
+  b.ask("settings/box_g/set", "1690");
+  b.run(LEVEL_G, 5);
+  SAME(outcome(), "none");
+  b.box.setup_finish(true);
+  b.run(LEVEL_G, 30);
+  SAME(outcome(), "ok");
+}
 static void test_every_setting() {
   Wired b;
   b.ready();
   b.ask("settings/litter_full_kg/set", "4.6");
   b.ask("settings/deep_clean_days/set", "21");
-  b.ask("settings/box_g/set", "0");
+  b.ask("settings/box_g/set", "1690");
   b.ask("settings/classification_g/set", "5.5");
+  b.ask("settings/lid_g/set", "320");
+  b.ask("settings/auto_box_weight/set", "1");
+  b.ask("settings/auto_full_litter/set", "1");
   b.run(LEVEL_G, 3);
   NEAR(b.full.state, 4.6, 0.001);
   IS(b.interval.state, 21);
-  IS(b.box_g.state, 0);
+  IS(b.box_g.state, 1690);
   NEAR(b.threshold.state, 5.5, 0.001);
-  IS(times("result"), 4);
+  IS(b.lid.state, 320);
+  IS(b.box.auto_box_weight(), true);
+  IS(b.box.auto_full_litter(), true);
+  IS(times("result"), 7);
+  IS(json("stats")["lid_g"].as<int>(), 320);
+  IS(json("stats")["auto_box_weight"].as<bool>(), true);
+  IS(json("stats")["auto_full_litter"].as<bool>(), true);
+  b.ask("settings/auto_box_weight/set", "0");
+  b.run(LEVEL_G, 3);
+  IS(b.box.auto_box_weight(), false);
+  IS(b.box.auto_full_litter(), true);
+}
+static void test_the_switches_are_in_flash_before_the_answer() {
+  // One at a time: saving either writes both.
+  for (const bool full : {false, true}) {
+    Wired b;
+    b.ready();
+    b.ask(full ? "settings/auto_full_litter/set" : "settings/auto_box_weight/set", "1");
+    b.run(LEVEL_G, 0.3);
+    SAME(outcome(), "ok");
+    power_cut();
+    Wired again;
+    IS(full ? again.box.auto_full_litter() : again.box.auto_box_weight(), true);
+    again.box.set_auto_box_weight(false);
+    again.box.set_auto_full_litter(false);
+    again.box.save_auto_switches();
+    again.box.save_now();
+    fake_broker = {};
+  }
+}
+static void test_the_litter_follows_a_typed_box_weight() {
+  Wired b;
+  b.ready();
+  const double before = b.litter.state;
+  b.ask("settings/box_g/set", "1700");
+  b.run(LEVEL_G, 3);
+  NEAR(b.litter.state, before - 0.2, 0.01);
+}
+static void test_no_calibration_during_a_setup() {
+  Wired b;
+  b.ready();
+  b.box.setup_start();
+  b.ask("actions/calibrate_tare/run", at(now()), false);
+  b.run(LEVEL_G, 3);
+  SAME(outcome(), "The box is being set up");
+  IS(b.box.calibrating(), false);
+}
+static void test_a_scoop_waits_for_the_box_to_rest() {
+  Wired b;
+  b.ready();
+  b.visit_of_luna(60);
+  for (int i = 0; i < 2000; i++) b.step();  // the scale says nothing
+  b.ask("actions/scoop/run", at(now()));
+  b.run(LEVEL_G + 60, 2);
+  SAME(outcome(), "none");
+  b.run(LEVEL_G + 60, 20);
+  SAME(outcome(), "ok");
 }
 static void test_a_refused_command() {
   Wired b;
@@ -241,8 +457,8 @@ static void test_a_scoop_with_a_cat_in_it() {
   b.run(LEVEL_G + 60 + CAT_G, 9);
   SAME(outcome(), "none");
   SAME(kept("actions/scoop/run"), at(scooped));
-  // Another setting doesn't wait for it.
-  b.ask("settings/box_g/set", "1690");
+  // One that needn't wait doesn't queue behind it.
+  b.ask("actions/deep_clean/run", at(now()));
   b.run(LEVEL_G + 60 + CAT_G, 2);
   SAME(outcome(), "ok");
   b.run(LEVEL_G + 120, 30);
@@ -587,6 +803,42 @@ static void test_old_calibration_commands() {
 
 // ---- And the rest ----
 
+static void test_a_visit_waits_for_the_brokers_word() {
+  fake_journal.assign(80 * VisitStore::SECTOR, 0xFF);
+  Wired b;
+  b.mqtt.set_confirm_visits(true);
+  b.ready();
+  b.client.confirms = false;
+  b.visit_of_luna(60);
+  run_task_once();
+  IS(times("visit/last"), 1);
+  IS(b.box.unsent_visits(), 1);
+  b.client.confirms = true;
+  run_task_once();
+  IS(b.box.unsent_visits(), 0);
+  for (const Sent &s : fake_broker.sent) IS(s.qos, s.topic.ends_with("visit/last") ? 1 : 0);
+}
+static void test_a_visit_without_a_time_waits_for_the_clock() {
+  fake_journal.assign(80 * VisitStore::SECTOR, 0xFF);
+  Wired b;
+  b.ready();
+  fake_clock_set = false;
+  b.visit_of_luna(60);
+  run_task_once();
+  IS(times("visit/last"), 0);
+  IS(b.box.unsent_visits(), 1);
+  const time_t left = now();
+  b.run(LEVEL_G + 60, 60);
+  fake_clock_set = true;
+  run_task_once();
+  IS(times("visit/last"), 1);
+  const std::string record = kept("visit/last");
+  const size_t at = record.find("{\"clock_valid\":true");
+  IS(at != std::string::npos, true);
+  // The visit's own end, not the moment the clock was set.
+  const size_t ended = record.find("\"ended\":", at);
+  NEAR(double(atoll(record.c_str() + ended + 8)), left, 35);
+}
 static void test_only_visits_go_out_at_qos_1() {
   Wired b;
   b.ready();
@@ -759,9 +1011,14 @@ static void test_a_power_cut_at_every_write() {
 
 int main() {
   const Test tests[] = {
-      T(says_everything_on_connecting), T(live_every_second_and_not_kept),
-      T(stats_only_with_news_or_every_five_minutes), T(a_visit), T(a_visit_record_waits_for_the_broker), T(says_nothing_without_a_connection), T(a_setting),
-      T(every_setting), T(a_refused_command), T(in_flash_before_the_topic_is_emptied), T(a_scoop),
+      T(says_everything_on_connecting), T(live_every_second_and_not_kept), T(live_without_a_calibration_tells_no_weight),
+      T(no_litter_figure_during_a_setup), T(no_litter_figure_with_a_cat_in), T(no_litter_figure_off_the_zero), T(no_litter_figure_before_the_event_is_over),
+      T(no_litter_figure_with_the_lid_off), T(no_litter_figure_in_a_low_hold), T(a_dead_scale), T(no_cat_on_a_dead_scale),
+      T(what_the_box_adds_to_stats), T(nothing_while_a_visit_record_goes_out),
+      T(the_switches_are_in_flash_before_the_answer), T(the_litter_follows_a_typed_box_weight),
+      T(no_calibration_during_a_setup), T(a_scoop_waits_for_the_box_to_rest),
+      T(stats_only_with_news_or_every_five_minutes), T(a_visit), T(a_visit_record_waits_for_the_broker), T(a_visit_waits_for_the_brokers_word), T(a_visit_without_a_time_waits_for_the_clock), T(says_nothing_without_a_connection), T(a_setting),
+      T(a_setting_waits_for_the_visit_to_end), T(a_setting_waits_for_the_setup_to_end), T(every_setting), T(a_refused_command), T(in_flash_before_the_topic_is_emptied), T(a_scoop),
       T(a_scoop_with_a_cat_in_it), T(withdrawn_while_it_waited), T(replaced_while_it_waited), T(a_new_cat),
       T(a_cat_is_in_flash_before_the_answer), T(a_name_the_box_refuses), T(a_deep_clean), T(waits_for_the_clock),
       T(a_command_that_comes_again), T(a_command_that_comes_again_after_a_power_cut), T(the_same_again_on_purpose),

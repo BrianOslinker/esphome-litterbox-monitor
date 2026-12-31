@@ -1,0 +1,70 @@
+# The mains box: Cristian's component with our board, pages and settings.
+substitutions:
+  timezone: "Australia/Melbourne"
+  mqtt_topic: "cathealth/litterbox"
+
+packages:
+  board: !include packages/board-mains.yaml
+  network: !include packages/network-mains.yaml
+  page_order: !include packages/page-order-mains.yaml
+  mqtt: !include packages/mqtt.yaml
+  time: !include packages/time-internet.yaml
+  # Home Assistant's API and clock. My box does without, as
+  # Pet Assistant passes its data on. Uncomment to put them back.
+  # native: !include packages/native.yaml
+
+external_components:
+  - source: components
+
+esphome:
+  name: litterbox
+  friendly_name: Litterbox
+  comment: Smart Litterbox
+  min_version: 2026.11.0
+  project:
+    name: "CristianChelu.LitterboxMonitor"
+    version: "esp32.hx711"
+
+mqtt:
+  username: !secret mqtt_username
+  password: !secret mqtt_password
+  # The broker keeps the last order anyway. A kept session would also queue
+  # the ones taken back while the box was off.
+  clean_session: true
+  # Or the main loop waits while a visit is being sent, and readings are lost.
+  idf_send_async: true
+
+litterbox_mqtt:
+  confirm_visits: true
+  cal_page: true
+  chip_temperature_id: chip_temp
+  reset_reason_id: reset_reason
+
+litterbox:
+  id: box
+  scale: scale_counts
+  # Read once, on the first start. The weights saved before go with the places:
+  # keep this order.
+  cats:
+    - Cat 1
+    - Cat 2
+  # A cat whose pees are short and not very still. Why: docs/MAINS-VERSION.md.
+  duration_rule_cat: Cat 1
+  # A bare board reads within this of 0 g here.
+  box_off_tolerance: 100
+  # A scoop of one small clump: hands at work this long with the lid off.
+  dig_time: 20s
+
+# /setup: calibration, the empty box, the lid and the cats' weights.
+scale_source:
+  id: scale_in_counts
+  sensor: scale_counts
+
+setup_page:
+  litterbox_id: box
+  scale_source_id: scale_in_counts
+
+# / and /status.
+box_page:
+  litterbox_id: box
+  title: "Mains Litter Box"

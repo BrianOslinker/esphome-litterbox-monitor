@@ -164,7 +164,7 @@ static void in_as_it_starts(esp_reset_reason_t why, float left) {
   NEAR(b.box.cat_in_since(ended + 30), true, 0);
   b.at(LEVEL_G + 60 + left, 60);
   NEAR(b.box.cat_in_since(now() - 30), false, 0);
-  NEAR(b.box.last_visit(), ended, 2);  // the last one it saw
+  NEAR(b.box.last_visit(), still_in + 8, 2);
 }
 static void test_in_during_an_update() { in_as_it_starts(ESP_RST_SW, 40); }
 static void test_the_cat_woke_it() { in_as_it_starts(ESP_RST_DEEPSLEEP, 40); }

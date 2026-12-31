@@ -85,6 +85,9 @@ SENSORS = {
     "scale_wobble": ("Scale Wobble", _sensor("g", 0, "mdi:scale-unbalanced", **MEASURED, **DIAG), {}),
     "measured_box_weight": ("Measured Box Weight", _sensor("g", 0, "mdi:scale", **MEASURED, **DIAG), OFF),
     "zero_drift": ("Zero Drift", _sensor("g", 0, "mdi:scale-off", **MEASURED, **DIAG), OFF),
+    "still_stretch": ("Still Stretch", _sensor("s", 1, "mdi:timer-sand", **MEASURED, **DIAG), OFF),
+    "scale_noise": ("Scale Noise", _sensor("g", 2, "mdi:waveform", **MEASURED, **DIAG), OFF),
+    "min_still_limit": ("Minimum Still Limit", _sensor("g", 2, "mdi:waveform", **MEASURED, **DIAG), OFF),
     "tared_weight": ("Tared Weight", _sensor("kg", 3, "mdi:scale", **DIAG), {}),
     "raw_weight": ("Raw Weight", _sensor("kg", 3, "mdi:scale-unbalanced", device_class=DEVICE_CLASS_WEIGHT, **MEASURED, **DIAG), OFF),
     "unfiltered_weight": ("Unfiltered Weight", _sensor("kg", 3, "mdi:scale-unbalanced", device_class=DEVICE_CLASS_WEIGHT, **MEASURED, **DIAG), OFF),
@@ -94,6 +97,8 @@ TEXT_SENSORS = {
     "elimination_type": ("Elimination Type", text_sensor.text_sensor_schema(icon="mdi:toilet"), {}),
     "state_machine": ("State Machine", text_sensor.text_sensor_schema(icon="mdi:state-machine", **DIAG), {}),
     "box_state": ("Box State", text_sensor.text_sensor_schema(icon="mdi:tray", **DIAG), {}),
+    "calibration_step": ("Calibration Step", text_sensor.text_sensor_schema(icon="mdi:scale-balance", **DIAG), {}),
+    "scale_noise_test": ("Scale Noise Test", text_sensor.text_sensor_schema(icon="mdi:waveform", **DIAG), OFF),
 }
 BINARY_SENSORS = {
     "activity": ("Activity", binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_MOTION), {}),
@@ -101,6 +106,7 @@ BINARY_SENSORS = {
     "vibration": ("Vibration", binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_VIBRATION, **DIAG), OFF),
     "cat_event": ("Cat Event", binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_OCCUPANCY, **DIAG), OFF),
     "base_stability": ("Base Stability", binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_PROBLEM), {}),
+    "scale_problem": ("Scale Problem", binary_sensor.binary_sensor_schema(device_class=DEVICE_CLASS_PROBLEM, **DIAG), {}),
 }
 # Settings the owner changes at run time: also min, max, step, first value.
 NUMBERS = {
@@ -109,11 +115,18 @@ NUMBERS = {
     "litter_change_interval": ("Litter Change Interval", dict(unit_of_measurement="d", icon="mdi:broom"), (7, 30, 1, 30)),
     "classification_threshold": ("Classification Threshold", dict(unit_of_measurement="g", icon="mdi:chart-bell-curve"), (1, 20, 0.1, 4)),
     "calibration_known_weight": ("Calibration Known Weight", dict(unit_of_measurement="g", icon="mdi:weight-kilogram"), (1000, 40000, 1, 1000)),
+    # g the scale may wander while nothing in the box moves.
+    "still_limit": ("Still Limit", dict(unit_of_measurement="g", icon="mdi:waveform"), (0.5, 5, 0.1, 1.5)),
+    # 0: no lid, or one that never comes off by itself.
+    "lid_weight": ("Lid Weight", dict(unit_of_measurement="g", icon="mdi:tray-arrow-up", device_class=DEVICE_CLASS_WEIGHT), (0, 2000, 1, 0)),
 }
 BUTTONS = {
     "reset_clean": ("Reset Clean", ButtonAction.RESET_CLEAN, dict(icon="mdi:reload")),
     "reset_deep_clean_timer": ("Reset Deep Clean Timer", ButtonAction.RESET_DEEP_CLEAN, dict(icon="mdi:reload")),
     "calibrate_scale": ("Calibrate Scale", ButtonAction.CALIBRATE, dict(icon="mdi:scale-bathroom", **CONFIG)),
+    "set_empty_box_weight": ("Set Empty Box Weight", ButtonAction.WEIGH_EMPTY_BOX, dict(icon="mdi:tray", **CONFIG)),
+    "set_full_litter_weight": ("Set Full Litter Weight", ButtonAction.TAKE_AS_FULL, dict(icon="mdi:tray-full", **CONFIG)),
+    "measure_scale_noise": ("Measure Scale Noise", ButtonAction.MEASURE_NOISE, dict(icon="mdi:waveform", **CONFIG)),
 }
 MAINTENANCE = "maintenance"
 MAINTENANCE_TYPES = ["scoop", "top_up", "deep_clean", "lifted"]
@@ -156,6 +169,21 @@ TUNING = {
     # Counts, the standard deviation over 5 s: a bare board noisier than this
     # isn't still. There are no grams before a calibration.
     "calibration_noise": (cv.positive_float, 250.0),
+    # No reading that counts for this long: the scale doesn't work.
+    "scale_silent_after": (SECONDS, "10s"),
+    # A weight this close (g) to Lid Weight is the lid, and an event waits this
+    # long for it to come back.
+    "lid_tolerance": (cv.positive_float, 30.0),
+    "lid_hold_time": (SECONDS, "240s"),
+    # Hands at work this long with the lid off, and the box no heavier, is a
+    # scoop however little it took out. 0: go by the weight only.
+    "dig_time": (SECONDS, "0s"),
+    # For this cat pee and poop are told apart by how long it sat still (s), not
+    # by how it moved. Empty: for none.
+    "duration_rule_cat": (cv.string_strict, ""),
+    "duration_rule_pee_max": (cv.positive_float, 10.0),
+    "duration_rule_min_still": (cv.positive_float, 3.0),
+    "duration_rule_min_still_low": (cv.positive_float, 5.0),
 }
 # fmt: on
 

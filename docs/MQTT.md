@@ -96,6 +96,15 @@ Sent on connecting, within a few seconds of anything in it changing, and every
 | `box_state`          | `normal`, `lifted`, `empty` or `off` ([box tracking](BOX_TRACKING.md))                      |
 | `match_tolerance`    | How far from a cat's weight a reading still counts as that cat, as a share of it              |
 | `cats`               | By name. `kg` is `null` until the cat has been weighed; the box can't recognise it before that |
+| `scale_kg`           | Everything on the scale. `null` while it is silent or not calibrated                         |
+| `measured_box_g`     | What the empty box weighed at its last deep clean. `null`: none seen yet                     |
+| `wobble_g`           | How much the scale wobbled in the last visit long enough to tell                             |
+| `uptime_s`           | Seconds since the box started                                                                |
+| `scale_problem`      | The scale doesn't answer                                                                     |
+| `lid_g`              | The lid. 0: none                                                                             |
+| `auto_box_weight`, `auto_full_litter` | Whether the box updates `box_g` and `litter_full_kg` by itself              |
+| `cal_page`           | `true` if the box serves `/setup`. Otherwise left out                                        |
+| `chip_temp_c`, `reset_reason` | Left out if the box isn't set up to send them                                       |
 | `last_visit`         | `cat` is `null` if it matched none. `type` is `urination`, `defecation`, `both`, `no_elimination` or `unknown` |
 | `last_maintenance`   | `scoop`, `top_up`, `deep_clean` or `lifted`                                                   |
 
@@ -112,6 +121,7 @@ nobody mistakes an old reading for the present.
 {
   "kg": 5.956,
   "litter_kg": 4.12,
+  "tared_g": 0,
   "cat_inside": false,
   "box_state": "normal",
   "still": true,
@@ -119,10 +129,13 @@ nobody mistakes an old reading for the present.
 }
 ```
 
-`kg` is everything on the scale. `litter_kg` is the litter by its weight right
+`kg` is everything on the scale, and `tared_g` what came on since the last visit
+ended. Both are `null` while the scale is silent or not calibrated. `litter_kg` is the litter by its weight right
 now, `null` unless the box is at rest. `still` is whether the scale has settled.
 `calibration` is where a [calibration](#calibrating) stands: `taring`, `tared` or
 `weighing`, and `null` when none is going on.
+`box_state` is left out for the first second after a start, and until the scale
+has given readings.
 
 ### `visit/last`
 
@@ -144,7 +157,8 @@ the broker keeps one message per topic. That is why:
 4. **Asking for what is already so counts as done.** If the connection drops
    before the topic is emptied, the command comes twice and does no harm.
 
-Payloads are JSON. Changes to the cats, and a scoop, wait until no visit is going on.
+Payloads are JSON. A new setting, changes to the cats, and a scoop wait until no visit is
+going on. A scoop also waits until the scale has rested for 3 seconds.
 
 ### `settings/<key>/set`
 
@@ -154,8 +168,11 @@ The new value, as a bare number. The keys are the fields of `stats`:
 | ------------------ | ----------------------------- |
 | `litter_full_kg`   | 0 to 20, 0 clears it          |
 | `deep_clean_days`  | 7 to 30, whole days           |
-| `box_g`            | 0 to 10000, 0 clears it       |
+| `box_g`            | 500 to 5000                   |
 | `classification_g` | 1 to 20                       |
+| `lid_g`            | 0 to 2000, 0 means no lid     |
+| `auto_box_weight`  | 0 or 1                        |
+| `auto_full_litter` | 0 or 1                        |
 
 ### `cats/<name>/set`
 

@@ -22,6 +22,14 @@ typedef enum {
 inline esp_reset_reason_t fake_reset_reason = ESP_RST_POWERON;
 inline esp_reset_reason_t esp_reset_reason() { return fake_reset_reason; }
 
+struct esp_app_desc_t { uint8_t app_elf_sha256[32]; };
+inline const esp_app_desc_t *esp_app_get_description() {
+  static const esp_app_desc_t app{{0x9c, 0x41, 0xe0, 0x7b}};
+  return &app;
+}
+inline uint32_t fake_ms = 0;
+inline int64_t esp_timer_get_time() { return (int64_t) fake_ms * 1000; }
+
 #define ESP_LOG_ANY(tag, ...) \
   do { \
     (void) (tag); \
@@ -87,7 +95,9 @@ inline uint32_t ulTaskNotifyTake(int, TickType_t) {
   fake_task_woken = false;
   return 1;
 }
-inline void vTaskDelay(TickType_t) {}
+inline TickType_t fake_ticks = 0;
+inline TickType_t xTaskGetTickCount() { return fake_ticks; }
+inline void vTaskDelay(TickType_t ticks) { fake_ticks += ticks; }
 inline void run_task_once() {
   fake_task_woken = true;
   try {
@@ -101,7 +111,7 @@ inline void run_task_once() {
 #define ESPHOME_VERSION_CODE VERSION_CODE(2026, 12, 0)
 
 namespace esphome {
-inline uint32_t fake_ms = 0, fake_boot_ms = 0;
+inline uint32_t fake_boot_ms = 0;
 inline uint32_t millis() { return fake_ms - fake_boot_ms; }
 inline uint64_t millis_64() { return millis(); }
 

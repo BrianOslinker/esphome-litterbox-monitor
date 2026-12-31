@@ -1,16 +1,12 @@
 #pragma once
 // A broker, and ESPHome's client for it. The broker keeps retained messages and
 // sends a client its own messages back, as Mosquitto does.
+#include <atomic>
 #include <deque>
+#include <functional>
+#include <memory>
 
 #include "esphome_stub.h"
-
-struct esp_app_desc_t { uint8_t app_elf_sha256[32]; };
-inline const esp_app_desc_t *esp_app_get_description() {
-  static const esp_app_desc_t app{{0x9c, 0x41, 0xe0, 0x7b}};
-  return &app;
-}
-inline int64_t esp_timer_get_time() { return (int64_t) esphome::millis() * 1000; }
 
 struct Sent {
   std::string topic, payload;
@@ -39,9 +35,36 @@ inline bool topic_matches(const std::string &topic, const std::string &filter) {
   return t == topic.size();
 }
 
+struct esp_mqtt_client {
+  std::function<int(const char *topic, const char *data, int len, int qos, int retain)> publish;
+};
+using esp_mqtt_client_handle_t = esp_mqtt_client *;
+inline int esp_mqtt_client_publish(esp_mqtt_client_handle_t client, const char *topic, const char *data, int len,
+                                   int qos, int retain) {
+  return client->publish(topic, data, len, qos, retain);
+}
+
 namespace esphome::mqtt {
+class MQTTBackendESP32 {
+ protected:
+  friend class MQTTClientComponent;
+  std::unique_ptr<esp_mqtt_client> handler_{new esp_mqtt_client};
+  std::atomic<uint16_t> acked_msg_id_{0};
+};
 class MQTTClientComponent {
  public:
+  MQTTClientComponent() {
+    this->mqtt_backend_.handler_->publish = [this](const char *topic, const char *data, int len, int qos, int retain) {
+      if (!this->publish(topic, data, len, qos, retain)) return -1;
+      if (this->during_publish) this->during_publish();
+      if (this->confirms) this->mqtt_backend_.acked_msg_id_ = this->next_id_;
+      return int(this->next_id_++);
+    };
+  }
+  /** False: takes messages and never answers for them, as when the connection is dying. */
+  bool confirms = true;
+  /** Runs inside a confirmed publish, while it is still under way. */
+  std::function<void()> during_publish;
   template<typename F> void subscribe(const std::string &topic, F callback, uint8_t = 0) {
     this->subscriptions_.push_back({topic, callback});
   }
@@ -106,6 +129,8 @@ class MQTTClientComponent {
       if (topic_matches(topic, s.topic))
         this->waiting_.push_back([=] { s.callback(StringRef(topic), StringRef(payload)); });
   }
+  MQTTBackendESP32 mqtt_backend_;
+  uint16_t next_id_{1};
   bool connected_{false};
   int late_{0};
   std::function<void(bool)> on_connect_;
