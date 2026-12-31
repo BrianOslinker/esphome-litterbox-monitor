@@ -27,6 +27,7 @@ Your component does the rest: tracking, scoops, refills, daily counts, the wobbl
 | Lid, digging, partly seen visits, a silent scale | `litterbox.cpp`, `scale_watch.h` | The lid is off by default |
 | Taking back a false refill | `undo.h` | |
 | Automatic empty box and full litter weights | `litterbox.cpp` | Off by default |
+| Two fixes to the daily counts | `litterbox.cpp`, commits `a289e2b` and `e9902bd` | Visits from before the clock was set stay when the day changes. A split visit counts when only its second half recognised the cat |
 | Held visits | `visit_time.h`, `visit_store.h` | A visit waits up to 24 h for the clock |
 | Confirmed visits | `mqtt_confirm.h` | QoS 1, delivered once the broker has it. Nothing else may use QoS 1 then |
 | My extra `stats` and settings | `components/litterbox_mqtt/`, [MQTT.md](MQTT.md) | |
@@ -43,9 +44,9 @@ The comments name `docs/TUNING-NOTES.md`: it is on
 | Check | Result |
 | --- | --- |
 | 1,364 recorded visits | The same verdicts as my box's firmware today |
-| 169 scenarios (`tools/host_sim`) | Pass, with the differences below |
+| 174 scenarios (`tools/host_sim`) | Pass, with the differences below |
 | Unit tests (`tools/*/run.sh`) | Pass |
-| Size | 1,129,170 bytes of flash, 121,655 of RAM set aside at build. 33 KB and 4 KB less than my firmware today |
+| Size | 1,129,250 bytes of flash, 121,727 of RAM set aside at build. 33 KB and 4 KB less than my firmware today |
 
 **Not tested:** a real box, a real broker with this version, the pages against a real box, and updating from my firmware of today or going back.
 
