@@ -10,7 +10,7 @@ The apps don't have to be the same, and you don't have to want any of it.
 
 | What | How much |
 | --- | --- |
-| Your `main` in my app | Up to `cc5d279e`. Your 35 commits after it, up to `785056bf`, aren't in yet, so this draft doesn't cover them |
+| Your `main` in my app | Up to `cc5d279e`. Your 35 commits after it, up to `785056bf`, aren't in yet, so this draft doesn't cover them. The public `showcase` is older, without your last 8 before `cc5d279e` |
 | My commits you don't have | About 300, nearly half of the added lines are tests |
 | Your files I changed | About 240 |
 | My database migrations | 7 |

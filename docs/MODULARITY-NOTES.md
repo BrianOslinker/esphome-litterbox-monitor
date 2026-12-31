@@ -14,7 +14,7 @@ Pick up whatever you like. Written with Claude's help.
 | Bringing my Pet Assistant closer to yours | [Draft](APP-PLAN.md) | A draft, nothing is built |
 | My older mains firmware | [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains), [what I changed](https://github.com/BrianOslinker/esphome-litterbox-monitor/blob/share/mains/docs/SHARED-CHANGES.md) | My box runs this, plus a later fix |
 | My battery firmware | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | An experiment. The box runs a slightly newer build |
-| My Pet Assistant | [`showcase`](https://github.com/BrianOslinker/cat-health/tree/showcase), [guide](https://github.com/BrianOslinker/cat-health/blob/showcase/docs/showcase/README.md), [demo](https://brianoslinker.github.io/cat-health/) | In use |
+| My Pet Assistant | [`showcase`](https://github.com/BrianOslinker/cat-health/tree/showcase), [guide](https://github.com/BrianOslinker/cat-health/blob/showcase/docs/showcase/README.md), [demo](https://brianoslinker.github.io/cat-health/) | In use. Slightly behind what I run |
 
 ## Pull requests
 
