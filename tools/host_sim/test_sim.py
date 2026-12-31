@@ -74,6 +74,26 @@ class Clock(SimTest):
         self.assertEqual((r.end["visits"], r.end["open"], r.end["type"]), (4, 0, "defecation"))
         self.near(r.end["waste"], 120)
 
+    def after_a_night(self, story):
+        """Off since a visit on day 360, and back without a clock"""
+        before = Run(QUIET + CAT_IN + "60 4030\n", end="restart")
+        self.assertEqual(before.end["daily"], [1, 0])
+        return Run(story, prefs=before.dir, SIM_NO_CLOCK="1")
+
+    def test_visit_before_the_clock_counts_for_the_new_day(self):
+        visit = "20 4030\n" + CAT_IN.replace("9460", "9490") + "60 4060\n"
+        r = self.after_a_night(visit + "clock 361\n10 4060\n")
+        self.assertEqual((r.at(120)["daily"], r.end["daily"]), ([2, 0], [1, 0]))
+        same_day = self.after_a_night(visit + "clock 360\n10 4060\n")
+        self.assertEqual(same_day.end["daily"], [2, 0])
+        # Only once: the day after starts at zero.
+        r = self.after_a_night(visit + "clock 361\n10 4060\nclock 362\n10 4060\n")
+        self.assertEqual(r.end["daily"], [0, 0])
+
+    def test_no_visit_before_the_clock(self):
+        r = self.after_a_night("20 4030\nclock 361\n10 4030\n")
+        self.assertEqual(r.end["daily"], [0, 0])
+
 
 class Normal(SimTest):
     def test_visit(self):

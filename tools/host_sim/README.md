@@ -19,6 +19,7 @@ One step per line, played after each other.
 | `5 stuck`            | The last reading, over and over                                   |
 | `press <button>`     | Presses it at this moment                                         |
 | `order <what> <JSON>`| A command, by the names in `box_sim.cpp`                          |
+| `clock <day>`        | The clock gets set, to this day of the year (360 at the start)    |
 
 A level without any noise looks like a dead scale, so keep some.
 

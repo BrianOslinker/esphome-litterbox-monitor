@@ -42,7 +42,7 @@ struct Story {
       std::istringstream s(line);
       std::string a, b;
       if (!(s >> a) || a[0] == '#') continue;
-      if (a == "press" || a == "order") {
+      if (a == "press" || a == "order" || a == "clock") {
         if (a == "order") s >> a;
         std::getline(s >> std::ws, b);
         orders.push_back({end, a, b});
@@ -249,6 +249,12 @@ int main() {
     if (fake_ms % 200) continue;
     while (story.next < story.orders.size() && t >= story.orders[story.next].at) {
       Order o = story.orders[story.next++];
+      if (o.topic == "clock") {
+        fake_clock_set = true;
+        fake_day = atoi(o.text.c_str());
+        clock.on_sync();
+        continue;
+      }
       if (o.topic == "press") o.topic = o.text;
       order(o);
     }

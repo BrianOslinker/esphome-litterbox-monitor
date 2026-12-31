@@ -275,12 +275,13 @@ struct ESPTime {
   bool is_valid() const { return year > 2018; }
 };
 inline bool fake_clock_set = true;
+inline int fake_day = 360;
 namespace time {
 class RealTimeClock {
  public:
   ESPTime now() {
     if (!fake_clock_set) return {(time_t) (millis() / 1000), 1970, 1};
-    return {1798000000 + (time_t) (fake_ms / 1000), 2026, 360};
+    return {1798000000 + (time_t) (fake_ms / 1000), 2026, fake_day};
   }
   void add_on_time_sync_callback(std::function<void()> f) { on_sync = f; }
   std::function<void()> on_sync;
