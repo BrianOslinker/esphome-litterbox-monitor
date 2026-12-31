@@ -453,14 +453,16 @@ class Litterbox : public Component {
   void poll_weigh_empty_box_();
   void end_event_();
   const StateResult *analyze_(int duration, int samples, bool long_enough, bool complete);
-  void score_visit_(const StateResult &visit, int duration, bool continued, bool low_end, const BlobConfig &cfg);
+  /** `first`: not counted yet. A continued event can be, if only it recognised the cat. */
+  void score_visit_(const StateResult &visit, int duration, bool first, bool continued, bool low_end,
+                    const BlobConfig &cfg);
   void show_visit_(const StateResult &visit, int duration);
-  void score_cat_(const StateResult &visit, bool continued);
+  void score_cat_(const StateResult &visit, bool first);
   void score_box_(const BoxEvent &box, BoxEventKind kind, float level_kg, float zero_g);
   void undo_raises_(const BoxEvent &box, BoxEventKind kind, float level_kg, float taken_g, bool can_come_off,
                     bool refill_off, bool refill_undone);
   float heavy_kg_() const;
-  bool score_waste_(bool cat_event, bool continued, bool low_end, float end_kg);
+  bool score_waste_(bool cat_event, bool first, bool continued, bool low_end, float end_kg);
   void journal_(const BlobEnd &end, const BlobConfig &cfg);
   BlobConfig blob_config_() const;
 
@@ -547,8 +549,9 @@ class Litterbox : public Component {
   uint32_t opened_ms_{0};
   int samples_{0};
   // The last event ended on the timeout with a cat still in the box. The visit
-  // is counted already; the next event only adds waste.
+  // is counted already, unless uncounted_s_; the next event only adds waste.
   bool continues_{false};
+  int uncounted_s_{0};  // how long that event took, if its cat wasn't recognised
 
   bool weighed_{false};      // by judge_totals_, since this start
   bool in_at_start_{false};  // something as heavy as a cat was, before that

@@ -507,6 +507,10 @@ void Litterbox::end_event_() {
     }
     if (recovered) end_kg -= sunk_kg;
 
+    const bool late = continued && cat_event && this->uncounted_s_ > 0;
+    const bool first = !continued || late;
+    const int visit_s = duration + (late ? this->uncounted_s_ : 0);
+
     const float zero_g = box.zero_valid ? box.zero_error_g : 0.0f;
     const float zero_kg = zero_g / 1000.0f;
     const float level_kg = (box.level_g - zero_g) / 1000.0f;
@@ -520,13 +524,13 @@ void Litterbox::end_event_() {
     // does matches the cat by weight, but it went inert, and that is the
     // stronger evidence.
     if (visit != nullptr && kind == BoxEventKind::NONE && !silent)
-      this->score_visit_(*visit, duration, continued, low_end, cfg);
+      this->score_visit_(*visit, visit_s, first, continued, low_end, cfg);
     else if (cat_event)
       ESP_LOGI(TAG, "Cat match dropped: the event was a %s", silent ? "silence" : box_event_str(kind));
     this->score_box_(box, kind, level_kg, zero_g);
     this->undo_raises_(box, kind, level_kg, taken_g, can_come_off, refill_off, refill_undone);
     const bool cat_inside = kind == BoxEventKind::NONE && long_enough && !box.absent && !silent &&
-                            this->score_waste_(cat_event, continued, low_end, end_kg) && !not_counted;
+                            this->score_waste_(cat_event, first, continued, low_end, end_kg) && !not_counted;
     // Only a cat ends the doubt, and not while the tare is held: that may be the weight's.
     if (cat_event && !box.absent && !cat_inside && !silent) this->setup_doubt_ = false;
 
@@ -538,8 +542,8 @@ void Litterbox::end_event_() {
         (one_left || (long_enough && (cat_event || continued || visit == nullptr || end_kg > 0.005f)))) {
       this->last_visit_.value.at = UNDATED;
       this->visit_ms_ = ms;
-      if (!continued && !low_end && !silent) {  // continued: only the same cat leaving
-        VisitSummary summary{.at = UNDATED, .duration_s = duration};
+      if (first && !low_end && !silent) {  // else only the same cat leaving
+        VisitSummary summary{.at = UNDATED, .duration_s = visit_s};
         if (cat_event) summary.cat = this->cat_names_.value[visit->detected_cat];
         summary.type = elimination_type_str(visit ? visit->elimination_type : EliminationType::UNKNOWN);
         this->visit_summary_ = summary;
@@ -570,6 +574,7 @@ void Litterbox::end_event_() {
       if (box.absent) this->continues_ = false;
     } else if (cat_inside) {
       this->continues_ = true;
+      this->uncounted_s_ = cat_event ? 0 : duration;
     } else {
       if (low_end)
         this->low_hold_.sink(old_zero_kg, ms);
@@ -630,9 +635,9 @@ const StateResult *Litterbox::analyze_(int duration, int samples, bool long_enou
   return &r;
 }
 
-void Litterbox::score_visit_(const StateResult &visit, int duration, bool continued, bool low_end,
+void Litterbox::score_visit_(const StateResult &visit, int duration, bool first, bool continued, bool low_end,
                              const BlobConfig &cfg) {
-  if (!continued && !low_end) this->show_visit_(visit, duration);
+  if (first && !low_end) this->show_visit_(visit, duration);
 
   // Judged against the weights the visit started with. A continued event is
   // only a cat leaving, too little to go by.
@@ -646,7 +651,7 @@ void Litterbox::score_visit_(const StateResult &visit, int duration, bool contin
     this->scale_wobble_->publish_state(wobble.wobble_g);
     this->base_stability_->publish_state(meter.full());
   }
-  if (visit.detected_cat >= 0 && !low_end) this->score_cat_(visit, continued);
+  if (visit.detected_cat >= 0 && !low_end) this->score_cat_(visit, first);
 }
 
 void Litterbox::show_visit_(const StateResult &visit, int duration) {
@@ -660,7 +665,7 @@ void Litterbox::show_visit_(const StateResult &visit, int duration) {
   }
 }
 
-void Litterbox::score_cat_(const StateResult &visit, bool continued) {
+void Litterbox::score_cat_(const StateResult &visit, bool first) {
   const int cat = visit.detected_cat;
   const float g = visit.weight_method == WeightMethod::REJECTED ? 0.0f : visit.cat_weight_avg;
   if (g > 0.0f && sa_plausible_weight(this->cat_weights_.value[cat] * 1000.0f, g)) {
@@ -668,7 +673,7 @@ void Litterbox::score_cat_(const StateResult &visit, bool continued) {
   } else if (g > 0.0f) {
     ESP_LOGW(TAG, "Cat %d not updated: %.2f kg can't be the same cat", cat + 1, g / 1000.0f);
   }
-  if (!continued) {
+  if (first) {
     const bool both = visit.elimination_type == EliminationType::BOTH;
     const int pee = both || visit.elimination_type == EliminationType::URINATION;
     const int poop = both || visit.elimination_type == EliminationType::DEFECATION;
@@ -764,8 +769,8 @@ void Litterbox::undo_raises_(const BoxEvent &box, BoxEventKind kind, float level
  * lets the next event (the cat leaving) add the waste. Once only: something
  * that holds this still through two timeouts is not a cat.
  */
-bool Litterbox::score_waste_(bool cat_event, bool continued, bool low_end, float end_kg) {
-  if (cat_event && !continued && !low_end) this->set_visits_(this->visits_ + 1);
+bool Litterbox::score_waste_(bool cat_event, bool first, bool continued, bool low_end, float end_kg) {
+  if (cat_event && first && !low_end) this->set_visits_(this->visits_ + 1);
   if (end_kg > this->heavy_kg_()) {
     if (!continued && this->active_.on()) {
       ESP_LOGI(TAG, "%.2f kg still on the scale, waiting for it to leave", end_kg);

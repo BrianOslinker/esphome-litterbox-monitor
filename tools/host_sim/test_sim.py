@@ -95,6 +95,27 @@ class Clock(SimTest):
         self.assertEqual(r.end["daily"], [0, 0])
 
 
+class Split(SimTest):
+    """The timeout ends an event with the cat dead still in the box; the next one is the same cat."""
+
+    def test_recognised_only_in_the_second_half(self):
+        r = Run(QUIET + "5 7000 60\n150 7000 3\n" + CAT_IN + "60 4030\n")
+        self.assertEqual([x["continued"] for x in r.records], [False, True])
+        self.assertEqual([x["visit"]["cat"] for x in r.records], [-1, 0])
+        self.assertEqual((r.end["daily"], r.end["visits"], r.end["open"]), ([1, 0], 4, 0))
+        self.assertEqual(r.end["type"], "defecation")
+        self.near(r.end["waste"], 120)
+
+    def test_recognised_in_both(self):
+        r = Run(QUIET + "15 9460 60\n150 9460 3\n" + CAT_IN + "60 4030\n")
+        self.assertEqual([x["continued"] for x in r.records], [False, True])
+        self.assertEqual((r.end["daily"], r.end["visits"], r.end["open"]), ([1, 0], 4, 0))
+
+    def test_recognised_in_neither(self):
+        r = Run(QUIET + "5 7000 60\n150 7000 3\n10 7000 60\n60 4030\n")
+        self.assertEqual((r.end["daily"], r.end["visits"], r.end["open"]), ([0, 0], 3, 0))
+
+
 class Normal(SimTest):
     def test_visit(self):
         r = Run(QUIET + CAT_IN + "60 4030\n")
