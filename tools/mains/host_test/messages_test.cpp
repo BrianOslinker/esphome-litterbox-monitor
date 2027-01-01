@@ -57,21 +57,33 @@ static CheckIn check_in() {
   c.cat_kg[0] = 5.4f, c.cat_kg[1] = 7.1f;
   c.scale_kg = 4.123f;
   c.box_g = 1690, c.lid_g = 491;
+  c.scale_problem = false;
+  c.box_state = "normal";
+  c.zero_drift_g = -3.0f;
+  c.calibrated_at = 1798000000;
+  c.uptime_s = 5000;
+  c.reset_reason = "Software Reset";
+  c.rssi = -61;
+  c.cal_page = false;
+  c.missing_mask = 0;
+  c.base_unstable = false;
+  c.wobble_g = 42.0f;
+  c.measured_box_g = 1690.0f;
+  c.chip_temp_c = 38.5f;
+  c.litter_added_g = 800.0f;
+  c.auto_box_weight = false;
+  c.auto_full_litter = false;
   return c;
 }
-static MainsFacts facts() {
-  return {false, "normal", -3.0f, 1798000000, 5000, "Software Reset", -61, false, 0, false, 42.0f, 1690.0f, 38.5f, 800.0f,
-          false, false};
-}
-static std::string stats(const CheckIn &c, const MainsFacts &f) {
+static std::string stats(const CheckIn &c) {
   static char buf[MAINS_STATS_LEN];
-  mains_stats_json(buf, sizeof(buf), c, f);
+  mains_stats_json(buf, sizeof(buf), c);
   return buf;
 }
 
 static void a_box_on_mains() {
   CheckIn c = check_in();
-  std::string s = stats(c, facts());
+  std::string s = stats(c);
   CHECK(reads(s));
   for (const char *part : {"\"kind\":\"litterbox\"", "\"power\":\"mains\"", "\"heartbeat_s\":300", "\"at\":1798500000",
                            "\"ota_send\":null", "\"ota_result\":null", "\"ota_reason\":null", "\"waste_g\":90",
@@ -84,18 +96,17 @@ static void a_box_on_mains() {
     if (!has(s, part)) fails++, printf("FAIL missing %s in %s\n", part, s.c_str());
   for (const char *part : {"battery_", "\"mode\"", "\"checks\""}) CHECK(!has(s, part));
   c.at = 0;
-  CHECK(has(stats(c, facts()), "\"at\":null"));
+  CHECK(has(stats(c), "\"at\":null"));
 }
 static void unknown_is_null() {
   CheckIn c = check_in();
   c.waste_g = c.litter_kg = c.visits = c.scale_kg = NAN;
   c.box_g = c.litter_full_kg = c.lid_g = 0;
   c.cat_kg[0] = 0;
-  MainsFacts f = facts();
-  f.zero_drift_g = f.wobble_g = f.rssi = f.measured_box_g = f.chip_temp_c = f.litter_added_g = NAN;
-  f.calibrated_at = 0;
-  f.box_state = f.reset_reason = nullptr;
-  std::string s = stats(c, f);
+  c.zero_drift_g = c.wobble_g = c.rssi = c.measured_box_g = c.chip_temp_c = c.litter_added_g = NAN;
+  c.calibrated_at = 0;
+  c.box_state = c.reset_reason = nullptr;
+  std::string s = stats(c);
   CHECK(reads(s) && !has(s, "nan"));
   for (const char *k : {"waste_g", "litter_kg", "visits_since_clean", "scale_kg", "box_g", "litter_full_kg", "cat1_kg", "zero_drift_g",
                         "wobble_g", "measured_box_g", "chip_temp_c", "litter_added_g", "rssi", "calibrated_at", "box_state", "reset_reason"})
@@ -112,16 +123,23 @@ static void the_longest_fits() {
                    &c.box_g, &c.lid_g}) *v = 1234567.0f;
   c.set_id = c.clean_id = "ffffffff";
   c.set_result = c.clean_result = "changed";
-  std::string s = stats(c, {false, "normal", -1234567, UINT32_MAX, UINT32_MAX, reason.c_str(), -1234567, false, 15, false, 1234567,
-                            1234567, -123.4f, 1234567, true, true});
+  c.zero_drift_g = -1234567;
+  c.calibrated_at = c.uptime_s = UINT32_MAX;
+  c.reset_reason = reason.c_str();
+  c.rssi = -1234567;
+  c.missing_mask = 15;
+  c.wobble_g = c.measured_box_g = c.litter_added_g = 1234567;
+  c.chip_temp_c = -123.4f;
+  c.auto_box_weight = c.auto_full_litter = true;
+  std::string s = stats(c);
   CHECK(reads(s) && has(s, "\"wobble_g\":1234567") && has(s, "\"measured_box_g\":1234567") && has(s, "\"chip_temp_c\":-123.4") &&
         has(s, "\"litter_added_g\":1234567") && has(s, "\"auto_box_weight\":true") && has(s, "\"auto_full_litter\":true") &&
         s.size() < MAINS_STATS_LEN - 1);
 }
 static void a_reason_is_escaped() {
-  MainsFacts f = facts();
-  f.reset_reason = "a \"b\" \\ c\n";
-  std::string s = stats(check_in(), f);
+  CheckIn c = check_in();
+  c.reset_reason = "a \"b\" \\ c\n";
+  std::string s = stats(c);
   CHECK(reads(s) && has(s, "a \\\"b\\\" \\\\ c "));
 }
 static void live() {
@@ -138,13 +156,12 @@ static void live() {
 }
 static void page() {
   CheckIn c{};
-  MainsFacts f{};
   PageFacts g{};
   char b[MAINS_PAGE_LEN];
   c.at = 0, c.pending = 0, c.fw = "0123abcd", c.scale_kg = NAN;
-  f.zero_drift_g = f.wobble_g = f.rssi = NAN;
+  c.zero_drift_g = c.wobble_g = c.rssi = NAN;
   g.name = "Mains Litter Box", g.wobble_max_g = 100;
-  mains_page_json(b, sizeof(b), c, f, g);
+  mains_page_json(b, sizeof(b), c, g);
   CHECK(std::string(b) ==
         "{\"name\":\"Mains Litter Box\",\"kg\":null,\"calibrated\":false,\"cat\":false,\"box_state\":null,\"lid_off\":false,"
         "\"visit\":false,\"held\":0,\"problem\":false,\"unstable\":false,\"cal_at\":null,\"drift\":null,\"wobble\":null,"
@@ -152,13 +169,13 @@ static void page() {
         "\"reset\":null,\"cal\":\"/setup\"}");
   // Everything at its longest still fits.
   const std::string reset(80, 'r');
-  c.at = f.calibrated_at = f.uptime_s = UINT32_MAX, c.pending = g.held = 2000000000, c.scale_kg = -12345.678f;
-  f.zero_drift_g = f.wobble_g = f.rssi = -1234567.0f, f.box_state = "lifted", f.reset_reason = reset.c_str();
+  c.at = c.calibrated_at = c.uptime_s = UINT32_MAX, c.pending = g.held = 2000000000, c.scale_kg = -12345.678f;
+  c.zero_drift_g = c.wobble_g = c.rssi = -1234567.0f, c.box_state = "lifted", c.reset_reason = reset.c_str();
   g.calibrated = g.cat = g.broker = g.wifi = true;
-  mains_page_json(b, sizeof(b), c, f, g);
+  mains_page_json(b, sizeof(b), c, g);
   CHECK(reads(b) && has(b, reset.c_str()) && has(b, "\"clock\":true") && has(b, "\"rssi\":-1234567,"));
   g.wifi = false;  // the sensor keeps its last reading
-  mains_page_json(b, sizeof(b), c, f, g);
+  mains_page_json(b, sizeof(b), c, g);
   CHECK(has(b, "\"rssi\":null,"));
 }
 static void timer() {
@@ -178,46 +195,44 @@ static void timer() {
   }
 }
 static void what_counts_as_a_change() {
-  const uint32_t was = fingerprint(check_in(), facts());
+  const uint32_t was = fingerprint(check_in());
   CheckIn c = check_in();
-  MainsFacts f = facts();
-  c.at++, c.scale_kg += 1, c.cat_kg[0] += 0.001f, f.uptime_s++, f.rssi--, f.zero_drift_g++, f.wobble_g++, f.chip_temp_c += 1.0f;
-  CHECK(fingerprint(c, f) == was);
+  c.at++, c.scale_kg += 1, c.cat_kg[0] += 0.001f, c.uptime_s++, c.rssi--, c.zero_drift_g++, c.wobble_g++, c.chip_temp_c += 1.0f;
+  CHECK(fingerprint(c) == was);
   int i = 0;
   auto changes = [&](auto change) {
     CheckIn d = check_in();
-    MainsFacts g = facts();
-    change(d, g);
-    if (fingerprint(d, g) == was) fails++, printf("FAIL change %d not seen\n", i);
+    change(d);
+    if (fingerprint(d) == was) fails++, printf("FAIL change %d not seen\n", i);
     i++;
   };
-  changes([](CheckIn &d, MainsFacts &) { d.waste_g = 120; });
-  changes([](CheckIn &d, MainsFacts &) { d.waste_g = NAN; });
-  changes([](CheckIn &d, MainsFacts &) { d.litter_kg = 2.4f; });
-  changes([](CheckIn &d, MainsFacts &) { d.litter_full_kg = 4.5f; });
-  changes([](CheckIn &d, MainsFacts &) { d.visits = 4; });
-  changes([](CheckIn &d, MainsFacts &) { d.deep_clean_due++; });
-  changes([](CheckIn &d, MainsFacts &) { d.deep_clean_days = 14; });
-  changes([](CheckIn &d, MainsFacts &) { d.cat_kg[1] = 7.2f; });
-  changes([](CheckIn &d, MainsFacts &) { d.box_g = 1700; });
-  changes([](CheckIn &d, MainsFacts &) { d.lid_g = 0; });
-  changes([](CheckIn &d, MainsFacts &) { d.pending = 1; });
-  changes([](CheckIn &d, MainsFacts &) { d.set_id = "0000000a"; });
-  changes([](CheckIn &d, MainsFacts &) { d.set_result = "applied"; });
-  changes([](CheckIn &d, MainsFacts &) { d.clean_id = "0000000a"; });
-  changes([](CheckIn &d, MainsFacts &) { d.clean_result = "changed"; });
-  changes([](CheckIn &, MainsFacts &g) { g.scale_problem = true; });
-  changes([](CheckIn &, MainsFacts &g) { g.box_state = "off"; });
-  changes([](CheckIn &, MainsFacts &g) { g.base_unstable = true; });
-  changes([](CheckIn &, MainsFacts &g) { g.measured_box_g = 1750; });
-  changes([](CheckIn &, MainsFacts &g) { g.measured_box_g = NAN; });
-  changes([](CheckIn &, MainsFacts &g) { g.litter_added_g = 900; });
-  changes([](CheckIn &, MainsFacts &g) { g.auto_box_weight = true; });
-  changes([](CheckIn &, MainsFacts &g) { g.auto_full_litter = true; });
+  changes([](CheckIn &d) { d.waste_g = 120; });
+  changes([](CheckIn &d) { d.waste_g = NAN; });
+  changes([](CheckIn &d) { d.litter_kg = 2.4f; });
+  changes([](CheckIn &d) { d.litter_full_kg = 4.5f; });
+  changes([](CheckIn &d) { d.visits = 4; });
+  changes([](CheckIn &d) { d.deep_clean_due++; });
+  changes([](CheckIn &d) { d.deep_clean_days = 14; });
+  changes([](CheckIn &d) { d.cat_kg[1] = 7.2f; });
+  changes([](CheckIn &d) { d.box_g = 1700; });
+  changes([](CheckIn &d) { d.lid_g = 0; });
+  changes([](CheckIn &d) { d.pending = 1; });
+  changes([](CheckIn &d) { d.set_id = "0000000a"; });
+  changes([](CheckIn &d) { d.set_result = "applied"; });
+  changes([](CheckIn &d) { d.clean_id = "0000000a"; });
+  changes([](CheckIn &d) { d.clean_result = "changed"; });
+  changes([](CheckIn &d) { d.scale_problem = true; });
+  changes([](CheckIn &d) { d.box_state = "off"; });
+  changes([](CheckIn &d) { d.base_unstable = true; });
+  changes([](CheckIn &d) { d.measured_box_g = 1750; });
+  changes([](CheckIn &d) { d.measured_box_g = NAN; });
+  changes([](CheckIn &d) { d.litter_added_g = 900; });
+  changes([](CheckIn &d) { d.auto_box_weight = true; });
+  changes([](CheckIn &d) { d.auto_full_litter = true; });
 }
 
 int main(int argc, char **) {
-  if (argc > 1) return puts(stats(check_in(), facts()).c_str()), 0;  // for the app's own reader
+  if (argc > 1) return puts(stats(check_in()).c_str()), 0;  // for the app's own reader
   a_box_on_mains();
   unknown_is_null();
   the_longest_fits();

@@ -48,16 +48,16 @@ inline void jclose(char *&p, char *buf) {
   *p = '\0';
 }
 
-/** What both kinds of box say of themselves. */
+/** What every litter box says of itself, mains or battery. */
 struct CheckIn {
-  uint32_t at;           // Unix seconds; 0 = clock not set
-  uint32_t heartbeat_s;  // check-in interval
-  int pending;           // visits the broker hasn't confirmed
+  uint32_t at = 0;           // Unix seconds; 0 = clock not set
+  uint32_t heartbeat_s = 0;  // check-in interval
+  int pending = 0;           // visits the broker hasn't confirmed
   // The running build (box_build.h).
-  const char *project;
-  uint32_t chip;
-  uint32_t slot;  // app slot size, bytes
-  const char *fw;
+  const char *project = nullptr;
+  uint32_t chip = 0;
+  uint32_t slot = 0;  // app slot size, bytes
+  const char *fw = nullptr;
   // Firmware updates from the app: a box that takes none leaves them null.
   const char *ota_send = nullptr;
   const char *ota_result = nullptr;
@@ -79,6 +79,23 @@ struct CheckIn {
   const char *set_result = nullptr;
   const char *clean_id = nullptr;
   const char *clean_result = nullptr;
+  // Scale health, box tracking and device diagnostics shared by both boxes.
+  bool scale_problem = false;
+  const char *box_state = nullptr;
+  float zero_drift_g = NAN;
+  uint32_t calibrated_at = 0;  // Unix seconds; 0 = never
+  uint32_t uptime_s = 0;       // seconds since boot; on a sleeping box, since wake
+  const char *reset_reason = nullptr;
+  float rssi = NAN;
+  bool cal_page = false;      // it serves /calibrate or /setup
+  int missing_mask = 0;       // cells that don't answer, a bit each (1-chip: 0 or 1)
+  bool base_unstable = false;
+  float wobble_g = NAN;         // of the last visit long enough to say
+  float measured_box_g = NAN;   // empty box weighed at the last deep clean; NAN = none yet
+  float chip_temp_c = NAN;      // ESP32 internal temperature sensor; NAN = unknown
+  float litter_added_g = NAN;   // litter poured in the last top-up or deep clean; NAN = unknown
+  bool auto_box_weight = false;   // deep cleans update Empty Box Weight automatically
+  bool auto_full_litter = false;  // refills past full raise Full Litter Weight automatically
 };
 
 inline void check_in_head(char *&p, char *end, const CheckIn &c) {
@@ -115,52 +132,36 @@ inline void check_in_contents(char *&p, char *end, const CheckIn &c) {
   jstr(p, end, "clean_result", c.clean_result);
 }
 
-/** What only a box on mains power says. */
-struct MainsFacts {
-  bool scale_problem;
-  const char *box_state;
-  float zero_drift_g;
-  uint32_t calibrated_at;  // Unix seconds; 0 = never
-  uint32_t uptime_s;
-  const char *reset_reason;
-  float rssi;
-  bool cal_page;     // it serves /calibrate
-  int missing_mask;  // cells that don't answer, a bit each
-  bool base_unstable;
-  float wobble_g;         // of the last visit long enough to say
-  float measured_box_g;   // empty box weighed at the last deep clean; NAN = none yet
-  float chip_temp_c;      // ESP32 internal temperature sensor; NAN = unknown
-  float litter_added_g;   // litter poured in the last top-up or deep clean; NAN = unknown
-  bool auto_box_weight;   // deep cleans update Empty Box Weight automatically
-  bool auto_full_litter;  // refills past full raise Full Litter Weight automatically
-};
+inline void check_in_diagnostics(char *&p, char *end, const CheckIn &c) {
+  jbool(p, end, "scale_problem", c.scale_problem);
+  jstr(p, end, "box_state", c.box_state);
+  jnum(p, end, "zero_drift_g", c.zero_drift_g, 0);
+  jnum(p, end, "calibrated_at", c.calibrated_at ? static_cast<double>(c.calibrated_at) : NAN, 0);
+  jnum(p, end, "uptime_s", c.uptime_s, 0);
+  jstr(p, end, "reset_reason", c.reset_reason);
+  jnum(p, end, "rssi", c.rssi, 0);
+  jbool(p, end, "cal_page", c.cal_page);
+  jnum(p, end, "missing_cells_mask", c.missing_mask, 0);
+  jbool(p, end, "base_unstable", c.base_unstable);
+  jnum(p, end, "wobble_g", c.wobble_g, 0);
+  jnum(p, end, "measured_box_g", c.measured_box_g, 0);
+  jnum(p, end, "chip_temp_c", c.chip_temp_c, 1);
+  jnum(p, end, "litter_added_g", c.litter_added_g, 0);
+  jbool(p, end, "auto_box_weight", c.auto_box_weight);
+  jbool(p, end, "auto_full_litter", c.auto_full_litter);
+}
 
 /** Holds mains_stats_json() with every field at its longest (host test). */
 static const size_t MAINS_STATS_LEN = 1536, MAINS_LIVE_LEN = 160;
 
 /** For ${mqtt_topic}/stats, kept by the broker. */
-inline void mains_stats_json(char *buf, size_t len, const CheckIn &c, const MainsFacts &f) {
+inline void mains_stats_json(char *buf, size_t len, const CheckIn &c) {
   char *p = buf, *end = buf + len - 1;
   jput(p, end, "{");
   check_in_head(p, end, c);
   jstr(p, end, "power", "mains");  // without it the app takes the box for one that sleeps
   check_in_contents(p, end, c);
-  jbool(p, end, "scale_problem", f.scale_problem);
-  jstr(p, end, "box_state", f.box_state);
-  jnum(p, end, "zero_drift_g", f.zero_drift_g, 0);
-  jnum(p, end, "calibrated_at", f.calibrated_at ? static_cast<double>(f.calibrated_at) : NAN, 0);
-  jnum(p, end, "uptime_s", f.uptime_s, 0);
-  jstr(p, end, "reset_reason", f.reset_reason);
-  jnum(p, end, "rssi", f.rssi, 0);
-  jbool(p, end, "cal_page", f.cal_page);
-  jnum(p, end, "missing_cells_mask", f.missing_mask, 0);
-  jbool(p, end, "base_unstable", f.base_unstable);
-  jnum(p, end, "wobble_g", f.wobble_g, 0);
-  jnum(p, end, "measured_box_g", f.measured_box_g, 0);
-  jnum(p, end, "chip_temp_c", f.chip_temp_c, 1);
-  jnum(p, end, "litter_added_g", f.litter_added_g, 0);
-  jbool(p, end, "auto_box_weight", f.auto_box_weight);
-  jbool(p, end, "auto_full_litter", f.auto_full_litter);
+  check_in_diagnostics(p, end, c);
   jclose(p, buf);
 }
 
@@ -180,30 +181,30 @@ struct PageFacts {
 /** Holds mains_page_json() with every field at its longest (host test). */
 static const size_t MAINS_PAGE_LEN = 640;
 
-inline void mains_page_json(char *buf, size_t len, const CheckIn &c, const MainsFacts &f, const PageFacts &g) {
+inline void mains_page_json(char *buf, size_t len, const CheckIn &c, const PageFacts &g) {
   char *p = buf, *end = buf + len - 1;
   jput(p, end, "{");
   jstr(p, end, "name", g.name);
   jnum(p, end, "kg", c.scale_kg, 3);
   jbool(p, end, "calibrated", g.calibrated);
   jbool(p, end, "cat", g.cat);
-  jstr(p, end, "box_state", f.box_state);
+  jstr(p, end, "box_state", c.box_state);
   jbool(p, end, "lid_off", g.lid_off);
   jbool(p, end, "visit", g.visit);
   jnum(p, end, "held", g.held, 0);
-  jbool(p, end, "problem", f.scale_problem);
-  jbool(p, end, "unstable", f.base_unstable);
-  jnum(p, end, "cal_at", f.calibrated_at ? static_cast<double>(f.calibrated_at) : NAN, 0);
-  jnum(p, end, "drift", f.zero_drift_g, 0);
-  jnum(p, end, "wobble", f.wobble_g, 0);
+  jbool(p, end, "problem", c.scale_problem);
+  jbool(p, end, "unstable", c.base_unstable);
+  jnum(p, end, "cal_at", c.calibrated_at ? static_cast<double>(c.calibrated_at) : NAN, 0);
+  jnum(p, end, "drift", c.zero_drift_g, 0);
+  jnum(p, end, "wobble", c.wobble_g, 0);
   jnum(p, end, "wobble_max", g.wobble_max_g, 0);
-  jnum(p, end, "rssi", g.wifi ? f.rssi : NAN, 0);  // the sensor keeps its last reading
+  jnum(p, end, "rssi", g.wifi ? c.rssi : NAN, 0);  // the sensor keeps its last reading
   jbool(p, end, "broker", g.broker);
   jnum(p, end, "pending", c.pending, 0);
   jbool(p, end, "clock", c.at != 0);
   jstr(p, end, "fw", c.fw);
-  jnum(p, end, "uptime", f.uptime_s, 0);
-  jstr(p, end, "reset", f.reset_reason);
+  jnum(p, end, "uptime", c.uptime_s, 0);
+  jstr(p, end, "reset", c.reset_reason);
   jstr(p, end, "cal", "/setup");  // components/setup_page
   jclose(p, buf);
 }
@@ -233,14 +234,14 @@ inline float litter_by_weight(float level_kg, float box_g, float waste_g) {
 }
 
 /** Changes when the app should hear of it now. Leaves out what always moves: times, signal, the scale itself. */
-inline uint32_t fingerprint(const CheckIn &c, const MainsFacts &f) {
+inline uint32_t fingerprint(const CheckIn &c) {
   char text[400];
   char *p = text, *end = text + sizeof(text);
   jput(p, end, "%d,%.0f,%.2f,%.3f,%.0f,%u,%.0f,%.2f,%.2f,%.0f,%.0f,", c.pending, c.waste_g, c.litter_kg, c.litter_full_kg, c.visits,
        static_cast<unsigned>(c.deep_clean_due), c.deep_clean_days, c.cat_kg[0], c.cat_kg[1], c.box_g, c.lid_g);
-  for (const char *s : {c.set_id, c.set_result, c.clean_id, c.clean_result, f.box_state}) jput(p, end, "%s,", s ? s : "");
-  jput(p, end, "%d,%d,%d,%.0f,%.0f,%d,%d", f.scale_problem, f.base_unstable, f.missing_mask, f.measured_box_g,
-       f.litter_added_g, f.auto_box_weight, f.auto_full_litter);
+  for (const char *s : {c.set_id, c.set_result, c.clean_id, c.clean_result, c.box_state}) jput(p, end, "%s,", s ? s : "");
+  jput(p, end, "%d,%d,%d,%.0f,%.0f,%d,%d", c.scale_problem, c.base_unstable, c.missing_mask, c.measured_box_g,
+       c.litter_added_g, c.auto_box_weight, c.auto_full_litter);
   uint32_t h = 2166136261u;
   for (const char *q = text; q < p; q++) h = (h ^ static_cast<uint8_t>(*q)) * 16777619u;
   return h;

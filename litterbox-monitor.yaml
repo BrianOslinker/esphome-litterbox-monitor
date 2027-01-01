@@ -114,6 +114,9 @@ substitutions:
   # after a small refill undoes it. See docs/TUNING-NOTES.md, "Refills".
   refill_undo_s: "7200"
   refill_undo_tolerance: "50" # g
+  # An automatic raise of Full Litter Weight is taken back for this long, if
+  # what raised it comes off and leaves about the old full weight.
+  raise_undo_s: "86400"
 
   # Mass that sits this long without a wobble (1 s σ under
   # top_up_still_sigma) is litter, not a cat, whatever it weighs: the stillest
@@ -304,6 +307,14 @@ globals:
   - id: refill_was
     type: float[5]
     initial_value: "{0.0, NAN, NAN, NAN, NAN}"
+  # millis() when Full Litter Weight was last raised automatically; 0 = none to take back
+  - id: raise_ms
+    type: uint32_t
+    initial_value: "0"
+  # Full Litter Weight (kg) before the first of those raises, and after the last
+  - id: raise_was
+    type: float[2]
+    initial_value: "{NAN, NAN}"
   # Optional automatic updates (default off; controlled over MQTT)
   - id: auto_box_weight
     type: bool
@@ -1984,22 +1995,21 @@ interval:
           c.scale_kg = kg;
           c.box_g = id(litterbox_weight).state;
           c.lid_g = id(lid_weight).state;
-          box::MainsFacts facts{};
-          facts.scale_problem = id(scale_problem).state;
-          facts.box_state = state;
-          facts.zero_drift_g = id(zero_drift).state;
-          facts.calibrated_at = static_cast<uint32_t>(id(calibration_timestamp));
-          facts.uptime_s = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
-          facts.reset_reason = id(reset_reason).state.c_str();
-          facts.rssi = id(wifi_signal_db).state;
-          facts.base_unstable = id(base_stability).state;
-          facts.wobble_g = id(scale_wobble).state;
-          facts.measured_box_g = id(measured_box_weight).state;
-          facts.chip_temp_c = id(chip_temp).state;
-          facts.litter_added_g = id(saved_litter_added);
-          facts.auto_box_weight = id(auto_box_weight);
-          facts.auto_full_litter = id(auto_full_litter);
-          facts.cal_page = true;  // /calibrate leads to /setup
+          c.scale_problem = id(scale_problem).state;
+          c.box_state = state;
+          c.zero_drift_g = id(zero_drift).state;
+          c.calibrated_at = static_cast<uint32_t>(id(calibration_timestamp));
+          c.uptime_s = static_cast<uint32_t>(esp_timer_get_time() / 1000000);
+          c.reset_reason = id(reset_reason).state.c_str();
+          c.rssi = id(wifi_signal_db).state;
+          c.base_unstable = id(base_stability).state;
+          c.wobble_g = id(scale_wobble).state;
+          c.measured_box_g = id(measured_box_weight).state;
+          c.chip_temp_c = id(chip_temp).state;
+          c.litter_added_g = id(saved_litter_added);
+          c.auto_box_weight = id(auto_box_weight);
+          c.auto_full_litter = id(auto_full_litter);
+          c.cal_page = true;  // /calibrate leads to /setup
 
           // The page has to work without the broker too.
           {
@@ -2014,7 +2024,7 @@ interval:
             page.broker = online;
             page.wobble_max_g = ${wobble_threshold};
             char json[box::MAINS_PAGE_LEN];
-            box::mains_page_json(json, sizeof(json), c, facts, page);
+            box::mains_page_json(json, sizeof(json), c, page);
             id(status_page).set_status(json);
           }
           if (!online) return;
@@ -2024,10 +2034,10 @@ interval:
           c.set_result = box::order_result_str(id(set_order_result));
           c.clean_id = box::order_id_str(id(clean_order_id), clean_id);
           c.clean_result = box::order_result_str(id(clean_order_result));
-          const uint32_t print = box::fingerprint(c, facts);
+          const uint32_t print = box::fingerprint(c);
           if (!box::check_in_timer().due(millis(), print)) return;
           char json[box::MAINS_STATS_LEN];
-          box::mains_stats_json(json, sizeof(json), c, facts);
+          box::mains_stats_json(json, sizeof(json), c);
           if (id(mqtt_client).publish("${mqtt_topic}/stats", json, strlen(json), 0, true))
             box::check_in_timer().sent(millis(), print);
   # Wi-Fi's own restart after 15 min offline waits for visits: see RestartHold.
@@ -2607,11 +2617,10 @@ script:
           // However slowly it was lifted off, that is no scoop either.
           if (id(refill_ms) != 0 && millis() - id(refill_ms) >= ${refill_undo_s} * 1000UL) id(refill_ms) = 0;
           const float taken_g = -end_tared_kg * 1000.0f;
+          const bool can_come_off = (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
+                                    !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled);
           bool refill_off =
-              id(refill_ms) != 0 &&
-              (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
-              !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled) &&
-              taken_g > id(refill_was)[0] - ${refill_undo_tolerance};
+              id(refill_ms) != 0 && can_come_off && taken_g > id(refill_was)[0] - ${refill_undo_tolerance};
           // More than that came off: it went along with a scoop, or something else.
           bool refill_undone = refill_off && taken_g < id(refill_was)[0] + ${refill_undo_tolerance};
           if (refill_undone) kind = box.kind = BoxEventKind::NONE;
@@ -2781,9 +2790,31 @@ script:
               auto call = id(litter_full_weight).make_call();
               call.set_value(id(refill_was)[3]);
               call.perform();
+              id(raise_was)[1] = id(refill_was)[3];
             }
             id(refill_ms) = 0;
             ESP_LOGI("BOX", "The %.0f g refill came off again: taken back", id(refill_was)[0]);
+          }
+
+          // The same for a raise that refill_was doesn't cover: from a deep clean, an
+          // earlier refill, or one longer ago. A scoop takes less than this, or leaves
+          // the litter well above the old full weight.
+          if (id(raise_ms) != 0 && (kind == BoxEventKind::DEEP_CLEAN || millis() - id(raise_ms) >= ${raise_undo_s} * 1000UL ||
+                                    fabsf(id(litter_full_weight).state - id(raise_was)[1]) >= 0.01f)) {
+            id(raise_ms) = 0;
+          }
+          const float left_kg = level_kg - box_kg;
+          if (id(raise_ms) != 0 && can_come_off && taken_g >= ${min_top_up_weight} &&
+              left_kg <= id(raise_was)[0] + ${min_top_up_weight} / 1000.0f) {
+            const float back_kg = std::max(id(raise_was)[0], ceilf(left_kg * 10.0f) / 10.0f);
+            if (back_kg < id(litter_full_weight).state) {
+              auto call = id(litter_full_weight).make_call();
+              call.set_value(back_kg);
+              call.perform();
+              ESP_LOGI("litter", "Full Litter Weight back to %.1f kg", back_kg);
+            }
+            if (!refill_off) id(litter_weight).publish_state(left_kg);
+            id(raise_ms) = 0;
           }
 
           // Optional (default off): raise Full Litter Weight when refilled past full.
@@ -2795,6 +2826,9 @@ script:
               id(refill_was)[3] = full_kg;
               id(refill_was)[4] = raised_kg;
             }
+            if (id(raise_ms) == 0) id(raise_was)[0] = full_kg;
+            id(raise_was)[1] = raised_kg;
+            id(raise_ms) = millis() | 1;
             auto call = id(litter_full_weight).make_call();
             call.set_value(raised_kg);
             call.perform();

@@ -528,6 +528,39 @@ class FalseRefill(SimTest):
         self.assertEqual(r.at(90)["full"], 4.4)
         self.undone(r)
 
+    AUTO = QUIET + order("settings", id="0000000b", auto_full_litter=True) + "5 4000\n"
+    CLEAN = "3 2000 800\n20 0\n5 1500 300\n20 1680\n"  # box away, back empty
+
+    def test_raise_undone_when_put_down_with_a_deep_clean(self):
+        for litter_g, full in ((2320, 2.5), (2700, 2.7)):
+            level = 1680 + litter_g
+            r = Run(self.AUTO + self.CLEAN + f"10 {level + 1980} 60\n60 {level + 1980}\n2 5000 300\n60 {level}\n")
+            self.assertGreater(r.at(150)["full"], 4.2)
+            self.near(r.end["full"], full, 0.11)
+            self.near(r.end["litter"], litter_g / 1000, 0.01)
+
+    def test_raises_undone_for_two_things(self):
+        two = self.AUTO + self.ON + "2 6300 300\n60 6980\n"
+        for first_off in (5980, 5000):
+            r = Run(two + f"2 6300 300\n60 {first_off}\n" + self.OFF)
+            self.assertEqual(r.end["full"], 2.5, first_off)
+            self.near(r.end["litter"], 2.32, 0.33)
+
+    def test_raise_undone_after_hours_but_not_days(self):
+        for wait_s, full in ((10800, 2.5), (90000, 4.4)):
+            r = Run(self.AUTO + self.ON + f"{wait_s} 5980\n" + self.OFF)
+            self.assertEqual(r.end["full"], full, wait_s)
+
+    def test_raise_stays_for_real_litter(self):
+        for after in ("40 5700 80\n60 5830\n", "40 5300 80\n60 5600\n"):  # scooped out 150 g, 380 g
+            r = Run(self.AUTO + self.ON + after)
+            self.assertEqual((r.end["visits"], r.end["full"]), (0, 4.4))
+
+    def test_full_set_by_hand_since_stays(self):
+        by_hand = order("settings", id="0000000d", litter_full_kg=5.0) + "5 5980\n"
+        r = Run(self.AUTO + self.ON + by_hand + "10800 5980\n" + self.OFF)
+        self.assertEqual(r.end["full"], 5.0)
+
     def test_taken_off_slowly_is_not_a_scoop(self):
         self.undone(Run(QUIET + self.ON + "30 5000 300\n60 4000\n"))
 
