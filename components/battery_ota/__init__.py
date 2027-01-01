@@ -38,7 +38,7 @@ AUTO_LOAD = ["json", "watchdog"]
 # - ESP-IDF's rtc_sleep.c and sleep_modes.c (esp32s3): rtc_sleep_init() is the
 #   last to say whether the RTC watchdog pauses in sleep, by cfg.rtc_wdt_en, and
 #   one that is already on is left as it is (sleep_watchdog.cpp)
-CHECKED_VERSIONS = ("2026.12.2",)
+CHECKED_VERSIONS = ("2026.12.2", "2026.12.3")
 
 CONF_SCALE_ID = "scale_id"
 CONF_CALIBRATION_TARE = "calibration_tare"

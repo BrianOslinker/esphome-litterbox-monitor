@@ -10,7 +10,8 @@
 //
 //   cmd/settings  {"id":"1f2e3d4c","litter_full_kg":4.6,"deep_clean_days":21,
 //                  "cat1_kg":5.4,"cat2_kg":7.1,
-//                  "box_g":1690,"lid_g":491}             any of the values
+//                  "box_g":1690,"lid_g":491,
+//                  "auto_box_weight":true,"auto_full_litter":false}   any of the values
 //   cmd/clean     {"id":"1f2e3d4c","do":"scoop","visits":3,"waste_g":146}
 //                 {"id":"1f2e3d4c","do":"deep_clean","at":1798000000}
 
@@ -62,6 +63,8 @@ struct SettingsOrder {
   float deep_clean_days = NAN;
   float cat_kg[ORDER_CATS] = {NAN, NAN};
   float box_g = NAN, lid_g = NAN;  // the empty box with its lid; the lid
+  int8_t auto_box_weight = -1;     // -1 = not in the order, 0 = off, 1 = on
+  int8_t auto_full_litter = -1;    // -1 = not in the order, 0 = off, 1 = on
   /** Everything in it was a value this firmware knows, within its limits. */
   bool good = true;
 
@@ -76,9 +79,16 @@ struct SettingsOrder {
     else good = false;
   }
 
+  /** Takes one of its boolean switches. */
+  void take_bool(const char *key, bool v) {
+    if (strcmp(key, "auto_box_weight") == 0) auto_box_weight = v ? 1 : 0;
+    else if (strcmp(key, "auto_full_litter") == 0) auto_full_litter = v ? 1 : 0;
+    else good = false;
+  }
+
   bool empty() const {
     return std::isnan(litter_full_kg) && std::isnan(deep_clean_days) && std::isnan(cat_kg[0]) && std::isnan(cat_kg[1]) &&
-           std::isnan(box_g) && std::isnan(lid_g);
+           std::isnan(box_g) && std::isnan(lid_g) && auto_box_weight < 0 && auto_full_litter < 0;
   }
 
  private:

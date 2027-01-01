@@ -44,6 +44,20 @@ static void settings() {
   all.take("litter_full_kg", 4.6f), all.take("deep_clean_days", 21), all.take("cat2_kg", 7.1f);
   assert(judge(all) == YES && all.litter_full_kg == 4.6f && all.deep_clean_days == 21 && all.cat_kg[1] == 7.1f);
   assert(std::isnan(all.cat_kg[0]));  // not asked for: left as it is
+  assert(all.auto_box_weight < 0 && all.auto_full_litter < 0);
+  // The two switches. Off is an order too, and only true or false will do.
+  for (bool on : {false, true}) {
+    SettingsOrder s;
+    s.take_bool("auto_box_weight", on);
+    assert(judge(s) == YES && s.auto_box_weight == on && s.auto_full_litter < 0);
+    SettingsOrder t;
+    t.take_bool("auto_full_litter", on);
+    assert(judge(t) == YES && t.auto_full_litter == on && t.auto_box_weight < 0);
+  }
+  assert(one("auto_box_weight", 1) == NO && one("auto_full_litter", 0) == NO);
+  SettingsOrder wrong;
+  wrong.take_bool("auto_box_weight", true), wrong.take_bool("litter_full_kg", true);
+  assert(judge(wrong) == NO);
 }
 
 static void cleans() {

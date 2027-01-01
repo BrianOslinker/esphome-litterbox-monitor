@@ -94,6 +94,10 @@ The minimum in `post_process()`: 7 s, or 5 s if the cat left at least 10 g.
 - Seen once: 2 kg stood on the box for a minute was counted as a refill.
 - The biggest scoop on record took 236 g. The smallest refill (300 g) less the tolerance
   (50 g) stays above that, so a scoop after a small refill still counts.
+- `raise_undo_s` (a day) covers an automatic raise of Full Litter Weight that the 2 h undo
+  misses: a thing put down with a deep clean's refill, one of two things, or one left on
+  longer. At least 300 g has to come off and leave at most 300 g over the old full weight. A
+  day, as litter that was real only gets that low by scooping over many days.
 
 ## Small scoops
 

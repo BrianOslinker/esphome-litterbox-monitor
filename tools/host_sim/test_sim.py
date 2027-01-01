@@ -84,6 +84,24 @@ class Normal(SimTest):
             self.assertEqual((r.end["open"], r.end["visits"], r.end["waste"]), (0, 3, 90), (end_g, hands_s))
 
 
+class DeepClean(SimTest):
+    """The box comes back 60 g heavier: wet, or with litter stuck to it"""
+
+    CLEAN = QUIET + "3 2000 800\n20 0\n5 1500 300\n20 1740\n10 4000 60\n60 4060\n"
+
+    def test_keeps_empty_box_weight(self):
+        r = Run(self.CLEAN)
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["open"], r.end["box"]), (0, 0, 0, 1680))
+        self.near(r.end["box_seen"], 1740)
+        self.near(r.end["litter"], 2.38, 0.01)
+        self.assertIn("deep_clean", [x["box"]["kind"] for x in r.records])
+
+    def test_updates_it_with_the_switch_on(self):
+        r = Run(self.CLEAN, SIM_AUTO_BOX_WEIGHT="1")
+        self.near(r.end["box"], 1740, 2)
+        self.near(r.end["litter"], 2.32, 0.01)
+
+
 class BoxPutBack(SimTest):
     CAT_SOON = "3 4000\n" + CAT_IN + "60 4030\n"
 
@@ -232,7 +250,8 @@ class FalseRefill(SimTest):
 
     def test_taken_off_quickly(self):
         r = Run(QUIET + self.ON + self.OFF)
-        self.assertEqual(r.at(80)["full"], 4.4)  # it did count as a refill first
+        self.assertEqual(r.at(80)["full"], 2.5)  # never raised by itself
+        self.near(r.at(80)["litter"], 4.3, 0.01)  # it did count as a refill first
         self.undone(r)
         self.assertEqual(r.records[-1]["box"]["kind"], "none")
 
@@ -258,17 +277,17 @@ class FalseRefill(SimTest):
 
     def test_real_refill_stays(self):
         r = Run(QUIET + self.ON + CAT_IN.replace("9460", "11440") + "60 6010\n")
-        self.assertEqual((r.end["visits"], r.end["full"]), (4, 4.4))
+        self.assertEqual((r.end["visits"], r.end["full"]), (4, 2.5))
         self.near(r.end["litter"], 4.3, 0.01)
 
     def test_scoop_after_a_refill_counts(self):
         r = Run(QUIET + self.ON + "40 5700 80\n60 5830\n")
-        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
         self.near(r.end["litter"], 4.15, 0.01)
 
     def test_big_scoop_after_a_small_refill_counts(self):
         r = Run(QUIET + "2 4900 300\n60 5000\n40 4300 80\n60 4600\n")
-        self.assertEqual((r.at(80)["full"], r.end["visits"], r.end["waste"], r.end["full"]), (3.4, 0, 0, 3.4))
+        self.assertEqual((r.at(80)["full"], r.end["visits"], r.end["waste"], r.end["full"]), (2.5, 0, 0, 2.5))
         self.near(r.end["litter"], 2.92, 0.01)
 
     def test_taken_off_and_scooped_in_one_go(self):
@@ -283,11 +302,65 @@ class FalseRefill(SimTest):
 
     def test_much_later_is_not_undone(self):
         r = Run(QUIET + self.ON + "7300 5980\n30 5000 300\n60 4000\n")
-        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
 
     def test_reset_clean_forgets_it(self):
         r = Run(QUIET + self.ON + "press Reset Clean\n20 5980\n30 5000 300\n60 4000\n")
-        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 4.4))
+        self.assertEqual((r.end["visits"], r.end["waste"], r.end["full"]), (0, 0, 2.5))
+
+    AUTO = {"SIM_AUTO_FULL_LITTER": "1"}
+    CLEAN = "3 2000 800\n20 0\n5 1500 300\n20 1680\n"  # box away, back empty
+
+    def test_raised_with_the_switch_on_and_undone(self):
+        r = Run(QUIET + self.ON + self.OFF, **self.AUTO)
+        self.assertEqual(r.at(80)["full"], 4.4)
+        self.undone(r)
+
+    def test_raise_undone_when_put_down_with_a_deep_clean(self):
+        for litter_g, full in ((2320, 2.5), (2700, 2.7)):
+            level = 1680 + litter_g
+            r = Run(QUIET + self.CLEAN + f"10 {level + 1980} 60\n60 {level + 1980}\n2 5000 300\n60 {level}\n", **self.AUTO)
+            self.assertGreater(r.at(135)["full"], 4.2)
+            self.near(r.end["full"], full, 0.11)
+            self.near(r.end["litter"], litter_g / 1000, 0.01)
+
+    def test_raises_undone_for_two_things(self):
+        two = QUIET + self.ON + "2 6300 300\n60 6980\n"
+        for first_off in (5980, 5000):
+            r = Run(two + f"2 6300 300\n60 {first_off}\n" + self.OFF, **self.AUTO)
+            self.assertEqual(r.end["full"], 2.5, first_off)
+            self.near(r.end["litter"], 2.32, 0.33)
+
+    def test_raise_undone_after_hours_but_not_days(self):
+        for wait_s, full in ((10800, 2.5), (90000, 4.4)):
+            r = Run(QUIET + self.ON + f"{wait_s} 5980\n" + self.OFF, **self.AUTO)
+            self.assertEqual(r.end["full"], full, wait_s)
+
+    def test_raise_stays_for_real_litter(self):
+        for after in ("40 5700 80\n60 5830\n", "40 5300 80\n60 5600\n"):  # scooped out 150 g, 380 g
+            r = Run(QUIET + self.ON + after, **self.AUTO)
+            self.assertEqual((r.end["visits"], r.end["full"]), (0, 4.4))
+
+    def test_full_set_by_hand_since_stays(self):
+        r = Run(QUIET + self.ON + "press Set Full Litter Weight\n10800 5980\n" + self.OFF, **self.AUTO)
+        self.near(r.end["full"], 4.3, 0.01)
+
+    def test_raise_stays_after_a_deep_clean(self):
+        r = Run(QUIET + self.ON + self.CLEAN + "10 5980 60\n60 5980\n2 5000 300\n60 4000\n", **self.AUTO)
+        self.assertEqual((r.end["visits"], r.end["full"]), (0, 4.4))
+
+    def test_raise_stays_after_calibrating(self):
+        r = Run(QUIET + self.ON + Minor.CALIBRATE.removeprefix(QUIET).replace("60 4000", "60 5980") + self.OFF, **self.AUTO)
+        self.assertIn("New coefficient", r.log)
+        self.assertEqual(r.end["full"], 4.4)
+
+    def test_raise_stays_when_little_comes_off(self):
+        r = Run(QUIET + "2 4600 300\n60 4720\n40 4420 80\n60 4460\n", **self.AUTO)
+        self.assertEqual(r.end["full"], 3.1)
+
+    def test_raise_stays_while_the_box_is_away(self):
+        r = Run(QUIET + self.ON + "10800 5980\n3 2000 800\n90 0\n", **self.AUTO)
+        self.assertEqual(r.end["full"], 4.4)
 
     def test_lid_opened_to_take_it_out(self):
         r = Run(QUIET + self.ON + "2 7500 300\n10 5489\n3 4500 300\n10 3509\n2 6000 300\n60 4000\n")

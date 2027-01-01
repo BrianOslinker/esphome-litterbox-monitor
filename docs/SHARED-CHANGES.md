@@ -5,7 +5,7 @@ Two versions, for you to read or take from:
 | Branch | What it is | State |
 | --- | --- | --- |
 | [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box since 30 December 2026 (my build `5608088`), with your `main` up to `ea34d52` merged in |
-| [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment, on my battery box since 30 December 2026 (my build `c84ccc1`). **It has not passed its bench test** |
+| [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. My battery box has run my build `82fab03` since 31 December 2026; the sensor fix on top (`29da99c`) was sent to it on 1 January 2027. **It has not passed its bench test** |
 
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
 and, on `share/battery`, `litterbox-battery.yaml`: cats, pins, time zone. Leave those out.
@@ -85,6 +85,21 @@ On the boxes for hours, not weeks. The host tests and the simulated box pass.
 | The lid | A lid put back while the box is away no longer stays marked as off. On the battery box, lifting the box off with its lid off no longer counts as a scoop | Both. Not seen on a box yet |
 | `visit_time.h`, `wobble_meter.h`, `state_analyzer.h` | The battery version now has the held visits, your warning for an unsteady scale and the fixes of 29 December | `share/battery`. New, hardly tested on the box |
 
+### New on 1 January 2027
+
+Only on `share/battery`. The host tests and the simulated box pass.
+
+| Where | What it does | State |
+| --- | --- | --- |
+| `chip_temp.h` | Reads the chip's temperature once, then switches the sensor off | Sent to my box on 1 January. Whether it saves battery isn't measured yet |
+| `battery_remote.h`, `litterbox-battery.yaml` | The two switches for the automatic weights, as on the mains box, set from the app | Running since 31 December |
+| `litterbox-monitor.yaml`, `litterbox-battery.yaml` | An automatic raise of Full Litter Weight is taken back for a day, if what raised it comes off again | Not seen on the battery box yet |
+
+**If you read the chip's temperature on a box that sleeps:** ESPHome's `internal_temperature` switches the sensor on at start and never off.
+Deep sleep normally cuts its power, but a box that keeps the `RTC_PERIPH` power domain on, as mine does for the ULP, keeps the sensor powered too. I
+found this by reading the code. My battery has dropped faster since I added the reading, but I can't say yet that the sensor is why. A box that never
+sleeps isn't affected.
+
 I plan to move all this onto your `modularity` branch: [notes and questions](https://github.com/BrianOslinker/esphome-litterbox-monitor/blob/notes/modularity/docs/MODULARITY-NOTES.md).
 
 Why the numbers are what they are, with the measurements behind them: [TUNING-NOTES.md](TUNING-NOTES.md).
@@ -118,7 +133,8 @@ Known problems:
 - Undoing a bad update has never been tried on the real box.
 - Settings from the app are installed on it since 25 December 2026, but none has been sent to it yet.
 - It does nothing special when the battery runs low.
-- Battery life isn't measured yet. A drain test is running.
+- Battery life isn't measured yet. A drain test is running, and the charge has dropped about twice as fast since 31 December 2026. See
+  "New on 1 January 2027".
 
 ## The app
 

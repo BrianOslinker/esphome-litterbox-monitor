@@ -37,7 +37,7 @@ BOOT = """
             id(auto_tare_value) = 0;
             id(saved_visits) = 3; id(saved_waste_weight) = 90; id(saved_litter_weight) = 2.0f;
             id(cat_weights)[0] = 5.4f; id(cat_weights)[1] = 7.2f;
-          }
+@SWITCHES@          }
 """
 
 DUMP = """
@@ -52,11 +52,12 @@ DUMP = """
           static std::string prev;
           char s[400];
           snprintf(s, sizeof(s), "\\"open\\":%d,\\"problem\\":%d,\\"activity\\":%d,\\"tare_g\\":%.0f,\\"visits\\":%.0f,"
-                   "\\"waste\\":%.0f,\\"litter\\":%.2f,\\"full\\":%.1f,\\"type\\":\\"%s\\",\\"daily\\":[%d,%d],\\"kg\\":[%.2f,%.2f],"
+                   "\\"waste\\":%.0f,\\"litter\\":%.2f,\\"full\\":%.1f,\\"box\\":%.0f,\\"box_seen\\":%.0f,\\"type\\":\\"%s\\",\\"daily\\":[%d,%d],\\"kg\\":[%.2f,%.2f],"
                    "\\"saved\\":[%.0f,%.0f,%.2f],\\"caltare\\":%.0f,\\"coef\\":%.0f",
                    (int) id(event_open), (int) (@PROBLEM@), (int) id(activity_detected).state,
                    (id(tare_value) + id(auto_tare_value)) * 1000, id(visits).state, id(waste_weight).state,
-                   id(litter_weight).state, id(litter_full_weight).state, id(elimination_type_sensor).state.c_str(), id(cat_daily_visits)[0],
+                   id(litter_weight).state, id(litter_full_weight).state, id(litterbox_weight).state,
+                   id(measured_box_weight).state, id(elimination_type_sensor).state.c_str(), id(cat_daily_visits)[0],
                    id(cat_daily_visits)[1], id(cat_weights)[0], id(cat_weights)[1], id(saved_visits),
                    id(saved_waste_weight), id(saved_litter_weight), id(calibration_tare), id(calibration_coefficient));
           if (prev != s) printf("SIM {\\"t\\":%.1f,%s}\\n", sim().t(), s);
@@ -93,8 +94,11 @@ def make(out):
     text = sub(text, "    - mqtt_confirm.h\n", "")
     text = sub(text, "    - state_analyzer.h\n", "    - sim.h\n    - state_analyzer.h\n")
     text = re.sub(r"      - lambda: !lambda \|-\n          get_visit_store\(\)\.setup.*?\n          \}\);\n", "", text, flags=re.S)
+    # Off unless the scenario turns them on, like a box fresh from an update.
+    switches = "".join(f'            id({s}) = sim_env("SIM_{s.upper()}", 0) > 0;\n'
+                       for s in ("auto_box_weight", "auto_full_litter") if f"id: {s}\n" in src)
     text = sub(text, "    then:\n      - script.execute: configure_box_monitor\n",
-               "    then:" + BOOT + "      - script.execute: configure_box_monitor\n")
+               "    then:" + BOOT.replace("@SWITCHES@", switches) + "      - script.execute: configure_box_monitor\n")
     text = re.sub(r"  - platform: hx711\n    id: hx711_analog_value\n.*?(?=  - platform: copy\n)",
                   "  - platform: template\n    id: hx711_analog_value\n    update_interval: 100ms\n"
                   "    lambda: 'float c; if (sim().read(&c)) return c; return {};'\n", text, count=1, flags=re.S)

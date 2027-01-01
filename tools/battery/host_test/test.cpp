@@ -30,7 +30,7 @@ static void sleep_from_firmware(float warm_g) {
   if (setjmp(g_sleep_jmp)) { g_now_us += g_sleep_us + 150000; return; }
   battery::enter_sleep(5000);
 }
-// The stats are one flat JSON object of strings, numbers and nulls. Returns
+// The stats are one flat JSON object of strings, numbers, booleans and nulls. Returns
 // key -> raw value text, or an empty map if it isn't exactly that.
 static std::map<std::string, std::string> parse_flat_json(const char *p) {
   std::map<std::string, std::string> m, bad;
@@ -50,6 +50,10 @@ static std::map<std::string, std::string> parse_flat_json(const char *p) {
       if (!str(&v)) return bad;
     } else if (!strncmp(p, "null", 4)) {
       v = "null", p += 4;
+    } else if (!strncmp(p, "true", 4)) {
+      v = "true", p += 4;
+    } else if (!strncmp(p, "false", 5)) {
+      v = "false", p += 5;
     } else {
       char *end;
       strtod(p, &end);
@@ -128,6 +132,12 @@ static void test_stats_json() {
     n = parse_flat_json(js);
     assert(n.at("box_g") == "1690" && n.at("lid_g") == "0" && n.at("scale_kg") == "4.578");
     assert(n.at("chip_temp_c") == "23.4");
+    // Weights that only change by themselves with their switch on.
+    assert(n.at("measured_box_g") == "null" && n.at("auto_box_weight") == "false" && n.at("auto_full_litter") == "false");
+    x.measured_box_g = 1739.6f, x.auto_box_weight = true;
+    battery::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
+    n = parse_flat_json(js);
+    assert(n.at("measured_box_g") == "1740" && n.at("auto_box_weight") == "true" && n.at("auto_full_litter") == "false");
     // A full weight nobody has set is 0, which is not a box that holds nothing.
     x.litter_full_kg = 0;
     battery::stats_json(js, sizeof js, 3.9f, 80, 0, -60, x);
@@ -179,12 +189,12 @@ static void test_stats_json() {
   c.scale_kg = -FLT_MAX;
   c.set_id = c.clean_id = "ffffffff";
   c.set_result = c.clean_result = "applied";
-  c.chip_temp_c = -FLT_MAX;
+  c.chip_temp_c = c.measured_box_g = -FLT_MAX;
   battery::stats_json(js, sizeof js, -FLT_MAX, -FLT_MAX, -FLT_MAX, -FLT_MAX, c);
   m = parse_flat_json(js);
   assert(!m.empty());
   assert(m.at("ota_reason") == "\"download\"" && m.at("project").size() == 33);
-  assert(m.count("rssi") && m.count("battery_pct") && m.count("chip_temp_c") && m.size() == 56);
+  assert(m.count("rssi") && m.count("battery_pct") && m.count("chip_temp_c") && m.size() == 59);
   assert(strlen(js) < sizeof js - 1);
   printf("longest stats: %zu of %zu bytes, %zu fields\n", strlen(js), sizeof js, m.size());
   // A buffer too small cuts fields, but never writes past its end.

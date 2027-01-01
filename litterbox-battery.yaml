@@ -136,6 +136,9 @@ substitutions:
   # after a small refill undoes it. See docs/TUNING-NOTES.md, "Refills".
   refill_undo_s: "7200"
   refill_undo_tolerance: "50" # g
+  # An automatic raise of Full Litter Weight is taken back for this long, if
+  # what raised it comes off and leaves about the old full weight.
+  raise_undo_s: "86400"
 
   # Mass that sits this long without a wobble (1 s σ under
   # top_up_still_sigma) is litter, not a cat, whatever it weighs: the stillest
@@ -416,10 +419,29 @@ globals:
     restore_value: True  # Battery box: battery::now_ms(), as above
   # Weight added (g), and Litter Remaining (kg, NAN = weigh it again), Litter
   # Added (g) and Full Litter Weight (kg, NAN = not raised) from before, then
-  # what Full Litter Weight was raised to
+  # what Full Litter Weight was raised to (when auto_full_litter is on)
   - id: refill_was
     type: float[5]
     initial_value: "{0.0, NAN, NAN, NAN, NAN}"
+    restore_value: True
+  # millis() when Full Litter Weight was last raised automatically; 0 = none to take back
+  - id: raise_ms
+    type: uint32_t
+    initial_value: "0"
+    restore_value: True  # Battery box: battery::now_ms(), as above
+  # Full Litter Weight (kg) before the first of those raises, and after the last
+  - id: raise_was
+    type: float[2]
+    initial_value: "{NAN, NAN}"
+    restore_value: True
+  # Optional automatic updates (default off; controlled over MQTT)
+  - id: auto_box_weight
+    type: bool
+    initial_value: "false"
+    restore_value: True
+  - id: auto_full_litter
+    type: bool
+    initial_value: "false"
     restore_value: True
 
   # Auto-tare at event end
@@ -500,6 +522,7 @@ esphome:
     - wobble_meter.h
     - battery_ota_logic.h
     - battery_power.h
+    - chip_temp.h
     - battery_remote.h
   project:
     name: "CristianChelu.LitterboxMonitor"
@@ -540,6 +563,7 @@ esphome:
           // Kept through sleep, but their clock starts again after a power cut.
           if (battery::from_before_power_cut(id(low_hold_ms), battery::now_ms())) id(low_hold_ms) = 0;
           if (battery::from_before_power_cut(id(refill_ms), battery::now_ms())) id(refill_ms) = 0;
+          if (battery::from_before_power_cut(id(raise_ms), battery::now_ms())) id(raise_ms) = 0;
       - lambda: 'if (esp_reset_reason() != ESP_RST_DEEPSLEEP) id(catch_early_cat).execute();'
       - script.execute: restore_totals
       # The kept values (Litter Added, last visit, ...) come back from flash:
@@ -823,12 +847,18 @@ sensor:
         sorting_group_id: group_now
         sorting_weight: 5
   # Read once in battery_after_boot, before Wi-Fi heats the chip. Not on a timer,
-  # and not from the ULP (ESP-IDF has no ULP driver for it).
-  - platform: internal_temperature
+  # and not from the ULP (ESP-IDF has no ULP driver for it). Not platform
+  # internal_temperature, which leaves the sensor on in deep sleep (chip_temp.h).
+  - platform: template
     id: chip_temp
     name: "Chip Temperature"
+    device_class: temperature
+    state_class: measurement
+    unit_of_measurement: "°C"
+    accuracy_decimals: 1
     entity_category: diagnostic
     update_interval: never
+    lambda: 'return battery::read_chip_temp();'
 
 # Cat sensors
   - platform: template
@@ -2490,6 +2520,9 @@ script:
           c.clean_id = battery::order_id_str(id(clean_order_id), clean_id);
           c.clean_result = battery::order_result_str(id(clean_order_result));
           c.chip_temp_c = id(chip_temp).state;
+          c.measured_box_g = id(saved_measured_box_weight);
+          c.auto_box_weight = id(auto_box_weight);
+          c.auto_full_litter = id(auto_full_litter);
           char json[battery::STATS_LEN];
           battery::stats_json(json, sizeof(json), id(battery_voltage).state, id(battery_level).state,
                            id(battery_rate).state, id(wifi_signal_db).state, c);
@@ -2512,7 +2545,8 @@ script:
             order.id = battery::order_id(root["id"]);
             for (JsonPair kv : root) {
               if (strcmp(kv.key().c_str(), "id") == 0) continue;
-              order.take(kv.key().c_str(), kv.value().is<float>() ? kv.value().as<float>() : NAN);
+              if (kv.value().is<bool>()) order.take_bool(kv.key().c_str(), kv.value().as<bool>());
+              else order.take(kv.key().c_str(), kv.value().is<float>() ? kv.value().as<float>() : NAN);
             }
             return true;
           });
@@ -2548,6 +2582,8 @@ script:
               call.set_value(order.lid_g);
               call.perform();
             }
+            if (order.auto_box_weight >= 0) id(auto_box_weight) = order.auto_box_weight == 1;
+            if (order.auto_full_litter >= 0) id(auto_full_litter) = order.auto_full_litter == 1;
           }
           id(set_order_id) = order.id;
           id(set_order_result) = static_cast<uint8_t>(result);
@@ -3064,11 +3100,10 @@ script:
           // However slowly it was lifted off, that is no scoop either.
           if (id(refill_ms) != 0 && battery::now_ms() - id(refill_ms) >= ${refill_undo_s} * 1000UL) id(refill_ms) = 0;
           const float taken_g = -end_tared_kg * 1000.0f;
+          const bool can_come_off = (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
+                                    !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled);
           bool refill_off =
-              id(refill_ms) != 0 &&
-              (kind == BoxEventKind::NONE || kind == BoxEventKind::SCOOP) && !box.absent && !silent &&
-              !cat_event && !continued && !held_low && (!id(partly_seen) || box.handled) &&
-              taken_g > id(refill_was)[0] - ${refill_undo_tolerance};
+              id(refill_ms) != 0 && can_come_off && taken_g > id(refill_was)[0] - ${refill_undo_tolerance};
           // More than that came off: it went along with a scoop, or something else.
           bool refill_undone = refill_off && taken_g < id(refill_was)[0] + ${refill_undo_tolerance};
           if (refill_undone) kind = box.kind = BoxEventKind::NONE;
@@ -3164,14 +3199,17 @@ script:
           switch (kind) {
             case BoxEventKind::DEEP_CLEAN: {
               id(refill_ms) = 0;
-              // The box just weighed itself empty, which beats the setting.
-              // Detection only fires within box_empty_tolerance of it, so
-              // this follows a wet box or a new liner without wandering off.
+              // Record what the empty box weighed; only update Empty Box Weight
+              // automatically when the user has switched auto_box_weight on.
               float measured_g = box.box_measured_g - zero_g;
-              auto call = id(litterbox_weight).make_call();
-              call.set_value(roundf(measured_g));
-              call.perform();
-              id(litter_weight).publish_state(level_kg - measured_g / 1000.0f);
+              if (id(auto_box_weight)) {
+                auto call = id(litterbox_weight).make_call();
+                call.set_value(roundf(measured_g));
+                call.perform();
+                id(litter_weight).publish_state(level_kg - measured_g / 1000.0f);
+              } else {
+                id(litter_weight).publish_state(level_kg - box_kg);
+              }
               id(litter_added).publish_state(box.litter_added_g);
               id(measured_box_weight).publish_state(measured_g);
               id(waste_weight).publish_state(0);
@@ -3214,34 +3252,60 @@ script:
               break;
           }
 
+          const float left_kg = level_kg - box_kg - (std::isnan(id(waste_weight).state) ? 0.0f : id(waste_weight).state / 1000.0f);
           if (refill_off) {
             float litter = refill_undone ? id(refill_was)[1] : NAN;
-            id(litter_weight).publish_state(std::isnan(litter) ? level_kg - box_kg : litter);
+            id(litter_weight).publish_state(std::isnan(litter) ? left_kg : litter);
             id(saved_litter_added) = id(refill_was)[2];
             id(litter_added).publish_state(id(refill_was)[2]);
             // Only our own raise: a value set by hand since stays.
-            if (fabsf(id(litter_full_weight).state - id(refill_was)[4]) < 0.01f) {
+            if (!std::isnan(id(refill_was)[3]) &&
+                fabsf(id(litter_full_weight).state - id(refill_was)[4]) < 0.01f) {
               auto call = id(litter_full_weight).make_call();
               call.set_value(id(refill_was)[3]);
               call.perform();
+              id(raise_was)[1] = id(refill_was)[3];
             }
             id(refill_ms) = 0;
             ESP_LOGI("BOX", "The %.0f g refill came off again: taken back", id(refill_was)[0]);
           }
 
-          // A refill past what counts as full means "full" was set low: raise
-          // it rather than report more than 100%. Never lowered here.
+          // The same for a raise that refill_was doesn't cover: from a deep clean, an
+          // earlier refill, or one longer ago. A scoop takes less than this, or leaves
+          // the litter well above the old full weight.
+          if (id(raise_ms) != 0 && (kind == BoxEventKind::DEEP_CLEAN || battery::now_ms() - id(raise_ms) >= ${raise_undo_s} * 1000UL ||
+                                    fabsf(id(litter_full_weight).state - id(raise_was)[1]) >= 0.01f)) {
+            id(raise_ms) = 0;
+          }
+          if (id(raise_ms) != 0 && can_come_off && taken_g >= ${min_top_up_weight} &&
+              left_kg <= id(raise_was)[0] + ${min_top_up_weight} / 1000.0f) {
+            const float back_kg = std::max(id(raise_was)[0], ceilf(left_kg * 10.0f) / 10.0f);
+            if (back_kg < id(litter_full_weight).state) {
+              auto call = id(litter_full_weight).make_call();
+              call.set_value(back_kg);
+              call.perform();
+              ESP_LOGI("litter", "Full Litter Weight back to %.1f kg", back_kg);
+            }
+            if (!refill_off) id(litter_weight).publish_state(left_kg);
+            id(raise_ms) = 0;
+          }
+
+          // Optional (default off): raise Full Litter Weight when refilled past full.
           float full_kg = id(litter_full_weight).state;
-          if ((kind == BoxEventKind::TOP_UP || kind == BoxEventKind::DEEP_CLEAN) &&
+          if (id(auto_full_litter) && (kind == BoxEventKind::TOP_UP || kind == BoxEventKind::DEEP_CLEAN) &&
               full_kg > 0.0f && id(litter_weight).state > full_kg) {
+            const float raised_kg = ceilf(id(litter_weight).state * 10.0f) / 10.0f;  // the entity's 0.1 kg step
             if (kind == BoxEventKind::TOP_UP) {
               id(refill_was)[3] = full_kg;
-              id(refill_was)[4] = ceilf(id(litter_weight).state * 10.0f) / 10.0f;
+              id(refill_was)[4] = raised_kg;
             }
+            if (id(raise_ms) == 0) id(raise_was)[0] = full_kg;
+            id(raise_was)[1] = raised_kg;
+            id(raise_ms) = battery::now_ms() | 1;
             auto call = id(litter_full_weight).make_call();
-            call.set_value(ceilf(id(litter_weight).state * 10.0f) / 10.0f);  // the entity's 0.1 kg step
+            call.set_value(raised_kg);
             call.perform();
-            ESP_LOGI("litter", "Full Litter Weight raised to %.1f kg", ceilf(id(litter_weight).state * 10.0f) / 10.0f);
+            ESP_LOGI("litter", "Full Litter Weight raised to %.1f kg", raised_kg);
           }
 
           // A visit ends with whatever the cat left behind on the scale.
@@ -3502,6 +3566,7 @@ script:
                 id(auto_tare_value) = 0;
                 id(low_hold_ms) = 0;
                 id(refill_ms) = 0;
+                id(raise_ms) = 0;
                 get_box_monitor().recalibrated(id(tare_value) * 1000.0f);
                 id(saved_zero_drift) = NAN;
                 id(zero_drift).update();
@@ -3598,6 +3663,7 @@ cal_page:
         // above all.
         id(low_hold_ms) = 0;
         id(refill_ms) = 0;
+        id(raise_ms) = 0;
         get_box_monitor().recalibrated((id(tare_value) + id(auto_tare_value)) * 1000.0f);
         id(saved_zero_drift) = NAN;
         id(zero_drift).update();

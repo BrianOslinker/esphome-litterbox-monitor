@@ -74,6 +74,18 @@ once('''    initial_value: "{0.0, NAN, NAN, NAN, NAN}"
 ''', '''    initial_value: "{0.0, NAN, NAN, NAN, NAN}"
     restore_value: True
 ''')
+once('''  - id: raise_ms
+    type: uint32_t
+    initial_value: "0"
+''', '''  - id: raise_ms
+    type: uint32_t
+    initial_value: "0"
+    restore_value: True  # Battery box: battery::now_ms(), as above
+''')
+once('''    initial_value: "{NAN, NAN}"
+''', '''    initial_value: "{NAN, NAN}"
+    restore_value: True
+''')
 
 # --- esphome: block
 once('''  name: litterbox
@@ -101,6 +113,7 @@ once('''  name: litterbox
     - wobble_meter.h
     - battery_ota_logic.h
     - battery_power.h
+    - chip_temp.h
     - battery_remote.h
 ''')
 once('''    version: "esp32.hx711"
@@ -116,6 +129,7 @@ once('''      - script.execute: catch_early_cat
           // Kept through sleep, but their clock starts again after a power cut.
           if (battery::from_before_power_cut(id(low_hold_ms), battery::now_ms())) id(low_hold_ms) = 0;
           if (battery::from_before_power_cut(id(refill_ms), battery::now_ms())) id(refill_ms) = 0;
+          if (battery::from_before_power_cut(id(raise_ms), battery::now_ms())) id(raise_ms) = 0;
       - lambda: 'if (esp_reset_reason() != ESP_RST_DEEPSLEEP) id(catch_early_cat).execute();'
 ''')
 
@@ -225,6 +239,8 @@ once("millis() - id(low_hold_ms) <", "battery::now_ms() - id(low_hold_ms) <")
 once("id(low_hold_ms) = millis() | 1;", "id(low_hold_ms) = battery::now_ms() | 1;")
 once("millis() - id(refill_ms) >=", "battery::now_ms() - id(refill_ms) >=")
 once("id(refill_ms) = millis() | 1;", "id(refill_ms) = battery::now_ms() | 1;")
+once("millis() - id(raise_ms) >=", "battery::now_ms() - id(raise_ms) >=")
+once("id(raise_ms) = millis() | 1;", "id(raise_ms) = battery::now_ms() | 1;")
 
 # --- a bump that woke it and left the box some grams lower is no scoop
 once('''          BoxEvent box = get_box_monitor().finalize(duration, cat_event || continued);
@@ -263,6 +279,11 @@ once('''              id(refill_was)[3] = id(refill_was)[4] = NAN;
 ''', '''              id(refill_was)[3] = id(refill_was)[4] = NAN;
               id(litter_weight).publish_state(level_kg - box_kg - (box.scooped || std::isnan(id(waste_weight).state)
                                                                        ? 0.0f : id(waste_weight).state / 1000.0f));
+''')
+
+# --- nor when a refill, or a raise of Full Litter Weight, is taken back
+once('''          const float left_kg = level_kg - box_kg;
+''', '''          const float left_kg = level_kg - box_kg - (std::isnan(id(waste_weight).state) ? 0.0f : id(waste_weight).state / 1000.0f);
 ''')
 
 # --- a wake from deep sleep is not a power cut
@@ -339,6 +360,9 @@ once('''          blob_end.version = ESPHOME_PROJECT_VERSION;
 ''', '''          blob_end.version = ESPHOME_PROJECT_VERSION;
           blob_end.build = battery::running_build();
 ''')
+
+if re.search(r"^ *(- +)?platform: *[\"']?internal_temperature\b", s, re.M):
+    sys.exit("internal_temperature leaves the chip's sensor on in deep sleep: see chip_temp.h")
 
 (root / "litterbox-battery.yaml").write_text(s)
 print("wrote", root / "litterbox-battery.yaml", len(s.splitlines()), "lines")

@@ -941,7 +941,7 @@ static void test_report() {
   c.scale_kg = F;
   c.set_id = c.clean_id = "ffffffff";
   c.set_result = c.clean_result = "applied";
-  c.chip_temp_c = F;
+  c.chip_temp_c = c.measured_box_g = F;
   battery::stats_json(js, sizeof js, F, F, F, F, c);
   printf("longest stats: %zu of %zu bytes\n", strlen(js), sizeof js);
   assert(js[strlen(js) - 1] == '}' && strstr(js, "ulp_wrong") && strlen(js) < sizeof js - 1);

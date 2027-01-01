@@ -1069,6 +1069,9 @@ struct CheckIn {
   const char *clean_id = nullptr;
   const char *clean_result = nullptr;
   float chip_temp_c = NAN;  // ESP32-S3 internal temperature sensor; NAN = unknown
+  float measured_box_g = NAN;     // empty box weighed at the last deep clean; NAN = none yet
+  bool auto_box_weight = false;   // deep cleans update Empty Box Weight automatically
+  bool auto_full_litter = false;  // refills past full raise Full Litter Weight automatically
 };
 
 /** This build's id: the first 8 hex characters of its ELF's SHA-256. */
@@ -1103,6 +1106,8 @@ inline void jnum(char *&p, char *end, const char *key, double v, int dec) {
   else
     jput(p, end, "\"%s\":null,", key);
 }
+
+inline void jbool(char *&p, char *end, const char *key, bool v) { jput(p, end, "\"%s\":%s,", key, v ? "true" : "false"); }
 
 /** For our own identifiers only: nothing is escaped. */
 inline void jstr(char *&p, char *end, const char *key, const char *v) {
@@ -1248,6 +1253,9 @@ inline void stats_json(char *buf, size_t len, float batt_v, float batt_pct, floa
   jnum(p, end, "cat2_kg", c.cat_kg[1] > 0 ? c.cat_kg[1] : NAN, 2);
   jnum(p, end, "box_g", c.box_g > 0 ? c.box_g : NAN, 0);
   jnum(p, end, "lid_g", c.lid_g, 0);
+  jnum(p, end, "measured_box_g", c.measured_box_g, 0);
+  jbool(p, end, "auto_box_weight", c.auto_box_weight);
+  jbool(p, end, "auto_full_litter", c.auto_full_litter);
   jnum(p, end, "scale_kg", c.scale_kg, 3);
   jstr(p, end, "set_id", c.set_id);
   jstr(p, end, "set_result", c.set_result);
