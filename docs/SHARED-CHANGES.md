@@ -4,7 +4,7 @@ Two versions, for you to read or take from:
 
 | Branch | What it is | State |
 | --- | --- | --- |
-| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box since 30 December 2026 (my build `5608088`), with your `main` up to `ea34d52` merged in |
+| [`share/mains`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/mains) | Your ESP32 monitor with fixes, a lid and a scale check | Runs on my mains box since 31 December 2026 (my build `6cab34e`), with your `main` up to `ea34d52` merged in |
 | [`share/battery`](https://github.com/BrianOslinker/esphome-litterbox-monitor/tree/share/battery) | A second box: XIAO ESP32-S3, four HX711s, deep sleep | An experiment. My battery box has run my build `82fab03` since 31 December 2026; the sensor fix on top (`29da99c`) was sent to it on 1 January 2027. **It has not passed its bench test** |
 
 Written with Claude's help and tried on one box, one lid and two cats. My own settings are in `litterbox-monitor.yaml`
@@ -87,13 +87,13 @@ On the boxes for hours, not weeks. The host tests and the simulated box pass.
 
 ### New on 1 January 2027
 
-Only on `share/battery`. The host tests and the simulated box pass.
+The host tests and the simulated box pass.
 
 | Where | What it does | State |
 | --- | --- | --- |
-| `chip_temp.h` | Reads the chip's temperature once, then switches the sensor off | Sent to my box on 1 January. Whether it saves battery isn't measured yet |
-| `battery_remote.h`, `litterbox-battery.yaml` | The two switches for the automatic weights, as on the mains box, set from the app | Running since 31 December |
-| `litterbox-monitor.yaml`, `litterbox-battery.yaml` | An automatic raise of Full Litter Weight is taken back for a day, if what raised it comes off again | Not seen on the battery box yet |
+| `chip_temp.h` | Reads the chip's temperature once, then switches the sensor off | `share/battery`. Sent to my box on 1 January. Whether it saves battery isn't measured yet |
+| `battery_remote.h`, `litterbox-battery.yaml` | The two switches for the automatic weights, as on the mains box, set from the app | `share/battery`, running since 31 December |
+| `litterbox-monitor.yaml`, `litterbox-battery.yaml` | An automatic raise of Full Litter Weight is taken back for a day, if what raised it comes off again | Both. Running on the mains box since 31 December. Not seen in use on either box |
 
 **If you read the chip's temperature on a box that sleeps:** ESPHome's `internal_temperature` switches the sensor on at start and never off.
 Deep sleep normally cuts its power, but a box that keeps the `RTC_PERIPH` power domain on, as mine does for the ULP, keeps the sensor powered too. I
