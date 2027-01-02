@@ -1,6 +1,6 @@
 # Bringing my Pet Assistant closer to yours
 
-**A rough draft, 31 December 2026. Nothing here is built or decided, and your answers will change it.**
+**A rough draft, 31 December 2026, updated 2 January 2027. Apart from merging your `main`, nothing here is built or decided, and your answers will change it.**
 Written with Claude's help.
 
 **Aim:** a short, known list of differences, so that you can take what you like and I can keep merging your updates.
@@ -10,13 +10,13 @@ The apps don't have to be the same, and you don't have to want any of it.
 
 | What | How much |
 | --- | --- |
-| Your `main` in my app | Up to `cc5d279e`. Your 35 commits after it, up to `785056bf`, aren't in yet, so this draft doesn't cover them. The public `showcase` is older, without your last 8 before `cc5d279e` |
+| Your `main` in my app | Up to `785056bf` since 2 January 2027, with your 35 newest commits. I kept my own weight card and pee or poop rules, and left out one part ([4](#4-cats-no-weight-fits)). The public `showcase` is a little older: it has yours up to `cc5d279e`, without the 35 commits after it |
 | My commits you don't have | About 300, nearly half of the added lines are tests |
 | Your files I changed | About 240 |
 | My database migrations | 7 |
 
 What each difference does is in [DIFFERENCES.md](https://github.com/BrianOslinker/cat-health/blob/showcase/docs/showcase/DIFFERENCES.md).
-It compares with `cdd54a1`, which is older. You can look around in the [demo](https://brianoslinker.github.io/cat-health/).
+It compares with `cc5d279e`. You can look around in the [demo](https://brianoslinker.github.io/cat-health/).
 
 ## At a glance
 
@@ -108,7 +108,8 @@ Your app takes visit records over MQTT, beside a direct connection. Mine runs wh
 Goal weight with fast and slow loss, pees against a cat's own usual, repeated squats, and food in grams. Each can come alone.
 The limits were tried on two cats, and no vet has checked them.
 
-Your newer commits add a target weight and a warning for sudden weight changes. I haven't compared those with mine yet, and would start from yours.
+Your newer commits add a target weight and a warning for sudden weight changes. I'm keeping my weight card for now. Your warning also catches
+a sudden gain, which mine doesn't, so I may add it later.
 
 ### 14. Database
 
@@ -116,7 +117,7 @@ If you take a feature, please keep its migration's file name. Under another name
 
 ## Order of work
 
-1. Your answers, and merging your latest `main`.
+1. Your answers.
 2. The small fixes, one pull request each.
 3. The trace reading (2), after its check.
 4. The boxes on your messages and controls (6 and 7), before the first box gets its new firmware.
